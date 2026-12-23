@@ -99,8 +99,10 @@ test "clang-23 accepts the runtime-primitive unit on Linux, Darwin and Windows" 
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
         for t in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
-            ir_judge(cc, "rt_primitives_${std.text.replace(t, "-", "_")}", rtp_ir(t)?)?
-            ir_judge(cc, "rt_fold_${std.text.replace(t, "-", "_")}", emit_fn_unit(ir_probe_unit(rtp_fold_wire(t), [])?)?)?
+            // A thread-local's address is assembly on some targets, so clang must know which one.
+            let triple = "target triple = \"$t\"\n"
+            ir_judge(cc, "rt_primitives_${std.text.replace(t, "-", "_")}", triple + rtp_ir(t)?)?
+            ir_judge(cc, "rt_fold_${std.text.replace(t, "-", "_")}", triple + emit_fn_unit(ir_probe_unit(rtp_fold_wire(t), [])?)?)?
         }
     }
 }

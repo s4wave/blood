@@ -25,6 +25,13 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
   (`kind: .Other { code: std.os.ECANCELED }`). Not woken: `Semaphore.acquire`, `Latch.wait` (use
   `_timeout`), `Barrier.wait` (no timeout).
 
+## Many waiting tasks
+`PoolTasks` parks an OS thread for each waiting task. `std.tasks.StackTasks` gives each task its own stack instead: a wait on a channel, mutex, flag, timer or join hands the thread to another task, so 100,000 tasks can wait on a few threads. Use it for one task per connection, stream or actor.
+
+- Each task reserves 256 KiB of address space and uses the pages it touches: about 4 KiB for a parked task on Linux, 17 KiB on macOS.
+- A blocking system call or foreign call holds its worker thread until it returns.
+- Works on macOS arm64 and Linux programs. Other targets, `--dylib` and `--export-rt` images run the same code on `PoolTasks`.
+
 ## Parallel CPU work
 `std.tasks.Tasks.width()` gives `PoolTasks` parallelism.
 - `par_map(items, f) -> Vec<U>` preserves order; `par_for(items, f)` visits all items even if cancelled.
