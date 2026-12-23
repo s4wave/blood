@@ -3,7 +3,8 @@ name: fork
 # The checks of s4wave/blood: upstream's workflows run only in its own repository.
 on:
   push:
-    branches: [master]
+    # Push to ci/<name> to test a branch before it lands.
+    branches: [master, "ci/**"]
   workflow_dispatch:
 
 permissions:
