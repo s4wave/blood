@@ -122,6 +122,19 @@ priv fn state_set_op_for(mut out: str, mut fe: FnEmitter, slot: u32, val: u32, r
     emit_ir2(mut out, fe, "  call void @__blood_rt_state_set(i8 ~0, i64 ~1)\n", 0, reg_ssa(fe, slot), reg_ssa(fe, val))
 }
 
+/// `current_tid()`: the running stackful task's id, else the address of the thread's own id word.
+/// An image that never switches stacks reads only the address.
+pub fn emit_current_tid(mut out: str, mut fe: FnEmitter, c: FnCtx, dst: u32) {
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tid))
+    let n = fresh_tmp(mut fe)
+    let addr = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_tls_tid")
+    if tasks_switch_supported(c.rt_mode, c.target) {
+        emit_ir2(mut out, fe, "  %tidp_~n = ~0\n  %tidw_~n = load i64, ptr %tidp_~n, align 8\n  %tida_~n = ptrtoint ptr %tidp_~n to i64\n  %tidz_~n = icmp eq i64 %tidw_~n, 0\n  ~1 = select i1 %tidz_~n, i64 %tida_~n, i64 %tidw_~n\n", n, addr, reg_ssa(fe, dst))
+    } else {
+        emit_ir2(mut out, fe, "  %tidp_~n = ~0\n  ~1 = ptrtoint ptr %tidp_~n to i64\n", n, addr, reg_ssa(fe, dst))
+    }
+}
+
 pub struct StrOperands { ptr: str, len: str, owner: str }
 
 /// `std.rt`'s `str` capacity partition as the signed words LLVM compares: a word below
@@ -375,9 +388,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             emit_rt_buf_from_parts(mut out, mut fe, m, mut memo.abi, dst, elem_ty, data, len, cap)
         BirOp.AtomicLoad { dst, target, width, order } => {
             if target is AtomTarget.Place { place } && place.projections.len() == 0 && is_sentinel_struct(m, memo.abi, c.f.slots[place.root.to_u64()].ty, TLS_TID_FIELD) {
-                fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tid))
-                let n = fresh_tmp(mut fe)
-                emit_ir2(mut out, fe, "  %tidp_~n = ~0\n  ~1 = ptrtoint ptr %tidp_~n to i64\n", n, rt_tls_addr_call(c.rt_mode, c.target, "@__blood_tls_tid"), reg_ssa(fe, dst))
+                emit_current_tid(mut out, mut fe, c, dst)
             } else {
                 let p = atom_target_ptr(mut out, mut fe, c, m, mut memo, target)?
                 let (ity, al) = atom_width_ty(width)

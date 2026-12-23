@@ -1,0 +1,254 @@
+/// Where stackful tasks wait: a parking lot keyed by address, and a heap of deadlines.
+///
+/// It is a futex for tasks. `TaskLot.tla` beside this file models the protocol; the invariants are:
+///
+/// - A task leaves its stack before anyone can see it waiting, because its worker links it. A waker
+///   therefore never resumes a stack that is still running.
+/// - The link and the last look at `*addr` happen under the bucket's lock after the bucket's count
+///   rises, and a waker reads that count after the caller changed `*addr`. One of the two always sees
+///   the other, so no wake is lost.
+/// - Exactly one party makes a parked task runnable: whoever unlinks it from its bucket, unless a
+///   timer already took it off the heap, in which case that timer does.
+///
+/// Lock order: bucket, then timers. Both are held for a few instructions and never across a switch.
+namespace std.rt;
+
+/// Buckets in the lot (a power of two) and their 32-byte layout: lock, count, head and tail.
+priv const LOT_BUCKETS: u64 = 16384u64
+priv const LOT_SHIFT: u64 = 50u64
+priv const LOT_BUCKET_BYTES: u64 = 32u64
+priv const LOT_LOCK: u64 = 0u64
+priv const LOT_COUNT: u64 = 4u64
+priv const LOT_HEAD: u64 = 8u64
+priv const LOT_TAIL: u64 = 16u64
+
+/// [[T_TIMER]] of a task whose deadline passed and whose timer is about to look at its bucket.
+priv const TIMER_FIRING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// A lock held for a few instructions by threads, never by tasks.
+@inline
+@overflow(wrap)
+priv fn task_spin_lock(addr: u64) {
+    loop (spins: u64 = 0u64) {
+        if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Relaxed) == 0u32
+            && std.rt.atomic_cas_at<u32>(addr, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed).1
+        {
+            break
+        }
+        // The holder may have lost its CPU; past a short spin, let it run.
+        if spins < 100u64 { let _ = std.u64.black_box(spins) } else { pool_yield() }
+        continue(spins + 1u64)
+    }
+}
+
+@inline
+priv fn task_spin_unlock(addr: u64) { std.rt.atomic_store_at<u32>(addr, 0u32, std.sync.Ordering.Release) }
+
+@inline
+@overflow(wrap)
+priv fn lot_bucket(s: u64, addr: u64) -> u64 {
+    rt_load_u64(s, S_LOT) + (((addr >> 2u64) * 0x9E37_79B9_7F4A_7C15u64) >> LOT_SHIFT) * LOT_BUCKET_BYTES
+}
+
+/// Takes `t` out of `bucket`, whose lock the caller holds.
+@overflow(wrap)
+priv fn lot_unlink_locked(bucket: u64, t: u64) {
+    let prev = rt_load_u64(t, T_LOT_PREV)
+    let next = rt_load_u64(t, T_LOT_NEXT)
+    if prev == 0u64 { rt_store_u64(bucket, LOT_HEAD, next) } else { rt_store_u64(prev, T_LOT_NEXT, next) }
+    if next == 0u64 { rt_store_u64(bucket, LOT_TAIL, prev) } else { rt_store_u64(next, T_LOT_PREV, prev) }
+    rt_store_u64(t, T_LINKED, 0u64)
+    let _ = std.rt.atomic_fetch_sub_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
+}
+
+/// Parks `t`, which has already left its stack. `false` when `*addr` moved on first and `t` should
+/// run again at once.
+@overflow(wrap)
+priv fn lot_park(s: u64, t: u64) -> bool {
+    let addr = rt_load_u64(t, T_ADDR)
+    let bucket = lot_bucket(s, addr)
+    task_spin_lock(bucket)
+    let _ = std.rt.atomic_fetch_add_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.SeqCst).to_u64() != rt_load_u64(t, T_EXPECT) {
+        let _ = std.rt.atomic_fetch_sub_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
+        task_spin_unlock(bucket)
+        return false
+    }
+    let tail = rt_load_u64(bucket, LOT_TAIL)
+    rt_store_u64(t, T_LOT_PREV, tail)
+    rt_store_u64(t, T_LOT_NEXT, 0u64)
+    if tail == 0u64 { rt_store_u64(bucket, LOT_HEAD, t) } else { rt_store_u64(tail, T_LOT_NEXT, t) }
+    rt_store_u64(bucket, LOT_TAIL, t)
+    rt_store_u64(t, T_LINKED, 1u64)
+    let first = rt_load_u64(t, T_DEADLINE) != 0u64 && timer_insert(s, t)
+    task_spin_unlock(bucket)
+    if first { sched_retime(s) }
+    true
+}
+
+/// Makes up to `limit` tasks parked on `addr` runnable, oldest first, and returns how many.
+@overflow(wrap)
+priv fn lot_wake(s: u64, addr: u64, limit: u64) -> u64 {
+    let bucket = lot_bucket(s, addr)
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    if std.rt.atomic_load_at<u32>(bucket + LOT_COUNT, std.sync.Ordering.SeqCst) == 0u32 { return 0u64 }
+    task_spin_lock(bucket)
+    let woken: u64 = 0u64
+    let (head, tail): (u64, u64) = (0u64, 0u64)
+    let t = rt_load_u64(bucket, LOT_HEAD)
+    while t != 0u64 && woken < limit {
+        let next = rt_load_u64(t, T_LOT_NEXT)
+        if rt_load_u64(t, T_ADDR) == addr {
+            lot_unlink_locked(bucket, t)
+            // A timer that already took `t` finds it unlinked and makes it runnable instead.
+            if timer_cancel(s, t) {
+                rt_store_u64(t, T_NEXT, 0u64)
+                if tail == 0u64 { head = t } else { rt_store_u64(tail, T_NEXT, t) }
+                tail = t
+            }
+            woken = woken + 1u64
+        }
+        t = next
+    }
+    task_spin_unlock(bucket)
+    while head != 0u64 {
+        let next = rt_load_u64(head, T_NEXT)
+        sched_ready(s, head)
+        head = next
+    }
+    woken
+}
+
+// ---- Deadlines: a binary heap of task records, each knowing its own place. ----
+
+@inline
+@overflow(wrap)
+priv fn timer_put(heap: u64, i: u64, t: u64) {
+    rt_store_u64(heap, i * 8u64, t)
+    rt_store_u64(t, T_TIMER, i + 1u64)
+}
+
+@overflow(wrap)
+priv fn timer_up(heap: u64, from: u64, t: u64) {
+    let when = rt_load_u64(t, T_DEADLINE)
+    let i = from
+    while i > 0u64 {
+        let up = (i - 1u64) / 2u64
+        let other = rt_load_u64(heap, up * 8u64)
+        if rt_load_u64(other, T_DEADLINE) <= when { break }
+        timer_put(heap, i, other)
+        i = up
+    }
+    timer_put(heap, i, t)
+}
+
+@overflow(wrap)
+priv fn timer_down(heap: u64, len: u64, from: u64, t: u64) {
+    let when = rt_load_u64(t, T_DEADLINE)
+    let i = from
+    loop {
+        let kid = i * 2u64 + 1u64
+        if kid >= len { break }
+        let left = rt_load_u64(heap, kid * 8u64)
+        let (at, other): (u64, u64) = if kid + 1u64 < len && rt_load_u64(rt_load_u64(heap, (kid + 1u64) * 8u64), T_DEADLINE) < rt_load_u64(left, T_DEADLINE) {
+            (kid + 1u64, rt_load_u64(heap, (kid + 1u64) * 8u64))
+        } else { (kid, left) }
+        if when <= rt_load_u64(other, T_DEADLINE) { break }
+        timer_put(heap, i, other)
+        i = at
+    }
+    timer_put(heap, i, t)
+}
+
+/// Publishes the earliest deadline, which workers read without the lock.
+@overflow(wrap)
+priv fn timer_publish_locked(s: u64) {
+    let first = if rt_load_u64(s, S_TIMER_LEN) == 0u64 { std.u64.MAX } else { rt_load_u64(rt_load_u64(rt_load_u64(s, S_TIMER_HEAP), 0u64), T_DEADLINE) }
+    std.rt.atomic_store_at<u64>(s + S_TIMER_NEXT, first, std.sync.Ordering.SeqCst)
+}
+
+/// Adds `t` and answers whether it is now the earliest.
+@overflow(wrap)
+priv fn timer_insert(s: u64, t: u64) -> bool {
+    task_spin_lock(s + S_TIMER_LOCK)
+    let len = rt_load_u64(s, S_TIMER_LEN)
+    let cap = rt_load_u64(s, S_TIMER_CAP)
+    if len == cap {
+        let next = if cap == 0u64 { 256u64 } else { cap * 2u64 }
+        let grown = rt_alloc_host(next * 8u64)
+        if grown == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+        let old = rt_load_u64(s, S_TIMER_HEAP)
+        if old != 0u64 {
+            rt_memcpy(grown, 0u64, old, 0u64, len * 8u64)
+            rt_free_host(old)
+        }
+        rt_store_u64(s, S_TIMER_HEAP, grown)
+        rt_store_u64(s, S_TIMER_CAP, next)
+    }
+    rt_store_u64(s, S_TIMER_LEN, len + 1u64)
+    timer_up(rt_load_u64(s, S_TIMER_HEAP), len, t)
+    timer_publish_locked(s)
+    let first = rt_load_u64(t, T_TIMER) == 1u64
+    task_spin_unlock(s + S_TIMER_LOCK)
+    first
+}
+
+/// Takes the entry at `i` out of the heap.
+@overflow(wrap)
+priv fn timer_remove_locked(s: u64, i: u64) {
+    let heap = rt_load_u64(s, S_TIMER_HEAP)
+    let len = rt_load_u64(s, S_TIMER_LEN) - 1u64
+    rt_store_u64(s, S_TIMER_LEN, len)
+    let last = rt_load_u64(heap, len * 8u64)
+    if i < len {
+        timer_down(heap, len, i, last)
+        let at = rt_load_u64(last, T_TIMER) - 1u64
+        if at == i { timer_up(heap, i, last) }
+    }
+    timer_publish_locked(s)
+}
+
+/// Drops `t`'s deadline and answers whether the caller now owns waking it. `false`: its timer has
+/// fired and will.
+@overflow(wrap)
+priv fn timer_cancel(s: u64, t: u64) -> bool {
+    if rt_load_u64(t, T_DEADLINE) == 0u64 { return true }
+    task_spin_lock(s + S_TIMER_LOCK)
+    let at = rt_load_u64(t, T_TIMER)
+    if at != TIMER_FIRING {
+        timer_remove_locked(s, at - 1u64)
+        rt_store_u64(t, T_TIMER, 0u64)
+    }
+    task_spin_unlock(s + S_TIMER_LOCK)
+    at != TIMER_FIRING
+}
+
+/// Makes every task whose deadline has passed runnable. Returns whether it woke any.
+@overflow(wrap)
+priv fn timer_fire_due(s: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.Acquire) == std.u64.MAX { return false }
+    let now = std.rt.monotonic_ns()
+    let any = false
+    loop {
+        if std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.Acquire) > now { break any }
+        task_spin_lock(s + S_TIMER_LOCK)
+        let t = if rt_load_u64(s, S_TIMER_LEN) == 0u64 { 0u64 } else { rt_load_u64(rt_load_u64(s, S_TIMER_HEAP), 0u64) }
+        let due = t != 0u64 && rt_load_u64(t, T_DEADLINE) <= now
+        if due {
+            timer_remove_locked(s, 0u64)
+            rt_store_u64(t, T_TIMER, TIMER_FIRING)
+        }
+        task_spin_unlock(s + S_TIMER_LOCK)
+        if !due { break any }
+        // Nobody else can make `t` runnable now, so its record stays put until `sched_ready`.
+        let bucket = lot_bucket(s, rt_load_u64(t, T_ADDR))
+        task_spin_lock(bucket)
+        if rt_load_u64(t, T_LINKED) != 0u64 { lot_unlink_locked(bucket, t) }
+        task_spin_unlock(bucket)
+        rt_store_u64(t, T_TIMER, 0u64)
+        sched_ready(s, t)
+        any = true
+        continue
+    }
+}

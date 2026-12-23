@@ -1,0 +1,765 @@
+/// The scheduler for stackful tasks (`std.tasks.StackTasks`): a fixed set of worker threads, each
+/// with a run queue, that switch between task stacks.
+///
+/// Every `std` wait reaches [[task_hook_run]] through `park_u32`, `park_u32_timeout` and
+/// `wake_*_u32`, so a task that waits on a channel, mutex, timer or join leaves its worker free.
+/// A thread that is not running a task keeps parking in the kernel.
+namespace std.rt;
+
+/// The scheduler block. Its first word is the hook's code address, for callers that never link it.
+priv const S_HOOK: u64 = 0u64
+priv const S_LOT: u64 = 8u64
+priv const S_WORKERS: u64 = 16u64
+priv const S_WIDTH: u64 = 24u64
+priv const S_TIMER_LOCK: u64 = 128u64
+priv const S_TIMER_HEAP: u64 = 136u64
+priv const S_TIMER_LEN: u64 = 144u64
+priv const S_TIMER_CAP: u64 = 152u64
+priv const S_TIMER_NEXT: u64 = 160u64
+/// Workers asleep, linked by [[W_IDLE_NEXT]], and how many threads were ever started.
+priv const S_IDLE_LOCK: u64 = 256u64
+priv const S_IDLE_COUNT: u64 = 264u64
+priv const S_IDLE_HEAD: u64 = 272u64
+priv const S_STARTED: u64 = 280u64
+/// Whether one worker is looking for work: a `SEARCH_*`. A burst of wakes starts one search, not many.
+priv const S_SEARCHING: u64 = 384u64
+/// The worker on watch while [[S_SEARCHING]] is [[SEARCH_WATCH]].
+priv const S_WATCHER: u64 = 400u64
+/// The sleeping worker whose sleep ends at the earliest deadline, or `0`.
+priv const S_KEEPER: u64 = 392u64
+/// Tasks made runnable by other threads.
+priv const S_INJ_LOCK: u64 = 512u64
+priv const S_INJ_HEAD: u64 = 520u64
+priv const S_INJ_TAIL: u64 = 528u64
+priv const S_INJ_LEN: u64 = 536u64
+priv const S_STACK_LOCK: u64 = 640u64
+priv const S_STACK_FREE: u64 = 648u64
+priv const S_BYTES: u64 = 768u64
+
+/// A worker block: its scheduler, its queue (lock, ends, length), the task to run next, the word it
+/// sleeps on, its idle link, whether it is in the idle list, its tick, and stacks it keeps.
+priv const W_SCHED: u64 = 0u64
+priv const W_LOCK: u64 = 8u64
+priv const W_HEAD: u64 = 16u64
+priv const W_TAIL: u64 = 24u64
+priv const W_LEN: u64 = 32u64
+priv const W_NEXT: u64 = 40u64
+priv const W_TICK: u64 = 48u64
+priv const W_FREE: u64 = 56u64
+priv const W_FREE_LEN: u64 = 64u64
+priv const W_WAKE: u64 = 128u64
+priv const W_IDLE_NEXT: u64 = 136u64
+/// The tick the watcher last saw here. Only the search's holder uses it.
+priv const W_SEEN: u64 = 144u64
+priv const W_BYTES: u64 = 256u64
+
+/// Nobody looks for work; one worker does; or one naps between looks while the others run tasks.
+/// The watcher keeps tasks that wake each other on one worker free of system calls: a task made next
+/// needs no wake-up, because the watcher takes it if its worker stays busy.
+priv const SEARCH_NONE: u32 = 0u32
+priv const SEARCH_ON: u32 = 1u32
+priv const SEARCH_WATCH: u32 = 2u32
+/// How long the watcher naps, and after how many naps in which no worker moved on it sleeps.
+priv const WATCH_NAP_NS: u64 = 50000u64
+priv const WATCH_QUIET_NAPS: u64 = 20u64
+
+/// Values of [[W_WAKE]]: asleep, given work, or asked to look at the timers again.
+priv const WAKE_NONE: u32 = 0u32
+priv const WAKE_WORK: u32 = 1u32
+priv const WAKE_RETIME: u32 = 2u32
+
+/// How many stacks a worker keeps for its next tasks before it shares them.
+priv const W_FREE_MAX: u64 = 64u64
+/// How often a worker takes a shared or queued task ahead of the one just woken, and looks at the
+/// timers, so a pair of tasks waking each other cannot starve the rest.
+priv const SCHED_FAIR_TICKS: u64 = 61u64
+/// Rounds over every queue before a worker without work sleeps.
+priv const SCHED_SEARCH_ROUNDS: u64 = 64u64
+
+/// Operations [[task_hook_run]] serves: `PARK(addr, expected, timeout_ns)` with `0` for no timeout,
+/// and `WAKE(addr, limit)`, which answers how many tasks it woke.
+pub const TASK_OP_PARK: u64 = 1u64
+pub const TASK_OP_WAKE: u64 = 2u64
+
+// ---- Run queues ----
+
+@overflow(wrap)
+priv fn queue_push(lock: u64, head: u64, tail: u64, len: u64, t: u64) {
+    rt_store_u64(t, T_NEXT, 0u64)
+    task_spin_lock(lock)
+    let last = rt_load_u64(tail, 0u64)
+    if last == 0u64 { rt_store_u64(head, 0u64, t) } else { rt_store_u64(last, T_NEXT, t) }
+    rt_store_u64(tail, 0u64, t)
+    std.rt.atomic_store_at<u64>(len, rt_load_u64(len, 0u64) + 1u64, std.sync.Ordering.SeqCst)
+    task_spin_unlock(lock)
+}
+
+@overflow(wrap)
+priv fn queue_pop(lock: u64, head: u64, tail: u64, len: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(len, std.sync.Ordering.SeqCst) == 0u64 { return 0u64 }
+    task_spin_lock(lock)
+    let t = rt_load_u64(head, 0u64)
+    if t != 0u64 {
+        let next = rt_load_u64(t, T_NEXT)
+        rt_store_u64(head, 0u64, next)
+        if next == 0u64 { rt_store_u64(tail, 0u64, 0u64) }
+        std.rt.atomic_store_at<u64>(len, rt_load_u64(len, 0u64) - 1u64, std.sync.Ordering.SeqCst)
+    }
+    task_spin_unlock(lock)
+    t
+}
+
+@inline
+@overflow(wrap)
+priv fn worker_push(w: u64, t: u64) { queue_push(w + W_LOCK, w + W_HEAD, w + W_TAIL, w + W_LEN, t) }
+@inline
+@overflow(wrap)
+priv fn worker_pop(w: u64) -> u64 { queue_pop(w + W_LOCK, w + W_HEAD, w + W_TAIL, w + W_LEN) }
+@inline
+@overflow(wrap)
+priv fn inject_pop(s: u64) -> u64 { queue_pop(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN) }
+
+/// Makes `t` runnable: next on this worker, or shared when the caller is no worker.
+@overflow(wrap)
+priv fn sched_ready(s: u64, t: u64) {
+    let w = tls_get(TLS_TASK_WORKER)
+    if w == 0u64 {
+        queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
+    } else {
+        let before = std.rt.atomic_swap_at<u64>(w + W_NEXT, t, std.sync.Ordering.SeqCst)
+        if before == 0u64 {
+            // This worker takes `t` when its task leaves, and a watcher takes it if that is slow.
+            if std.rt.atomic_load_at<u32>(s + S_SEARCHING, std.sync.Ordering.SeqCst) != SEARCH_NONE { return }
+        } else { worker_push(w, before) }
+    }
+    sched_kick(s)
+}
+
+/// Gets one more worker looking for work now, unless one already is or none is spare.
+@inline
+@overflow(wrap)
+priv fn sched_kick(s: u64) {
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let search = std.rt.atomic_load_at<u32>(s + S_SEARCHING, std.sync.Ordering.SeqCst)
+    if search == SEARCH_ON { return }
+    if search == SEARCH_WATCH { watch_end(s); return }
+    if std.rt.atomic_load_at<u64>(s + S_IDLE_COUNT, std.sync.Ordering.SeqCst) == 0u64
+        && std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst) >= rt_load_u64(s, S_WIDTH) { return }
+    sched_kick_slow(s)
+}
+
+/// Ends the watcher's nap, giving it the search.
+@cold
+@overflow(wrap)
+priv fn watch_end(s: u64) {
+    if !std.rt.atomic_cas_at<u32>(s + S_SEARCHING, SEARCH_WATCH, SEARCH_ON, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 { return }
+    // The watcher whose nap this ended cannot leave until it reads the word below.
+    let w = std.rt.atomic_load_at<u64>(s + S_WATCHER, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(w + W_WAKE, WAKE_WORK, std.sync.Ordering.SeqCst)
+    std.rt.wake_one_u32_raw(w + W_WAKE)
+}
+
+@cold
+@overflow(wrap)
+priv fn sched_kick_slow(s: u64) {
+    if !std.rt.atomic_cas_at<u32>(s + S_SEARCHING, SEARCH_NONE, SEARCH_ON, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 { return }
+    let w = idle_pop(s)
+    if w != 0u64 {
+        std.rt.atomic_store_at<u32>(w + W_WAKE, WAKE_WORK, std.sync.Ordering.SeqCst)
+        std.rt.wake_one_u32_raw(w + W_WAKE)
+    } else if !worker_start(s) {
+        std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
+    }
+}
+
+// ---- Sleeping workers ----
+
+@overflow(wrap)
+priv fn idle_push(s: u64, w: u64) {
+    std.rt.atomic_store_at<u32>(w + W_WAKE, WAKE_NONE, std.sync.Ordering.SeqCst)
+    task_spin_lock(s + S_IDLE_LOCK)
+    rt_store_u64(w, W_IDLE_NEXT, rt_load_u64(s, S_IDLE_HEAD))
+    rt_store_u64(s, S_IDLE_HEAD, w)
+    std.rt.atomic_store_at<u64>(s + S_IDLE_COUNT, rt_load_u64(s, S_IDLE_COUNT) + 1u64, std.sync.Ordering.SeqCst)
+    task_spin_unlock(s + S_IDLE_LOCK)
+}
+
+@overflow(wrap)
+priv fn idle_pop(s: u64) -> u64 {
+    task_spin_lock(s + S_IDLE_LOCK)
+    let w = rt_load_u64(s, S_IDLE_HEAD)
+    if w != 0u64 {
+        rt_store_u64(s, S_IDLE_HEAD, rt_load_u64(w, W_IDLE_NEXT))
+        std.rt.atomic_store_at<u64>(s + S_IDLE_COUNT, rt_load_u64(s, S_IDLE_COUNT) - 1u64, std.sync.Ordering.SeqCst)
+    }
+    task_spin_unlock(s + S_IDLE_LOCK)
+    w
+}
+
+/// Takes `w` off the idle list itself. `false`: a waker already did and has set, or is about to
+/// set, [[WAKE_WORK]].
+@overflow(wrap)
+priv fn idle_leave(s: u64, w: u64) -> bool {
+    task_spin_lock(s + S_IDLE_LOCK)
+    let (prev, cur): (u64, u64) = (0u64, rt_load_u64(s, S_IDLE_HEAD))
+    while cur != 0u64 && cur != w {
+        prev = cur
+        cur = rt_load_u64(cur, W_IDLE_NEXT)
+    }
+    if cur != 0u64 {
+        let next = rt_load_u64(w, W_IDLE_NEXT)
+        if prev == 0u64 { rt_store_u64(s, S_IDLE_HEAD, next) } else { rt_store_u64(prev, W_IDLE_NEXT, next) }
+        std.rt.atomic_store_at<u64>(s + S_IDLE_COUNT, rt_load_u64(s, S_IDLE_COUNT) - 1u64, std.sync.Ordering.SeqCst)
+    }
+    task_spin_unlock(s + S_IDLE_LOCK)
+    cur != 0u64
+}
+
+@overflow(wrap)
+priv fn sched_has_work(s: u64) -> bool {
+    if sched_has_queued(s) { return true }
+    let n = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
+    let base = rt_load_u64(s, S_WORKERS)
+    for i in 0u64..n {
+        if std.rt.atomic_load_at<u64>(base + i * W_BYTES + W_NEXT, std.sync.Ordering.SeqCst) != 0u64 { return true }
+    }
+    false
+}
+
+/// Whether a task waits in a queue, not counting the ones their worker is about to run.
+@overflow(wrap)
+priv fn sched_has_queued(s: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.SeqCst) != 0u64 { return true }
+    let n = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
+    let base = rt_load_u64(s, S_WORKERS)
+    for i in 0u64..n {
+        if std.rt.atomic_load_at<u64>(base + i * W_BYTES + W_LEN, std.sync.Ordering.SeqCst) != 0u64 { return true }
+    }
+    false
+}
+
+/// A new earliest deadline: the keeper must shorten its sleep, or a sleeper must become keeper.
+@overflow(wrap)
+priv fn sched_retime(s: u64) {
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let k = std.rt.atomic_load_at<u64>(s + S_KEEPER, std.sync.Ordering.SeqCst)
+    if k == 0u64 { sched_kick(s); return }
+    if k == tls_get(TLS_TASK_WORKER) { return }
+    if std.rt.atomic_cas_at<u32>(k + W_WAKE, WAKE_NONE, WAKE_RETIME, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 {
+        std.rt.wake_one_u32_raw(k + W_WAKE)
+    }
+}
+
+/// Sleeps until there may be work for `w`: a waker handed it the search, a deadline it keeps has
+/// passed, or work arrived as it lay down. Returns whether `w` now holds the search ([[S_SEARCHING]]),
+/// which `mine` says it held on entry.
+///
+/// `w` joins the idle list before it gives the search up, and looks once more after. A thread that
+/// queues work does the reverse, so either it sees a worker to wake or this look sees the work.
+@overflow(wrap)
+priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
+    idle_push(s, w)
+    if mine { std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst) }
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    if sched_has_work(s) && search_claim(s) {
+        // Only the search's holder takes workers off the list, so `w` is still on it.
+        let _ = idle_leave(s, w)
+        return true
+    }
+    let keeper = std.rt.atomic_cas_at<u64>(s + S_KEEPER, 0u64, w, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let handed = loop {
+        let seen = std.rt.atomic_load_at<u32>(w + W_WAKE, std.sync.Ordering.SeqCst)
+        if seen == WAKE_WORK { break true }
+        if seen == WAKE_RETIME {
+            let _ = std.rt.atomic_cas_at<u32>(w + W_WAKE, WAKE_RETIME, WAKE_NONE, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            continue
+        }
+        let due = if keeper { std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
+        if due == std.u64.MAX {
+            std.rt.park_u32_raw(w + W_WAKE, WAKE_NONE)
+            continue
+        }
+        let now = std.rt.monotonic_ns()
+        if due > now {
+            park_u32_timeout_raw(w + W_WAKE, WAKE_NONE, due - now)
+            continue
+        }
+        if idle_leave(s, w) { break false }
+        // A waker has taken `w` off the list, so its word is on the way.
+        pool_yield()
+        continue
+    }
+    if keeper { std.rt.atomic_store_at<u64>(s + S_KEEPER, 0u64, std.sync.Ordering.SeqCst) }
+    handed || search_claim(s)
+}
+
+@inline
+priv fn search_claim(s: u64) -> bool {
+    std.rt.atomic_cas_at<u32>(s + S_SEARCHING, SEARCH_NONE, SEARCH_ON, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+}
+
+/// Gives the search up after finding work, and passes it on when there is more, or when a deadline
+/// needs a new keeper.
+@overflow(wrap)
+priv fn search_release(s: u64) {
+    std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let unkept = std.rt.atomic_load_at<u64>(s + S_KEEPER, std.sync.Ordering.SeqCst) == 0u64
+        && std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst) != std.u64.MAX
+    if unkept || sched_has_work(s) { sched_kick(s) }
+}
+
+// ---- Workers ----
+
+/// Takes half of `v`'s queue for `w` and returns one task of it, or `0`.
+@overflow(wrap)
+priv fn worker_steal(w: u64, v: u64) -> u64 {
+    let len = std.rt.atomic_load_at<u64>(v + W_LEN, std.sync.Ordering.SeqCst)
+    if len == 0u64 { return 0u64 }
+    let first = worker_pop(v)
+    if first == 0u64 { return 0u64 }
+    for _ in 1u64..std.num.min<u64>((len + 1u64) / 2u64, 128u64) {
+        let more = worker_pop(v)
+        if more == 0u64 { break }
+        worker_push(w, more)
+    }
+    first
+}
+
+/// Looks through the shared queue, the timers and every worker. A task a worker just made its next
+/// is left alone until it has sat there for a moment, since that worker usually takes it at once.
+@overflow(wrap)
+priv fn worker_search(s: u64, w: u64) -> u64 {
+    let base = rt_load_u64(s, S_WORKERS)
+    loop (round: u64 = 0u64) {
+        if round == SCHED_SEARCH_ROUNDS { break 0u64 }
+        let shared = inject_pop(s)
+        if shared != 0u64 { break shared }
+        if timer_fire_due(s) {
+            let own = std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst)
+            if own != 0u64 { break own }
+        }
+        let n = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
+        let from = (w - base) / W_BYTES
+        let got = for i in 1u64..n {
+            let v = base + ((from + i) % n) * W_BYTES
+            let t = worker_steal(w, v)
+            if t != 0u64 { break t }
+            if round > 0u64 && (round & 7u64) == 0u64 {
+                let next = std.rt.atomic_load_at<u64>(v + W_NEXT, std.sync.Ordering.SeqCst)
+                let tick = std.rt.atomic_load_at<u64>(v + W_TICK, std.sync.Ordering.Relaxed)
+                if next != 0u64 {
+                    for k in 0u64..2000u64 { let _ = std.u64.black_box(k) }
+                    if std.rt.atomic_load_at<u64>(v + W_TICK, std.sync.Ordering.Relaxed) == tick
+                        && std.rt.atomic_cas_at<u64>(v + W_NEXT, next, 0u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+                    { break next }
+                }
+            }
+        } else { 0u64 }
+        if got != 0u64 { break got }
+        for k in 0u64..200u64 { let _ = std.u64.black_box(k) }
+        if (round & 15u64) == 15u64 { pool_yield() }
+        continue(round + 1u64)
+    }
+}
+
+/// Naps between looks while other workers run tasks, holding the search throughout. Returns a task,
+/// or `0` once they have all gone quiet; either way `w` still holds the search.
+///
+/// A worker moves on by taking a task, which raises its tick. A task still next on a worker whose
+/// tick stood still for a whole nap is stuck behind a long run, so the watcher takes it.
+@overflow(wrap)
+priv fn worker_watch(s: u64, w: u64) -> u64 {
+    let base = rt_load_u64(s, S_WORKERS)
+    loop (quiet: u64 = 0u64) {
+        let n = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
+        if quiet == WATCH_QUIET_NAPS || n - std.rt.atomic_load_at<u64>(s + S_IDLE_COUNT, std.sync.Ordering.SeqCst) <= 1u64 { break 0u64 }
+        std.rt.atomic_store_at<u32>(w + W_WAKE, WAKE_NONE, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(s + S_WATCHER, w, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_WATCH, std.sync.Ordering.SeqCst)
+        std.sync.fence(std.sync.Ordering.SeqCst)
+        if !sched_has_queued(s) { park_u32_timeout_raw(w + W_WAKE, WAKE_NONE, WATCH_NAP_NS) }
+        if !std.rt.atomic_cas_at<u32>(s + S_SEARCHING, SEARCH_WATCH, SEARCH_ON, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 {
+            // Whoever ended the watch holds this worker's word; wait for it, so it cannot arrive later.
+            while std.rt.atomic_load_at<u32>(w + W_WAKE, std.sync.Ordering.SeqCst) != WAKE_WORK {
+                std.rt.park_u32_raw(w + W_WAKE, WAKE_NONE)
+            }
+        }
+        let t = worker_glance(s, w)
+        if t != 0u64 { break t }
+        let from = (w - base) / W_BYTES
+        let moved = false
+        let got = for i in 1u64..n {
+            let v = base + ((from + i) % n) * W_BYTES
+            let queued = worker_steal(w, v)
+            if queued != 0u64 { break queued }
+            let next = std.rt.atomic_load_at<u64>(v + W_NEXT, std.sync.Ordering.SeqCst)
+            let tick = std.rt.atomic_load_at<u64>(v + W_TICK, std.sync.Ordering.SeqCst)
+            if tick != rt_load_u64(v, W_SEEN) {
+                rt_store_u64(v, W_SEEN, tick)
+                moved = true
+            } else if next != 0u64 && std.rt.atomic_cas_at<u64>(v + W_NEXT, next, 0u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 {
+                break next
+            }
+        } else { 0u64 }
+        if got != 0u64 { break got }
+        continue(if moved { 0u64 } else { quiet + 1u64 })
+    }
+}
+
+/// The next task for `w`, sleeping until there is one.
+@overflow(wrap)
+priv fn worker_next(s: u64, w: u64) -> u64 {
+    let tick = rt_load_u64(w, W_TICK) + 1u64
+    std.rt.atomic_store_at<u64>(w + W_TICK, tick, std.sync.Ordering.Relaxed)
+    if tick % SCHED_FAIR_TICKS == 0u64 {
+        let _ = timer_fire_due(s)
+        let shared = inject_pop(s)
+        if shared != 0u64 { return shared }
+        let queued = worker_pop(w)
+        if queued != 0u64 { return queued }
+    }
+    let next = if rt_load_u64(w, W_NEXT) == 0u64 { 0u64 } else { std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst) }
+    if next != 0u64 { return next }
+    let own = worker_pop(w)
+    if own != 0u64 { return own }
+    // One worker searches at a time. The rest sleep until it hands the search on.
+    loop (mine: bool = search_claim(s)) {
+        let found = if mine { worker_search(s, w) } else { worker_glance(s, w) }
+        let t = if mine && found == 0u64 { worker_watch(s, w) } else { found }
+        if t != 0u64 {
+            if mine { search_release(s) }
+            break t
+        }
+        continue(worker_sleep(s, w, mine))
+    }
+}
+
+/// What a worker without the search looks at: due timers, whatever they made its next, and the
+/// shared queue.
+@overflow(wrap)
+priv fn worker_glance(s: u64, w: u64) -> u64 {
+    let _ = timer_fire_due(s)
+    let own = std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst)
+    if own != 0u64 { return own }
+    let queued = worker_pop(w)
+    if queued != 0u64 { queued } else { inject_pop(s) }
+}
+
+/// The body of a worker thread: run a task until it leaves its stack, then do what it asked.
+@overflow(wrap)
+priv fn worker_run(w: u64) {
+    let s = rt_load_u64(w, W_SCHED)
+    provide { ThreadSys } { ThreadSys.thread_init() }
+    tls_set(TLS_TASK_WORKER, w)
+    while true {
+        let t = worker_next(s, w)
+        loop {
+            provide { TaskSwitchSys } { TaskSwitchSys.resume(t) }
+            let act = rt_load_u64(t, T_ACTION)
+            if act == TASK_ACT_PARK {
+                if lot_park(s, t) { break }
+                continue
+            }
+            if act == TASK_ACT_YIELD { worker_push(w, t) } else { task_finish(s, w, t) }
+            break
+        }
+    }
+}
+
+/// Thread body of the worker whose block is at `w`. Worker threads live as long as the process.
+@c_fn("blood_rt_task_worker")
+pub fn task_worker_entry(w: u64) -> u64 {
+    worker_run(w)
+    0u64
+}
+
+/// Starts one more worker thread, holding the search its starter claimed. `false` at the width, or
+/// when the host refuses.
+@cold
+@overflow(wrap)
+priv fn worker_start(s: u64) -> bool {
+    if std.os.target_os() >= 2u8 { return false }
+    let width = rt_load_u64(s, S_WIDTH)
+    // The search flag keeps this to one starter at a time.
+    let i = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
+    if i >= width { return false }
+    let w = rt_load_u64(s, S_WORKERS) + i * W_BYTES
+    rt_store_u64(w, W_SCHED, s)
+    if false { let _ = task_worker_entry(0u64) }
+    let entry = std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.worker() })
+    let attr_mem = rt_alloc_host(THREAD_ATTR_BYTES)
+    if attr_mem == 0u64 { return false }
+    let made = provide { ThreadAttrSys, ThreadSys } {
+        let attr = ThreadPtr.Raw { addr: attr_mem }
+        if ThreadAttrSys.init(attr) != 0i32 { false } else {
+            let _ = ThreadAttrSys.stack(attr, TASK_STACK_BYTES * 2u64)
+            let tid: u64 = 0u64
+            let attrs = std.Option<ThreadPtr>.Some { value: attr }
+            let ok = ThreadSys.create(mut tid, attrs, ThreadPtr.Raw { addr: entry }, ThreadPtr.Raw { addr: w }) == 0i32
+            if ok { let _ = ThreadSys.detach(ThreadPtr.Raw { addr: tid }) }
+            let _ = ThreadAttrSys.destroy(attr)
+            ok
+        }
+    }
+    rt_free_host(attr_mem)
+    if made {
+        std.rt.atomic_store_at<u64>(s + S_STARTED, i + 1u64, std.sync.Ordering.SeqCst)
+        // The new worker looks for work on its own, claiming the search if it is free.
+        std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
+    }
+    made
+}
+
+// ---- Tasks ----
+
+/// A stack for a new task: this worker's own spare, a shared one, or one of a fresh slab. Returns
+/// its record's address, or `0` when the host has no memory for one.
+@overflow(wrap)
+priv fn task_stack_take(s: u64) -> u64 {
+    let w = tls_get(TLS_TASK_WORKER)
+    if w != 0u64 {
+        let own = rt_load_u64(w, W_FREE)
+        if own != 0u64 {
+            rt_store_u64(w, W_FREE, rt_load_u64(own, T_NEXT))
+            rt_store_u64(w, W_FREE_LEN, rt_load_u64(w, W_FREE_LEN) - 1u64)
+            return own
+        }
+    }
+    task_spin_lock(s + S_STACK_LOCK)
+    let t = rt_load_u64(s, S_STACK_FREE)
+    if t != 0u64 { rt_store_u64(s, S_STACK_FREE, rt_load_u64(t, T_NEXT)) }
+    task_spin_unlock(s + S_STACK_LOCK)
+    if t != 0u64 { return t }
+    let base = task_slab_map()
+    if base == 0u64 { return 0u64 }
+    let (first, last): (u64, u64) = (0u64, 0u64)
+    for i in 1u64..TASK_SLAB_STACKS {
+        let rec = base + (i + 1u64) * TASK_STACK_BYTES - TASK_REC_BYTES
+        rt_store_u64(rec, T_NEXT, first)
+        if last == 0u64 { last = rec }
+        first = rec
+    }
+    task_spin_lock(s + S_STACK_LOCK)
+    rt_store_u64(last, T_NEXT, rt_load_u64(s, S_STACK_FREE))
+    rt_store_u64(s, S_STACK_FREE, first)
+    task_spin_unlock(s + S_STACK_LOCK)
+    base + TASK_STACK_BYTES - TASK_REC_BYTES
+}
+
+/// Gives a finished task's stack back.
+@overflow(wrap)
+priv fn task_stack_give(s: u64, w: u64, t: u64) {
+    let kept = rt_load_u64(w, W_FREE_LEN)
+    if kept < W_FREE_MAX {
+        rt_store_u64(t, T_NEXT, rt_load_u64(w, W_FREE))
+        rt_store_u64(w, W_FREE, t)
+        rt_store_u64(w, W_FREE_LEN, kept + 1u64)
+        return
+    }
+    task_spin_lock(s + S_STACK_LOCK)
+    rt_store_u64(t, T_NEXT, rt_load_u64(s, S_STACK_FREE))
+    rt_store_u64(s, S_STACK_FREE, t)
+    task_spin_unlock(s + S_STACK_LOCK)
+}
+
+/// Runs `code` over the `pay`-byte packet at `env` as a new task counted on `live`, which the caller
+/// has already raised. `false` when there is no memory for a stack.
+@overflow(wrap)
+pub fn task_spawn(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    let s = task_sched()
+    let t = task_stack_take(s)
+    if t == 0u64 { return false }
+    if false { let _ = task_entry(0u64) }
+    provide { TaskSwitchSys } {
+        let _ = TaskSwitchSys.init(t, t, std.ffi.CFn.raw(TaskSwitchSys.entry()), t)
+    }
+    rt_store_u64(t, TASK_CTX_SELF, t)
+    rt_store_u64(t, T_LIVE, live)
+    rt_store_u64(t, T_CODE, code)
+    rt_store_u64(t, T_PAY, pay)
+    rt_store_u64(t, T_TIMER, 0u64)
+    rt_store_u64(t, T_LINKED, 0u64)
+    let at = if pay <= JOB_INLINE { t + T_PACKET } else { rt_alloc_host(pay) }
+    if at == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+    if pay != 0u64 { rt_memcpy(at, 0u64, env, 0u64, pay) }
+    rt_store_u64(t, T_ENV, at)
+    let w = tls_get(TLS_TASK_WORKER)
+    // A new task queues behind the one its parent may be about to wake.
+    if w == 0u64 { sched_ready(s, t) } else { worker_push(w, t); sched_kick(s) }
+    true
+}
+
+/// The first and last frame on a task's stack.
+@c_fn("blood_rt_task_entry")
+@overflow(wrap)
+pub fn task_entry(t: u64) -> u64 {
+    if t == 0u64 { return 0u64 }
+    provide { JobSys } { JobSys.run(rt_load_u64(t, T_CODE), rt_load_u64(t, T_ENV)) }
+    // A `region { }` in the job gave this task an arena of its own.
+    let base = rt_state_get(STATE_ARENA_BASE)
+    if base != 0u64 {
+        arena_release()
+        rt_state_set(STATE_ARENA_BASE, 0u64)
+        rt_state_set(STATE_ARENA_WM, 0u64)
+        arena_block_free(base)
+    }
+    rt_store_u64(t, T_ACTION, TASK_ACT_DONE)
+    provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
+    0u64
+}
+
+/// Retires `t` on its worker: frees its stack, takes it off its scope and wakes whoever waits for it.
+@overflow(wrap)
+priv fn task_finish(s: u64, w: u64, t: u64) {
+    let live = rt_load_u64(t, T_LIVE)
+    let pay = rt_load_u64(t, T_PAY)
+    let env = rt_load_u64(t, T_ENV)
+    // A boxed task's first captured word is its outcome box; any other word wakes nobody.
+    let cell = if pay < 8u64 { 0u64 } else { pool_freeze_word_at(env) }
+    if pay > JOB_INLINE { rt_free_host(env) }
+    task_stack_give(s, w, t)
+    let prev = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst)
+    // From here on the scope may be gone; both wakes use addresses alone.
+    if cell != 0u64 { task_wake(s, cell, std.u64.MAX) }
+    if (prev & LIVE_PLACE_BIT) != 0u64 || ((prev & LIVE_DRAIN_BIT) != 0u64 && (prev & LIVE_COUNT) == 1u64) {
+        task_wake(s, live, std.u64.MAX)
+    }
+}
+
+/// Waits until the outcome box at `cell` is settled or, with no box, fewer than `cap` children are
+/// counted on `live`.
+@overflow(wrap)
+pub fn task_wait(live: u64, cell: u64, cap: u64) {
+    loop {
+        if pool_waited(live, cell, cap) { break }
+        if cell != 0u64 {
+            let seen = std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.SeqCst)
+            if (seen & TASK_BOX_TERMINAL_MASK) == 0u64 { std.rt.park_u32(cell, (seen & 0xFFFF_FFFFu64).to_u32()) }
+            continue
+        }
+        let v = std.rt.atomic_fetch_or_at<u64>(live, if cap <= 1u64 { LIVE_DRAIN_BIT } else { LIVE_PLACE_BIT }, std.sync.Ordering.SeqCst)
+        let count = v & LIVE_COUNT
+        if count >= cap { std.rt.park_u32(live, count.to_u32()) }
+        continue
+    }
+}
+
+/// Lets other tasks run. Outside a task it yields the thread.
+@overflow(wrap)
+pub fn task_yield() {
+    let t = task_current()
+    if t == 0u64 { pool_yield(); return }
+    rt_store_u64(t, T_ACTION, TASK_ACT_YIELD)
+    provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
+}
+
+// ---- The hook behind `park_u32` and `wake_*_u32` ----
+
+/// Parks the running task until a wake on `addr`, `timeout_ns` (`0` for none) or a changed `*addr`.
+@overflow(wrap)
+priv fn task_park(t: u64, addr: u64, expected: u64, timeout_ns: u64) {
+    let deadline = if timeout_ns == 0u64 { 0u64 } else { add_sat_u64(std.rt.monotonic_ns(), timeout_ns) }
+    rt_store_u64(t, T_ADDR, addr)
+    rt_store_u64(t, T_EXPECT, expected)
+    rt_store_u64(t, T_DEADLINE, deadline)
+    rt_store_u64(t, T_ACTION, TASK_ACT_PARK)
+    provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
+}
+
+/// Wakes tasks and, when some thread is parked in the kernel, threads waiting on `addr`.
+@overflow(wrap)
+priv fn task_wake(s: u64, addr: u64, limit: u64) {
+    let _ = lot_wake(s, addr, limit)
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_THREAD_PARKS), std.sync.Ordering.SeqCst) != 0u32 {
+        std.rt.wake_all_u32_raw(addr)
+    }
+}
+
+/// Serves [[TASK_OP_PARK]] and [[TASK_OP_WAKE]] for `std` code that never names the scheduler.
+@c_fn("blood_rt_task_hook")
+@overflow(wrap)
+pub fn task_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    if op == TASK_OP_PARK {
+        task_park(tls_get(TLS_TASK), a0, a1, a2)
+        0u64
+    } else { lot_wake(s, a0, a1) }
+}
+
+// ---- Startup ----
+
+/// Whether stackful tasks run in this process, starting the scheduler on the first ask. `false`
+/// under the VM, on hosts and image kinds that cannot switch stacks, and when memory ran out.
+@overflow(wrap)
+pub fn task_sched_ready() -> bool {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return false }
+    let state = std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_STATE), std.sync.Ordering.Acquire)
+    if state >= TASK_STATE_ON { state == TASK_STATE_ON } else { task_sched_start() }
+}
+
+@inline
+@overflow(wrap)
+priv fn task_sched() -> u64 {
+    let lo = std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_LO), std.sync.Ordering.Relaxed).to_u64()
+    lo | (std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_HI), std.sync.Ordering.Relaxed).to_u64() << 32u64)
+}
+
+@cold
+@overflow(wrap)
+priv fn task_sched_start() -> bool {
+    let at = root_at(ROOT_TASK_STATE)
+    if !std.rt.atomic_cas_at<u32>(at, TASK_STATE_OFF, TASK_STATE_STARTING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1 {
+        loop {
+            let state = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.Acquire)
+            if state != TASK_STATE_STARTING { return state == TASK_STATE_ON }
+            std.rt.park_u32_raw(at, TASK_STATE_STARTING)
+        }
+    }
+    let s = task_sched_make()
+    if s != 0u64 {
+        std.rt.atomic_store_at<u32>(root_at(ROOT_TASK_SCHED_LO), (s & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(root_at(ROOT_TASK_SCHED_HI), (s >> 32u64).to_u32(), std.sync.Ordering.Relaxed)
+    }
+    std.rt.atomic_store_at<u32>(at, if s == 0u64 { TASK_STATE_UNSUPPORTED } else { TASK_STATE_ON }, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32_raw(at)
+    s != 0u64
+}
+
+/// Maps the scheduler, its workers and its lot as one zeroed block. `0` where tasks cannot run.
+@cold
+@overflow(wrap)
+priv fn task_sched_make() -> u64 {
+    let width = std.num.max<u64>(provide { std.os.Libc } { pool_width() }, 1u64)
+    let lot_at = S_BYTES + width * W_BYTES
+    let bytes = lot_at + LOT_BUCKETS * LOT_BUCKET_BYTES
+    let s = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0u64, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE, -1, 0u64,
+        )
+    }
+    if s == std.rt.MAP_FAILED || s == 0u64 { return 0u64 }
+    // The lot is still blank, so its foot serves as the scratch record and stack of the probe.
+    let probe = s + lot_at + 4096u64
+    if provide { TaskSwitchSys } { TaskSwitchSys.init(probe, probe, 0u64, 0u64) } == 0u64 {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(s, bytes) }
+        return 0u64
+    }
+    task_zero_words(probe - 256u64, 128u64)
+    if false { let _ = task_hook(0u64, 0u64, 0u64, 0u64, 0u64) }
+    rt_store_u64(s, S_HOOK, std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.hook() }))
+    rt_store_u64(s, S_WORKERS, s + S_BYTES)
+    rt_store_u64(s, S_LOT, s + lot_at)
+    rt_store_u64(s, S_WIDTH, width)
+    rt_store_u64(s, S_TIMER_NEXT, std.u64.MAX)
+    // Worker threads allocate, so settle how a foreign free reaches its owner first.
+    rt_latch_slow_free()
+    s
+}
+
+/// Zeroes `words` words at `at`.
+@overflow(wrap)
+priv fn task_zero_words(at: u64, words: u64) {
+    for i in 0u64..words { rt_store_u64(at, i * 8u64, 0u64) }
+}
