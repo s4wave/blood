@@ -401,10 +401,10 @@ test "a constant state slot addresses its cell directly from typed frame constan
     assert reg_ssa(fe, 9) == "0" && reg_uint_const(fe, 9) is Option.None
     let get_out: str = ""
     state_get_op(mut get_out, mut fe, 0, 1)
-    assert get_out == "  %sca_0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %r_0 = load i64, ptr %sca_0, align 8\n"
+    assert get_out == "  %sca_0 = ${tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_heap_allocs")}\n  %r_0 = load i64, ptr %sca_0, align 8\n"
     let set_out: str = ""
     state_set_op_for(mut set_out, mut fe, 3, 2, RtMode.Program, LlvmTarget.X86_64Linux)
-    assert set_out == "  %sca_1 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_buffer_copies)\n  store i64 %r_2, ptr %sca_1, align 8\n"
+    assert set_out == "  %sca_1 = ${tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_buffer_copies")}\n  store i64 %r_2, ptr %sca_1, align 8\n"
     assert fe.tls_refs.contains("@__blood_heap_allocs") && fe.tls_refs.contains("@__blood_buffer_copies")
     let value_out: str = ""
     state_get_op(mut value_out, mut fe, 2, 0)
@@ -434,7 +434,7 @@ test "a constant state slot addresses its cell directly from typed frame constan
     assert reg_uint_const(raw_text_fe, 0) == Option.Some(4)
     let baked_const_out: str = ""
     state_get_op(mut baked_const_out, mut raw_text_fe, 1, 0)
-    assert baked_const_out == "  %sca_0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %r_1 = load i64, ptr %sca_0, align 8\n"
+    assert baked_const_out == "  %sca_0 = ${tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_heap_allocs")}\n  %r_1 = load i64, ptr %sca_0, align 8\n"
 }
 
 /// A `RtStateGet`/`RtStateSet` unit addresses a constant slot's cell directly and declares every
@@ -479,7 +479,7 @@ test "state cell units declare and load their cells, and the emitted unit compil
         let ir = emit_fn_unit(fixture_unit_input_with(w, 2, StepCount.Off, false, [slot_ref])?)?
         assert ir.contains("@__blood_buffer_copies = external dso_local thread_local(initialexec) global i64, align 8")
         assert ir.contains("@__blood_argc = external hidden global i32, align 4")
-        assert ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_buffer_copies)") && ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)")
+        assert ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_buffer_copies")) && ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_copy_deadline"))
         assert ir.contains("getelementptr inbounds i8, ptr @__blood_argc, i64 0")
         assert !ir.contains("@__blood_rt_state_get(i8 14)")
         assert !ir.contains("@__blood_rt_state_set(i8 9)")

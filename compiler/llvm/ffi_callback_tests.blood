@@ -1002,7 +1002,7 @@ test "a trampoline on a foreign pthread frees the arena it adopted, and clang-23
     let cb = CCallback { params: [CParam.Int { scalar: BirScalar.I64 }, CParam.Int { scalar: BirScalar.I64 }, CParam.Handle { nullable: false }], ret: CRet.Int { scalar: BirScalar.I32 }, target: Option.Some(2), captures: 2, ctx_param: Option.Some(2u8) }
     let ir: str = ""
     trampoline_ir(mut ir, m, mut memo, mut traps, LlvmTarget.X86_64Linux, unit_flags(), 2, cb)?
-    assert ir.contains("%cb_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
+    assert ir.contains("%cb_base_p = ${tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_arena_base")}") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
     assert ir.contains("br i1 %cb_arena_owned, label %cb_arena_out") && ir.contains("call void @__blood_cb_arena_exit()")
     assert ir.contains("cb_arena_out:") && ir.contains("cb_ret:")
     assert tracked_meta(memo).tls.contains("@__blood_arena_base") && tracked_meta(memo).tls.contains("@__blood_arena_wm")

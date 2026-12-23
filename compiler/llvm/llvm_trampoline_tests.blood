@@ -60,7 +60,7 @@ test "a mutable slice crosses a trampoline without readonly, a record slot takes
     assert ir.contains("store i64 %p1, ptr %pa1, align 4")
     assert ir.contains("ptr nonnull align 4 %pa1") && !ir.contains("readonly align 4 %pa1")
     assert !ir.contains("@__blood_cbctx_")
-    assert ir.contains("%cb_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
+    assert ir.contains("%cb_base_p = ${tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_arena_base")}") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
     assert ir.contains("call void @__blood_cb_arena_exit()")
     assert tracked_meta(memo).tls.contains("@__blood_arena_wm") && tracked_meta(memo).tls.contains("@__blood_arena_base")
 }

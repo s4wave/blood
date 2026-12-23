@@ -584,9 +584,9 @@ test "stack_capture_cell gates RetainUntilReturn spill on heap deadline and keep
         let u_use = fixture_unit_input(w_pkt.clone(), 0, StepCount.Off, false)?
         let u_pkt = fixture_with_runtime(fixture_unit_input(w_pkt.clone(), 3, StepCount.Off, false)?, m_pkt.clone(), rt_names.clone())?
         let ir_pkt = emit_fn_unit(u_pkt.clone())?
-        assert ir_pkt.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)")
-        assert ir_pkt.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)")
-        assert ir_pkt.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_bytes)")
+        assert ir_pkt.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_heap_allocs"))
+        assert ir_pkt.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_heap_deadline"))
+        assert ir_pkt.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_heap_bytes"))
         assert ir_pkt.contains("call void @__blood_trap_heap_budget_exceeded(")
         assert ir_pkt.contains("call void @free(")
         let pos_cmp = ir_pkt.find("icmp uge i64 %scha_")?

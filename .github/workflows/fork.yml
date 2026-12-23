@@ -56,4 +56,4 @@ jobs:
           "$RUNNER_TEMP/tc/blood" --version
       - name: Test tasks, waits and the runtime
         run: |
-          "$RUNNER_TEMP/tc/blood" test std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood
+          "$RUNNER_TEMP/tc/blood" test --timeout 300 std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood
