@@ -350,7 +350,7 @@ test "counterexample (Finding 1 & 5): PerfCounter.HeapAllocs declares @__blood_h
     assert !emitted.meta.tls.contains("@__blood_heap_deadline")
     assert ir == emit_fn_unit(inp)?
     assert ir.contains("@__blood_heap_allocs = external dso_local thread_local(initialexec) global i64, align 8\n")
-    assert ir.contains("@llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)")
+    assert ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_heap_allocs"))
 
     let dropped_rt = inp.clone()
     dropped_rt.rt_decls = Vec.new()
@@ -375,7 +375,7 @@ test "PerfCounter.HeapBytes and BufferCopies declare exact TLS symbols, stay abs
         assert !emitted.meta.tls.contains("@__blood_heap_allocs")
         assert ir == emit_fn_unit(inp)?
         assert ir.contains("${want} = external dso_local thread_local(initialexec) global i64, align 8\n")
-        assert ir.contains("@llvm.threadlocal.address.p0(ptr ${want})")
+        assert ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, want))
         assert !ir.contains(other)
         let dropped_rt = inp.clone()
         dropped_rt.rt_decls = Vec.new()
@@ -869,7 +869,7 @@ test "a fn unit with arena use declares no arena TLS symbol its body does not re
     let inp = fixture_unit_input(w, 1, StepCount.Off, false)?
     let ir = emit_fn_unit(inp)?
     assert ir.contains("@__blood_arena_wm")
-    assert ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)")
+    assert ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_arena_wm"))
     assert ir.contains("load i64, ptr %__tls.__blood_arena_wm")
     assert !ir.contains("@__blood_arena_base")
     assert !ir.contains("@__blood_arena_cap")

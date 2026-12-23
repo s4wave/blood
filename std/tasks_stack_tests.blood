@@ -172,7 +172,8 @@ test "stackful tasks each time out on an empty channel" {
 }
 
 /// Waits for its turn inside a step and an allocation budget, while other tasks spend far more.
-@budget(max_steps: 100000, max_heap_allocs: 2)
+/// A receiver pays for the channel's queue when it is the one to grow it.
+@budget(max_steps: 100000, max_heap_allocs: 32)
 priv fn stack_frugal(turn: std.sync.Channel<u64>) -> u64 {
     let got = try turn.recv()
     let .Ok(v) = got else { return 0 }

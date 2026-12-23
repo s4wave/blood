@@ -802,6 +802,7 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
 }
 
 priv fn push_freestanding_unwind_and_jobs(mut out: str, link: str) {
+    push_task_switch_stubs(mut out, link)
     push_ir_fn(mut out, "define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0", [
         ("entry", ["%c32 = trunc i64 %code to i32", "%e32 = trunc i64 %env to i32", "%fp = inttoptr i32 %c32 to ptr", "%ep = inttoptr i32 %e32 to ptr", "%wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "%wm = load i64, ptr %wmp, align 8", "%r = call fastcc i8 %fp(ptr %ep)", "%dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%dh = load ptr, ptr %dp, align 4", "%has = icmp ne ptr %dh, null", "br i1 %has, label %restore, label %fast"]),
         ("restore", ["call void @__blood_arena_restore(i64 %wm)", "ret void"]),
