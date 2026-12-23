@@ -1,0 +1,13 @@
+namespace std.rt;
+
+test "a stackful task's thread-local list names every hot-lease word" {
+    let (lease, abi): (bool, bool) = (false, false)
+    for i in 0u64..TASK_TLS_WORDS.len() {
+        if TASK_TLS_WORDS[i] == std.hot.TLS_HELD_HOT_LEASE { lease = true }
+        if TASK_TLS_WORDS[i] == std.hot.TLS_HOT_LEASE_UNWIND_ABI { abi = true }
+        for j in 0u64..i { assert TASK_TLS_WORDS[i] != TASK_TLS_WORDS[j] }
+    }
+    assert lease && abi
+    assert TASK_CTX_SELF == TASK_CTX_SAVED + (TASK_TLS_WORDS.len() - 1u64) * 8u64
+    assert TASK_TLS_WORDS[TASK_TLS_WORDS.len() - 1u64] == TLS_TASK
+}

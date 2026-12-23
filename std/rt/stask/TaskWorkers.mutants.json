@@ -1,0 +1,42 @@
+[
+  {
+    "name": "give the search back without looking again",
+    "replace": [
+      [
+        "IF queue > 0 THEN \"kick\" ELSE \"done\"",
+        "\"done\""
+      ]
+    ],
+    "expect": "AllRun"
+  },
+  {
+    "name": "sleep without looking after joining the idle list",
+    "replace": [
+      [
+        "IF queue > 0 /\\ search = \"none\"",
+        "IF FALSE"
+      ]
+    ],
+    "expect": "AllRun"
+  },
+  {
+    "name": "read the watcher before ending its watch",
+    "replace": [
+      [
+        "wake' = wake \\cup {watcher}",
+        "wake' = wake \\cup {CHOOSE w \\in Workers : TRUE}"
+      ]
+    ],
+    "expect": "WordExpected"
+  },
+  {
+    "name": "find work without passing the search on",
+    "replace": [
+      [
+        "IF queue > 0 /\\ idle # {}",
+        "IF FALSE"
+      ]
+    ],
+    "expect": "AllRun"
+  }
+]

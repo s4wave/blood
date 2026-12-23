@@ -1517,10 +1517,10 @@ priv fn rt_sanitize_init() -> u64 {
                 let (_, tagged): (u32, bool) = std.rt.atomic_cas_at<u32>(
                     latch, v, v | SAN_LATCH_MT, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
                 );
-                if tagged { std.rt.park_u32(latch, v | SAN_LATCH_MT) }
+                if tagged { std.rt.park_u32_raw(latch, v | SAN_LATCH_MT) }
                 continue(n)
             } else {
-                std.rt.park_u32(latch, v);
+                std.rt.park_u32_raw(latch, v);
                 continue(n)
             }
         } else if (cur & POOL_WORKER_BIT) != 0u64 || pool_state() != POOL_IDLE {
@@ -1708,10 +1708,10 @@ priv fn rt_latch_slow_free() {
                 let (_, tagged): (u32, bool) = std.rt.atomic_cas_at<u32>(
                     latch, v, v | SAN_LATCH_MT, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
                 );
-                if tagged { std.rt.park_u32(latch, v | SAN_LATCH_MT) }
+                if tagged { std.rt.park_u32_raw(latch, v | SAN_LATCH_MT) }
                 continue(n)
             } else {
-                std.rt.park_u32(latch, v);
+                std.rt.park_u32_raw(latch, v);
                 continue(n)
             }
         } else {

@@ -1,0 +1,207 @@
+/// Native runs of [[StackTasks]]: many more waiting tasks than threads, over every kind of wait.
+namespace std.tasks
+
+priv fn stack_join_all(move tasks: Vec<Task<(), NoError>>) needs { Tasks } {
+    Vec.drain_with(move tasks) { move t => Task.join_ok(move t) }
+}
+
+priv fn stack_add_one(m: std.sync.Mutex<u64>, pause: bool) needs { std.sys.Clock } {
+    std.sync.Mutex.with(m) { mut v =>
+        v = v + 1
+        if pause { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+/// stack_contended has n tasks add to one counter under a mutex, sleeping while some of them hold it.
+priv fn stack_contended(n: u64, rounds: u64) -> u64 needs { Tasks, std.sys.Clock } {
+    let m = std.sync.Mutex.new<u64>(0)
+    scope {
+        let tasks: Vec<Task<(), NoError>> = Vec.new_linear()
+        for i in 0..n {
+            tasks.push_linear(fork {
+                for r in 0..rounds {
+                    stack_add_one(m, (i + r) % 997 == 0)
+                }
+            })
+        }
+        stack_join_all(move tasks)
+    }
+    std.sync.Mutex.into_inner(move m)
+}
+
+/// stack_nested4 starts a tree of scopes four deep, each waiting for its children, and counts the leaves.
+priv fn stack_nested0(width: u64) -> u64 needs { Tasks } { width / width }
+
+priv fn stack_nested1(width: u64) -> u64 needs { Tasks } {
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..width { kids.push_linear(fork { sum.fetch_add(stack_nested0(width), .SeqCst); () }) }
+        stack_join_all(move kids)
+    }
+    std.sync.Atomic.into_inner(move sum)
+}
+
+priv fn stack_nested2(width: u64) -> u64 needs { Tasks } {
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..width { kids.push_linear(fork { sum.fetch_add(stack_nested1(width), .SeqCst); () }) }
+        stack_join_all(move kids)
+    }
+    std.sync.Atomic.into_inner(move sum)
+}
+
+priv fn stack_nested3(width: u64) -> u64 needs { Tasks } {
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..width { kids.push_linear(fork { sum.fetch_add(stack_nested2(width), .SeqCst); () }) }
+        stack_join_all(move kids)
+    }
+    std.sync.Atomic.into_inner(move sum)
+}
+
+priv fn stack_nested4(width: u64) -> u64 needs { Tasks } {
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..width { kids.push_linear(fork { sum.fetch_add(stack_nested3(width), .SeqCst); () }) }
+        stack_join_all(move kids)
+    }
+    std.sync.Atomic.into_inner(move sum)
+}
+
+/// stack_pipeline sends n values from several producers through a channel of cap places to several
+/// consumers, and returns the sum received.
+priv fn stack_pipeline(producers: u64, consumers: u64, n: u64, cap: u64) -> u64 needs { Tasks } {
+    let ch = std.sync.Channel.new<u64>(cap)
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let ends: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..consumers {
+            ends.push_linear(fork {
+                loop {
+                    let got = try ch.recv()
+                    let .Ok(v) = got else { break }
+                    sum.fetch_add(v, .SeqCst)
+                    ()
+                }
+            })
+        }
+        scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for _ in 0..producers { kids.push_linear(fork { for i in 1..n + 1 { ch.send(i) } }) }
+            stack_join_all(move kids)
+        }
+        std.sync.Channel.close(ch)
+        Vec.drain_with(move ends) { move t => Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move ch)
+    std.sync.Atomic.into_inner(move sum)
+}
+
+/// stack_timeouts has n tasks wait on a channel that stays empty, and counts those that timed out.
+priv fn stack_timeouts(n: u64) -> u64 needs { Tasks } {
+    let ch = std.sync.Channel.new<u64>(0)
+    let late = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for i in 0..n {
+            kids.push_linear(fork {
+                if ch.recv_timeout(1_000_000 + i * 1000) is .Err(_) { late.fetch_add(1, .SeqCst); () }
+            })
+        }
+        stack_join_all(move kids)
+    }
+    std.sync.Channel.release(move ch)
+    std.sync.Atomic.into_inner(move late)
+}
+
+/// Tasks that all wait on one flag, far past the pool's limit of waiting threads.
+priv fn stack_parked(n: u64) -> (u64, u64) needs { Tasks } {
+    let gate = std.sync.WaitFlag.new()
+    let up = std.sync.Latch.new(n)
+    let down = std.sync.Atomic.new(0u64)
+    let seen: u64 = 0
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..n {
+            kids.push_linear(fork {
+                up.count_down()
+                let _ = gate.wait_timeout(30_000_000_000)
+                down.fetch_add(1, .SeqCst)
+                ()
+            })
+        }
+        up.wait()
+        seen = down.load(.SeqCst)
+        gate.notify_all()
+        stack_join_all(move kids)
+    }
+    gate.close()
+    (seen, std.sync.Atomic.into_inner(move down))
+}
+
+test "stackful tasks wait by the thousand on one flag" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } { assert stack_parked(5000) == (0, 5000) }
+}
+
+test "stackful tasks hold a mutex across a sleep" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Clock.Live, StackTasks } { assert stack_contended(300, 50) == 15000 }
+}
+
+test "stackful scopes nest and join their children" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } { assert stack_nested4(6) == 1296 }
+}
+
+test "stackful tasks pass every value through rendezvous and buffered channels" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        assert stack_pipeline(16, 16, 500, 0) == 16 * 125250
+        assert stack_pipeline(8, 64, 500, 3) == 8 * 125250
+    }
+}
+
+test "stackful tasks each time out on an empty channel" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } { assert stack_timeouts(2000) == 2000 }
+}
+
+/// Waits for its turn inside a step and an allocation budget, while other tasks spend far more.
+@budget(max_steps: 4000, max_heap_allocs: 2)
+priv fn stack_frugal(turn: std.sync.Channel<u64>) -> u64 {
+    let got = try turn.recv()
+    let .Ok(v) = got else { return 0 }
+    v
+}
+
+priv fn stack_spend(n: u64) -> u64 {
+    let sum = 0u64
+    for i in 0..n {
+        let v: Vec<u64> = Vec.with_capacity(64)
+        v.push(i)
+        sum = sum + v[0]
+    }
+    sum
+}
+
+test "a stackful task's budgets count only its own work" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        let turn = std.sync.Channel.new<u64>(0)
+        let sum = std.sync.Atomic.new(0u64)
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for _ in 0u64..200 { kids.push_linear(fork { sum.fetch_add(stack_frugal(turn), .SeqCst); () }) }
+            for _ in 0u64..8 { kids.push_linear(fork { assert stack_spend(20000) == 199990000 }) }
+            for _ in 0u64..200 { turn.send(1) }
+            stack_join_all(move kids)
+        }
+        std.sync.Channel.release(move turn)
+        assert std.sync.Atomic.into_inner(move sum) == 200
+    }
+}

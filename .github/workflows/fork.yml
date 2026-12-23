@@ -1,0 +1,58 @@
+name: fork
+
+# The checks of s4wave/blood: upstream's workflows run only in its own repository.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.repository == 's4wave/blood'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            sha256: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+          - runner: macos-15
+            platform: macos-arm64
+            sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      SEED: https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install Clang and LLD
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy clang-18 lld-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Fetch the seed compiler
+        run: |
+          mkdir -p "$RUNNER_TEMP/seed" "$RUNNER_TEMP/tc"
+          cd "$RUNNER_TEMP/seed"
+          curl -fsSL --retry 3 -o seed.tar.gz "$SEED"
+          echo "${{ matrix.sha256 }}  seed.tar.gz" | shasum -a 256 -c -
+          tar -xzf seed.tar.gz
+      - name: Build the compiler
+        run: |
+          "$RUNNER_TEMP/seed/blood" build --dev blood.drive.main -o "$RUNNER_TEMP/tc/blood"
+          "$RUNNER_TEMP/tc/blood" build --std-store "$RUNNER_TEMP/tc/std-store"
+          "$RUNNER_TEMP/tc/blood" --version
+      - name: Test tasks, waits and the runtime
+        run: |
+          "$RUNNER_TEMP/tc/blood" test std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood
