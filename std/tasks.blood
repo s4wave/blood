@@ -2223,6 +2223,8 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
 ///
 /// A C call, a file or socket call and a long computation hold their worker, as in [[PoolTasks]],
 /// which suits short CPU-bound jobs better: starting one there switches no stack.
+/// A task that waits inside a callback from C keeps its thread, and another thread takes over the
+/// worker's other tasks.
 ///
 /// Runs as [[Tasks.Deterministic]] under the VM's fibers, and as [[PoolTasks]] where stacks cannot be
 /// switched (Windows, x86-64 macOS, WebAssembly, and library or host images).

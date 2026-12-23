@@ -20,23 +20,29 @@ pub const TASK_SCHED_HOOK: u64 = 8u64
 pub const TLS_TASK: u64 = 360u64
 /// This thread's stackful-task worker block (word 46), `0` on every other thread.
 pub const TLS_TASK_WORKER: u64 = 368u64
+/// How many C callbacks into Blood are open on this thread (word 47). The C frames below them belong to
+/// the thread, so a task inside one never leaves it ([[task_pinned]]).
+pub const TLS_TASK_PIN: u64 = 376u64
 
 /// The [[RtTls]] words that describe what a task is doing rather than its thread: cancellation,
 /// scopes, traps, masks and held locks. They leave with a parked task and return with it. Allocator
-/// caches and [[TLS_TASK_WORKER]] stay with the thread.
+/// caches and [[TLS_TASK_WORKER]] stay with the thread, and [[TLS_TASK_PIN]] is `0` at every switch.
 ///
 /// `264` and `272` are `std.hot.TLS_HELD_HOT_LEASE` and `std.hot.TLS_HOT_LEASE_UNWIND_ABI`, by value
 /// because a trimmed `std` may leave `std.hot` out.
-pub const TASK_TLS_WORDS: [u64; 24] = [
+pub const TASK_TLS_WORDS: [u64; 25] = [
     TLS_POOL_RUN_HEAD, TLS_POOL_ROOT_TAG, std.sync.TLS_HELD_MUTEX, std.sync.TLS_EXPORT_DEPTH,
     TLS_CANCEL_CELL, TLS_CANCEL_HUB, TLS_POOL_SLOT_PAGE, TLS_POOL_SLOT_HINT, TLS_CANCEL_WAIT,
     TLS_JOB_TRAP_CODE, TLS_PENDING_BOX, TLS_PENDING_DROP, TLS_UNWIND_TRAP_CODE,
     TLS_UNWIND_BOX_HEAD, TLS_UNWIND_CLEANUP_HEAD, TLS_NATIVE_JOIN_LIVE, TLS_NATIVE_JOIN_CELL,
     264u64, 272u64, TLS_MASK_DEPTH, TLS_CONT_STATE,
-    TLS_JOB_ID, TLS_CONT_END, TLS_TASK,
+    TLS_JOB_ID, TLS_CONT_END, TLS_LOCKDEP, TLS_TASK,
 ]
 /// Where [[TLS_TASK]]'s saved word sits, seeded with the task's own address before its first run.
-priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 23u64 * 8u64
+priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 24u64 * 8u64
+/// Where [[TLS_LOCKDEP]]'s saved word sits, seeded with [[LOCKDEP_TLS_OFF]]: a held-lock list is 4 KiB
+/// from a table sized for threads, so lock-order checks leave stackful tasks out.
+priv const TASK_CTX_LOCKDEP: u64 = TASK_CTX_SAVED + 23u64 * 8u64
 
 /// The scheduler's words, after the switch context.
 priv const T_NEXT: u64 = 320u64
@@ -91,6 +97,11 @@ priv shareable extern service TaskSwitchSys {
 /// returns what was left. The scheduler lifts the limit while it runs on a task's stack, since the
 /// trap could otherwise come while it holds a lock.
 priv fn task_steps_set(left: u64) -> u64 { provide { TaskSwitchSys } { TaskSwitchSys.steps(left) } }
+
+/// Whether the running task must keep its thread while it waits, because C code below it on the stack
+/// is waiting for a callback to return.
+@inline
+priv fn task_pinned() -> bool { tls_get(TLS_TASK_PIN) != 0u64 }
 
 /// The record of the task running on this thread, or `0`.
 @inline

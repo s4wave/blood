@@ -1091,7 +1091,8 @@ priv fn push_cb_eh_enter(mut body: str, mut t: Tramp, mut memo: EmitMemo, mut tr
 /// Unlink the EH mark/mask sentinel (and leave `@__blood_export_frame`) pushed by
 /// [[push_cb_eh_enter]] or [[push_cb_mask_node]], emitted after post-call handle checks and
 /// arena/pool teardown on the normal-return and post-call `cb_abort` epilogues.
-pub fn push_cb_sentinel_pop(mut out: str, embeds_eh: bool, mask_node: bool, pal: u64) {
+pub fn push_cb_sentinel_pop(mut out: str, embeds_eh: bool, mask_node: bool, pin: bool, pal: u64) {
+    if pin { out.push(cb_task_unpin_ir()) }
     if embeds_eh {
         out.push(export_eh_mark_pop_ir("cb_", pal))
         out.push("  call void @__blood_export_leave(ptr %cb_xframe)\n")
@@ -1167,6 +1168,16 @@ priv fn push_cb_cont_node(mut body: str, mut t: Tramp, mut traps: TrapSiteTable,
     tramp_alloca(mut t, "%cb_csnode", "{ [4 x ptr], i64 }", 4u64 * ptr_bytes(target_ptr_width(target)) + 8u64, 8u64)?
     body.push(export_cont_node_push_ir("cb_", "%cb_csnode", rt_mode, target, "%cb_csave"))
 }
+
+/// Keeps a stackful task on its thread while C code waits for a callback it runs, as
+/// `@__blood_export_enter` does for an `@export` ([[std.rt.TLS_TASK_PIN]]). Reuses the address
+/// [[push_cb_cont_save_clear]] took, which stays good until [[cb_task_unpin_ir]].
+pub fn cb_task_pin_ir() -> str {
+    "  %cb_pin_p = getelementptr inbounds i8, ptr %css_tp, i64 ${std.rt.TLS_TASK_PIN}\n  %cb_pin_in = load i64, ptr %cb_pin_p, align 8\n  %cb_pin_up = add i64 %cb_pin_in, 1\n  store i64 %cb_pin_up, ptr %cb_pin_p, align 8\n"
+}
+
+/// Puts back the count [[cb_task_pin_ir]] raised.
+pub fn cb_task_unpin_ir() -> str { "  store i64 %cb_pin_in, ptr %cb_pin_p, align 8\n" }
 
 /// Which C entry point is lowering `CCallback.params` in [[tramp_lower_params]].
 @derive(Copy)

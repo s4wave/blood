@@ -195,12 +195,12 @@ priv fn win_fls_ensure_index() -> u32 {
                 let idx: u32 = provide { WinKernelSys } { WinKernelSys.fls_alloc(win_opt_ptr(dtor)) }
                 if idx == WIN_FLS_OUT_OF_INDEXES {
                     std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
+                    std.rt.wake_all_u32_raw(state_at)
                     break WIN_FLS_OUT_OF_INDEXES
                 }
                 std.rt.atomic_store_at<u32>(idx_at, idx, std.sync.Ordering.Release)
                 std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
-                std.rt.wake_all_u32(state_at)
+                std.rt.wake_all_u32_raw(state_at)
                 break idx
             }
             continue(spins)

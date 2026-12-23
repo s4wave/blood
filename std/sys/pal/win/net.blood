@@ -268,7 +268,7 @@ pub fn std.sys.wsa_ensure() fails { std.os.Errno } {
                 }
                 if rc == 0i32 && data.version == WSA_VERSION_2_2 {
                     std.rt.atomic_store_at<u32>(state_at, WSA_STATE_READY, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
+                    std.rt.wake_all_u32_raw(state_at)
                     break ()
                 } else {
                     if rc == 0i32 {
@@ -276,7 +276,7 @@ pub fn std.sys.wsa_ensure() fails { std.os.Errno } {
                     }
                     let err_code: i32 = if rc != 0i32 { rc } else { WSA_VERNOTSUPPORTED }
                     std.rt.atomic_store_at<u32>(state_at, WSA_STATE_UNINIT, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
+                    std.rt.wake_all_u32_raw(state_at)
                     fail std.os.Errno { code: std.sys.wsa_err_to_errno(err_code) }
                 }
             }

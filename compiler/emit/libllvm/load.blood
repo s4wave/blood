@@ -189,7 +189,7 @@ priv fn libllvm_unlock_root_bit(slot: u64, unlock_mask: u32, publish_bit: u32) {
         if won { break }
         continue
     }
-    std.rt.wake_all_u32(slot)
+    std.rt.wake_all_u32_raw(slot)
 }
 
 /// libLLVM opened dynamically (`dlopen` on POSIX, `LoadLibraryExW` on Windows), checked to be

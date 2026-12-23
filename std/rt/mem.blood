@@ -756,12 +756,12 @@ priv fn task_dispatch(op: u64, a0: u64, a1: u64, a2: u64) -> u64 {
 }
 
 /// Parks the running task instead of its thread, for at most `timeout_ns` when that is not `0`.
-/// `false` when no task runs here, and the caller parks the thread.
+/// `false` when no task runs here or the one that does cannot leave its thread, and the caller parks
+/// the thread.
 @overflow(wrap)
 pub fn task_try_park(addr: u64, expected: u32, timeout_ns: u64) -> bool {
     if !tasks_hooked() || rt_load_u64(rt_tls_addr<RtTls>(), TLS_TASK) == 0u64 { return false }
-    let _ = task_dispatch(TASK_OP_PARK, addr, expected.to_u64(), timeout_ns)
-    true
+    task_dispatch(TASK_OP_PARK, addr, expected.to_u64(), timeout_ns) != 0u64
 }
 
 /// Counts a thread into ([[ROOT_THREAD_PARKS]]) or out of a kernel park. Counted before the kernel
@@ -898,7 +898,8 @@ pub fn frame_address() -> u64 {
 pub const ONCE_SPIN_BEFORE_PARK: u64 = 64u64;
 
 /// Advances a once-init waiter: spins up to [[ONCE_SPIN_BEFORE_PARK]] iterations, then parks on
-/// `state_at == expected` until the initializer calls `wake_all_u32(state_at)`.
+/// `state_at == expected` until the initializer calls `wake_all_u32_raw(state_at)`. The park is raw, so
+/// a hooked `wake_all_u32` could skip it once stackful tasks run.
 @inline
 @overflow(trap)
 pub fn once_spin_or_park(state_at: u64, expected: u32, spins: u64) -> u64 {

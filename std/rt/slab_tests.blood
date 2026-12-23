@@ -720,7 +720,8 @@ test "RtTls TLS_FLAG_EXT_512 survives resets and spawn with zeroed tail" {
     assert ((san & TLS_FLAG_EXT_512) != 0) == ext0 && ((tls_get(TLS_FLAGS) & TLS_FLAG_EXT_512) != 0) == ext0
     tls_set(TLS_FLAGS, saved)
 
-    let main_tail_zero = for i in 32u64..64u64 { if tls_get(i * 8) != 0 { break false } } else { true }
+    // The runner may have come in through a C entry, which the pin word counts.
+    let main_tail_zero = for i in 32u64..64u64 { if i * 8 != TLS_TASK_PIN && tls_get(i * 8) != 0 { break false } } else { true }
     assert main_tail_zero
 
     let (w_ext, w_keep, w_tail_zero) = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
@@ -731,7 +732,7 @@ test "RtTls TLS_FLAG_EXT_512 survives resets and spawn with zeroed tail" {
                 tls_set(TLS_FLAGS, wf0 & 0xFFFF_FFFFu64)
                 let k = (tls_get(TLS_FLAGS) & TLS_FLAG_EXT_512) != 0
                 tls_set(TLS_FLAGS, wf0)
-                let tz = for i in 32u64..64u64 { if tls_get(i * 8) != 0 { break false } } else { true }
+                let tz = for i in 32u64..64u64 { if i * 8 != TLS_TASK_PIN && tls_get(i * 8) != 0 { break false } } else { true }
                 (e, k, tz)
             }
             match std.tasks.Task.join(move t) {

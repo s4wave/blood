@@ -90,7 +90,7 @@ priv fn stack_pipeline(producers: u64, consumers: u64, n: u64, cap: u64) -> u64 
             })
         }
         scope {
-        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
             for _ in 0..producers { kids.push_linear(fork { for i in 1..n + 1 { ch.send(i) } }) }
             stack_join_all(move kids)
         }
@@ -204,5 +204,47 @@ test "a stackful task's budgets count only its own work" {
         }
         std.sync.Channel.release(move turn)
         assert std.sync.Atomic.into_inner(move sum) == 200
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service StackCallbackSys {
+    fn bsearch(key: u64, base: u64, count: u64, size: u64, order: |u64, u64| -> i32) -> u64 = "bsearch";
+}
+
+priv fn stack_take(gate: std.sync.Channel<u64>) -> u64 {
+    let got = try gate.recv()
+    let .Ok(v) = got else { return 0 }
+    v
+}
+
+/// Waits inside a callback that the C library is waiting for, and again after it returned. `bsearch`
+/// asks once about its one element and never reads it.
+priv fn stack_wait_in_c(gate: std.sync.Channel<u64>) -> u64 {
+    let inside = std.sync.Atomic.new(0u64)
+    let found = provide { StackCallbackSys } {
+        StackCallbackSys.bsearch(8, 64, 1, 8, |_key, _item| -> i32 { inside.store(stack_take(gate), .SeqCst); 0i32 })
+    }
+    assert found == 64
+    std.sync.Atomic.into_inner(move inside) + stack_take(gate)
+}
+
+test "stackful tasks waiting in C callbacks leave the workers to other tasks" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { StackTasks } {
+        // Each waits on a thread of its own, so with no block handed on they would hold every worker.
+        let n = Tasks.width() * 2 + 8
+        for round in 0u64..3 {
+            let gate = std.sync.Channel.new<u64>(0)
+            let sum = std.sync.Atomic.new(0u64)
+            scope {
+                let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+                for _ in 0u64..n { kids.push_linear(fork { sum.fetch_add(stack_wait_in_c(gate), .SeqCst); () }) }
+                kids.push_linear(fork { for _ in 0u64..n * 2 { gate.send(round + 1) } })
+                stack_join_all(move kids)
+            }
+            std.sync.Channel.release(move gate)
+            assert std.sync.Atomic.into_inner(move sum) == n * 2 * (round + 1)
+        }
     }
 }
