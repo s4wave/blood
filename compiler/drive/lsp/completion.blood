@@ -39,6 +39,8 @@ priv struct LspStdDocs {
     priv pack: Option<Vec<u8>> = .None
     priv files: Set<str> = Set.new()
     priv functions: Map<str, LspMember> = Map.new()
+    /// The source of every other public declaration, which shapes are read from.
+    priv sources: Map<str, str> = Map.new()
 }
 
 /// Read the original signatures and comments of catalog-only functions
@@ -48,13 +50,16 @@ priv fn lsp_std_docs(lib: QueryStd, mut cache: LspStdDocs, path: str) needs { st
     let file = k2_std_frame_for(lib, mut cache.pack, path) ?? return
     for row in file.rows {
         if blood.ingest.vis_is_private(row.binding.name) { continue }
-        let .Some(sm) = row.source_map else { continue }
         let form = blood.ingest.slot_form_decode_view(row.form.view_of()) ?? continue
-        if !(blood.ingest.form_template_tag(form.canon) is .Some(.Fn)) { continue }
         let source = std.bytes.to_str(row.snippet.view_of()) ?? continue
         let full = blood.declared_join(row.projection.ns, row.projection.label)
-        let sig = extract_def_sig(source, full, "fn")
-        let docs = blood.ingest.sourcemap_docs(source, sm.prefix_bytes, sm.docs_len)
+        if !(blood.ingest.form_template_tag(form.canon) is .Some(.Fn)) {
+            cache.sources.insert(full, source)
+            continue
+        }
+        let sig = lsp_fn_header(extract_def_sig(source, full, "fn"))
+        // An intrinsic has no body to map, so it carries no docs here.
+        let docs = if row.source_map is .Some(sm) { blood.ingest.sourcemap_docs(source, sm.prefix_bytes, sm.docs_len) } else { "" }
         cache.functions.insert(full.clone(), LspMember { name: defs_last_segment(full), sig, docs })
     }
 }
@@ -67,10 +72,36 @@ priv fn lsp_std_members(mut members: Map<str, Vec<LspStdMember>>, decls: Vec<V2D
         let full = k2_display(d.name)
         let at = k2_last_dot(full) ?? continue
         let leaf = full[at + 1..full.len()]
-        if leaf == "" || !lsp_is_ident_byte(leaf.byte(0)) { continue }
+        // `@derive` declares `Eq_for_Point` and the like, which nobody writes.
+        if leaf == "" || !lsp_is_ident_byte(leaf.byte(0)) || leaf.contains("_for_") && defs_is_type_segment(leaf) { continue }
         members.push_entry<str, LspStdMember>(full[0..at].clone(), LspStdMember { name: leaf.clone(), path: d.path.clone() })
     }
 }
+
+/// CompletionItemKind values from LSP 3.17.
+priv const LSP_KIND_METHOD: u32 = 2
+priv const LSP_KIND_FUNCTION: u32 = 3
+priv const LSP_KIND_FIELD: u32 = 5
+priv const LSP_KIND_VARIABLE: u32 = 6
+priv const LSP_KIND_INTERFACE: u32 = 8
+priv const LSP_KIND_MODULE: u32 = 9
+priv const LSP_KIND_ENUM: u32 = 13
+priv const LSP_KIND_KEYWORD: u32 = 14
+priv const LSP_KIND_ENUM_MEMBER: u32 = 20
+priv const LSP_KIND_CONSTANT: u32 = 21
+priv const LSP_KIND_STRUCT: u32 = 22
+
+/// Words offered where a name can start.
+priv const LSP_KEYWORDS: [str; 47] = [
+    "assert", "break", "catch", "const", "continue", "defer", "else", "ensures", "enum", "errdefer",
+    "extern", "fail", "fails", "false", "fn", "for", "fork", "from", "if", "impl", "in", "is", "layer",
+    "let", "linear", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide", "pub",
+    "requires", "return", "scope", "service", "struct", "test", "trait", "true", "try", "type", "view",
+    "where", "while",
+]
+priv const LSP_PRIMITIVES: [str; 14] = [
+    "bool", "buf", "f16", "f32", "f64", "i16", "i32", "i64", "i8", "str", "u16", "u32", "u64", "u8",
+]
 
 priv struct LspSuggestions {
     priv prefix: str
@@ -78,6 +109,7 @@ priv struct LspSuggestions {
     priv items: Vec<blood.lsp.CompletionItem> = []
 }
 
+/// The first suggestion of a name wins, so add the nearest scope first.
 priv fn LspSuggestions.add(mut s: LspSuggestions, name: str, kind: u32, detail: str, docs: str) {
     if name == "" || name == "_" || !name.starts_with(s.prefix) || !s.seen.insert(name.clone()) { return }
     let documentation: Option<blood.lsp.MarkupContent> = if docs == "" {
@@ -85,12 +117,20 @@ priv fn LspSuggestions.add(mut s: LspSuggestions, name: str, kind: u32, detail: 
     } else {
         .Some(blood.lsp.MarkupContent { kind: blood.lsp.MARKUP_MARKDOWN, value: docs.clone() })
     }
-    s.items.push(blood.lsp.CompletionItem { label: name.clone(), kind, detail: detail.clone(), documentation })
+    // Locals and members sort before globals, and keywords come last.
+    let rank = if kind == LSP_KIND_FIELD || kind == LSP_KIND_VARIABLE || kind == LSP_KIND_ENUM_MEMBER { "0" }
+        else if kind == LSP_KIND_KEYWORD { "2" }
+        else { "1" }
+    s.items.push(blood.lsp.CompletionItem {
+        label: name.clone(), kind, detail: detail.clone(), documentation, sort_text: "$rank$name",
+    })
 }
 
+/// Parse the file with an identifier at the cursor. When the rest of the file no longer fits, close
+/// what is open at the cursor, first supplying what an unfinished arm, header or binding still needs.
 priv fn lsp_completion_tree(text: str, start: u64, end: u64) -> Option<blood.Surface> {
     let before = text[0..start].clone()
-    before.push("bloodCursor")
+    before.push(LSP_CURSOR)
     // The inserted token must be an identifier, not part of a string or comment.
     let tokens = blood.parse_lex(before) ?? return .None
     if tokens.len() < 2 || tokens[tokens.len() - 2].span.lo.to_u64() != start { return .None }
@@ -104,31 +144,12 @@ priv fn lsp_completion_tree(text: str, start: u64, end: u64) -> Option<blood.Sur
         else if t.text == "{" { closers.push("}") }
         else if t.text == ")" || t.text == "]" || t.text == "}" { let _ = closers.pop() ?? return .None }
     }
-    while !closers.is_empty() { before.push(closers.pop() ?? break) }
-    (try blood.parse(before)).ok()
-}
-
-priv fn lsp_type_name(tree: blood.Surface, ty: blood.SurfaceTyId) -> str {
-    if tree.types[ty.index()].kind is .Path { name, .. } { name.clone() } else { "" }
-}
-
-priv fn lsp_value_type(tree: blood.Surface, value: blood.SurfaceExprId) -> str {
-    match tree.exprs[value.index()].kind {
-        .Construct { head, .. } => {
-            if tree.exprs[head.index()].kind is .Path { name } { return name.clone() }
-        }
-        .Lit { spelling } => if spelling.starts_with("\"") { return "str" }
-        .Format { .. } => return "str"
-        .Call { callee, .. } => {
-            if tree.exprs[callee.index()].kind is .Path { name } {
-                for item in tree.items {
-                    if item.name == name && item.kind is .Fn { ret: .Some(ty), .. } { return lsp_type_name(tree, ty) }
-                }
-            }
-        }
-        _ => ()
+    closers.reverse()
+    let tail = std.text.join(closers, "")
+    for missing in ["", " => ()", " { }", " = 0", ": u8", " { _ => () }"] {
+        if (try blood.parse("$before$missing$tail")) is .Ok(tree) { return .Some(tree) }
     }
-    ""
+    .None
 }
 
 priv fn lsp_inside(tree: blood.Surface, body: blood.SurfaceExprId, offset: u64) -> bool {
@@ -136,44 +157,197 @@ priv fn lsp_inside(tree: blood.Surface, body: blood.SurfaceExprId, offset: u64) 
     span.lo.to_u64() <= offset && offset < span.hi.to_u64()
 }
 
-priv fn lsp_visible_bindings(tree: blood.Surface, offset: u64) -> Map<str, str> {
-    let names = Map.new<str, str>()
-    for item in tree.items {
-        if item.kind is .Fn { params, body, .. } && lsp_inside(tree, body, offset) {
-            for p in params { names.insert(p.name.clone(), lsp_type_name(tree, p.ty)) }
-        }
+priv fn lsp_completion_kind(tag: str) -> u32 {
+    if tag == "fn" { LSP_KIND_FUNCTION }
+    else if tag == "struct" { LSP_KIND_STRUCT }
+    else if tag == "enum" { LSP_KIND_ENUM }
+    else if tag == "const" { LSP_KIND_CONSTANT }
+    else if defs_is_type_tag(tag) { LSP_KIND_INTERFACE }
+    else { 0 }
+}
+
+/// What the cursor completes.
+priv enum LspSubject {
+    /// A name on its own.
+    Name
+    /// `value.`, with the value's type.
+    Member { ty: LspTy }
+    /// `path.`, where the path is a namespace or a type.
+    Path { full: str }
+    /// `.`, with the type expected there.
+    Variant { ty: LspTy }
+    /// A field name in `Type { .. }`, with the fields already written.
+    Field { ty: LspTy, written: Vec<str> }
+}
+
+/// A dotted path ending at the cursor: a binding's member when its head is bound, else a path.
+priv fn lsp_path_subject(mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, path: str) -> LspSubject needs { std.sys.Fs } {
+    let owner = lsp_ns_parent(path)
+    if owner == "" { return .Name }
+    let head = owner[0..(std.text.find(owner, ".") ?? owner.len())]
+    if env.contains_str(head) { return .Member { ty: lsp_path_ty(mut be, cx, env, owner) } }
+    let full = lsp_full_name(be, cx, cx.ns, owner)
+    if lsp_shape(mut be, cx, full) is .Some(shape) && !shape.is_fn && shape.cases.is_empty() && shape.fields.is_empty() && lsp_ty_known(shape.result) {
+        return .Member { ty: shape.result.clone() }
     }
-    // Surface expressions are emitted inside out. Visit the enclosing scopes first.
-    let n = tree.exprs.len()
-    while n > 0 {
-        n -= 1
-        match tree.exprs[n].kind {
-            .Let { name, ty, value, body } => if lsp_inside(tree, body, offset) {
-                let detail = if ty is .Some(t) { lsp_type_name(tree, t) } else { lsp_value_type(tree, value) }
-                names.insert(name.clone(), detail)
+    .Path { full }
+}
+
+/// The path `e` spells when it is only names and dots, as in `std.text`.
+priv fn lsp_dotted_path(tree: blood.Surface, e: blood.SurfaceExprId) -> Option<str> {
+    match tree.exprs[e.index()].kind {
+        .Path { name } => .Some(name.clone())
+        .Field { base, name } => if lsp_dotted_path(tree, base) is .Some(head) { .Some("$head.$name") } else { .None }
+        _ => .None
+    }
+}
+
+priv fn lsp_subject(mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>) -> LspSubject needs { std.sys.Fs } {
+    for e in 0..cx.tree.exprs.len() {
+        match cx.tree.exprs[e].kind {
+            .Path { name } => if defs_last_segment(name) == LSP_CURSOR && name.contains(".") {
+                return lsp_path_subject(mut be, cx, env, name)
             }
-            .Closure { params, body, .. } => if lsp_inside(tree, body, offset) {
-                for p in params {
-                    let detail = if p.ty is .Some(t) { lsp_type_name(tree, t) } else { "" }
-                    names.insert(p.name.clone(), detail)
+            .Field { base, name } | .DotCall { recv: base, member: name, .. } => if name == LSP_CURSOR {
+                let ty = lsp_expr_ty(mut be, cx, env, base, LSP_INFER_FUEL)
+                if lsp_ty_known(ty) { return .Member { ty } }
+                let owner = match cx.tree.exprs[base.index()].kind {
+                    .Applied { base: named, .. } => named
+                    _ => base
+                }
+                if lsp_dotted_path(cx.tree, owner) is .Some(path) {
+                    return lsp_path_subject(mut be, cx, env, "$path.$LSP_CURSOR")
+                }
+                return .Member { ty }
+            }
+            .ImplicitVariant { name } => if name == LSP_CURSOR {
+                return .Variant { ty: lsp_expected_ty(mut be, cx, env, e, LSP_INFER_FUEL) }
+            }
+            .Construct { head, fields, .. } => if fields.any({ f => f.name == LSP_CURSOR }) {
+                let .Path { name } = cx.tree.exprs[head.index()].kind else { return .Name }
+                return .Field {
+                    ty: LspTy { name: lsp_full_name(be, cx, cx.ns, name) },
+                    written: [f.name.clone() for f in fields],
                 }
             }
-            .For { pat, body, .. } | .LetPat { pat, body, .. } => if lsp_inside(tree, body, offset) {
-                if tree.pats[pat.index()].kind is .Name { path } { names.insert(path.clone(), "") }
+            .Is { value, pat } => {
+                let ty = lsp_expr_ty(mut be, cx, env, value, LSP_INFER_FUEL)
+                if lsp_cursor_pat_ty(mut be, cx, pat, ty, LSP_INFER_FUEL) is .Some(want) { return .Variant { ty: want } }
+            }
+            .LetPat { value, pat, .. } => {
+                let ty = lsp_expr_ty(mut be, cx, env, value, LSP_INFER_FUEL)
+                if lsp_cursor_pat_ty(mut be, cx, pat, ty, LSP_INFER_FUEL) is .Some(want) { return .Variant { ty: want } }
+            }
+            .Match { scrutinee, arms } => {
+                let ty = lsp_expr_ty(mut be, cx, env, scrutinee, LSP_INFER_FUEL)
+                for arm in arms {
+                    if lsp_cursor_pat_ty(mut be, cx, arm.pat, ty, LSP_INFER_FUEL) is .Some(want) { return .Variant { ty: want } }
+                }
             }
             _ => ()
         }
     }
-    names
+    for t in cx.tree.types {
+        if t.kind is .Path { name, .. } && defs_last_segment(name) == LSP_CURSOR && name.contains(".") {
+            return .Path { full: lsp_full_name(be, cx, cx.ns, lsp_ns_parent(name)) }
+        }
+    }
+    .Name
 }
 
-priv fn lsp_completion_kind(tag: str) -> u32 {
-    if tag == "fn" { 3 }
-    else if tag == "struct" { 22 }
-    else if tag == "enum" { 13 }
-    else if tag == "const" { 21 }
-    else if defs_is_type_tag(tag) { 8 }
-    else { 0 }
+/// Whether a function takes `ty` as its receiver. An owner also holds constructors and helpers,
+/// which a value cannot call with a dot.
+priv fn lsp_takes_receiver(shape: LspShape, ty: LspTy) -> bool {
+    if !shape.is_fn || shape.params.is_empty() { return false }
+    let first = shape.params[0].ty
+    first.name == ty.name || shape.generics.contains(first.name)
+}
+
+/// Offer what is declared directly inside `owner`: functions, types, constants and namespaces.
+/// With `recv`, offer only what that value can call.
+priv fn lsp_add_declared(
+    mut be: LspBackend, cx: LspCursor, mut s: LspSuggestions, owner: str, recv: Option<LspTy>, rel: str, pkg: str,
+) needs { std.sys.Fs } {
+    let instance = recv is .Some(_)
+    let nested = "$owner."
+    let rows: Vec<u64> = []
+    for i in 0..be.defs.len() {
+        let d = be.defs[i]
+        if owner != "" && !d.display.starts_with(nested) { continue }
+        if d.private && d.path != rel && (d.pkg != pkg || owner != "") { continue }
+        rows.push(i)
+    }
+    for i in rows {
+        let kind = lsp_completion_kind(be.defs[i].tag)
+        let display = be.defs[i].display.clone()
+        let leaf = defs_last_segment(display)
+        if display != blood.declared_join(owner, leaf) {
+            // A deeper name still shows that the namespace between exists.
+            let tail = if owner == "" { display.clone() } else { display[nested.len()..display.len()].clone() }
+            let head = tail[0..(std.text.find(tail, ".") ?? tail.len())].clone()
+            if !instance && !defs_is_type_segment(head) { s.add(head, LSP_KIND_MODULE, blood.declared_join(owner, head), "") }
+            continue
+        }
+        if kind == 0 || !leaf.starts_with(s.prefix) { continue }
+        if recv is .Some(ty) {
+            let shape = lsp_shape(mut be, cx, display) ?? continue
+            if !lsp_takes_receiver(shape, ty) { continue }
+        }
+        let d = be.defs[i]
+        s.add(leaf, if instance { LSP_KIND_METHOD } else { kind }, d.sig, d.doc)
+    }
+    if owner == "" { return }
+    let members = be.std_members.get_cloned_str(owner) ?? []
+    for m in members {
+        if !m.name.starts_with(s.prefix) || s.seen.contains_str(m.name) { continue }
+        let full = "$owner.${m.name}"
+        if recv is .Some(ty) {
+            let shape = lsp_shape(mut be, cx, full) ?? continue
+            if !lsp_takes_receiver(shape, ty) { continue }
+        } else { lsp_std_docs(be.std_lib, mut be.std_docs, m.path) }
+        if be.std_docs.functions.get_cloned_str(full) is .Some(f) {
+            s.add(m.name, if instance { LSP_KIND_METHOD } else { LSP_KIND_FUNCTION }, f.sig, f.docs)
+        } else if !instance {
+            s.add(m.name, if defs_is_type_segment(m.name) { LSP_KIND_STRUCT } else { LSP_KIND_CONSTANT }, full, "")
+        }
+    }
+    if !instance { lsp_add_std_namespaces(be, mut s, owner) }
+}
+
+priv fn lsp_add_std_namespaces(be: LspBackend, mut s: LspSuggestions, owner: str) {
+    let nested = if owner == "" { "" } else { "$owner." }
+    for ns in be.std_members.keys_view() {
+        if !ns.starts_with(nested) || ns.len() == nested.len() { continue }
+        let tail = ns[nested.len()..ns.len()].clone()
+        let head = tail[0..(std.text.find(tail, ".") ?? tail.len())].clone()
+        s.add(head, LSP_KIND_MODULE, "$nested$head", "")
+    }
+}
+
+priv fn lsp_add_cases(mut be: LspBackend, cx: LspCursor, mut s: LspSuggestions, ty: LspTy) needs { std.sys.Fs } {
+    let shape = lsp_shape(mut be, cx, ty.name) ?? return
+    let with = lsp_owner_args(shape, ty)
+    for c in shape.cases {
+        let parts = [if f.name == "" { lsp_ty_text(lsp_ty_subst(f.ty, with)) } else { "${f.name}: ${lsp_ty_text(lsp_ty_subst(f.ty, with))}" } for f in c.fields]
+        let detail = if parts.is_empty() { defs_last_segment(ty.name) } else { "${defs_last_segment(ty.name)} { ${std.text.join(parts, ", ")} }" }
+        s.add(c.name, LSP_KIND_ENUM_MEMBER, detail, "")
+    }
+}
+
+priv fn lsp_add_fields(mut be: LspBackend, cx: LspCursor, mut s: LspSuggestions, ty: LspTy, skip: Vec<str>, pkg: str) needs { std.sys.Fs } {
+    if ty.name == "(,)" {
+        for i in 0..ty.args.len() { s.add("$i", LSP_KIND_FIELD, lsp_ty_text(ty.args[i]), "") }
+        return
+    }
+    let shape = lsp_shape(mut be, cx, ty.name) ?? return
+    let with = lsp_owner_args(shape, ty)
+    let row = be.def_rows.get_cloned_str(ty.name)
+    let home = cx.names.contains_str(ty.name) || (if row is .Some(r) { be.defs[r].pkg == pkg } else { false })
+    for f in shape.fields {
+        if skip.contains(f.name) || (f.private && !home) { continue }
+        let docs = if row is .Some(r) { be.defs[r].field_docs.get_cloned_str(f.name) ?? "" } else { "" }
+        s.add(f.name, LSP_KIND_FIELD, lsp_ty_text(lsp_ty_subst(f.ty, with)), docs)
+    }
 }
 
 priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Vec<blood.lsp.CompletionItem> needs { std.sys.Fs } {
@@ -183,81 +357,68 @@ priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Ve
     while start > 0 && lsp_is_ident_byte(doc.text.byte(start - 1)) { start -= 1 }
     while end < doc.text.len() && lsp_is_ident_byte(doc.text.byte(end)) { end += 1 }
     let tree = lsp_completion_tree(doc.text, start, end) ?? return []
-    let names = lsp_visible_bindings(tree, start)
-    let s = LspSuggestions { prefix: doc.text[start..off].clone() }
     let ns = tree.ns.clone()
     for scope in tree.scopes { if scope.span.lo.to_u64() < start { ns = scope.ns.clone() } }
-    let dot = start > 0 && doc.text.byte(start - 1) == '.'
-    let owner = ns.clone()
-    let instance = false
-    if dot {
-        let lo = start - 1
-        while lo > 0 && (lsp_is_ident_byte(doc.text.byte(lo - 1)) || doc.text.byte(lo - 1) == '.') { lo -= 1 }
-        if lo == start - 1 { return [] }
-        let recv = doc.text[lo..start - 1]
-        if names.get_cloned_str(recv) is .Some(ty) {
-            if ty == "" { return [] }
-            instance = true
-            owner = ty
-        } else { owner = recv.clone() }
-        if !owner.contains(".") && defs_is_type_segment(owner) {
-            let local = blood.declared_join(ns, owner)
-            let known = for d in be.defs { if d.display == local { break true } } else { false }
-            if known { owner = local }
-            else if blood.resolve.prelude_companion_ns(owner) is .Some(module) {
-                owner = "std.$module"
-            } else {
-                owner = blood.resolve.std_prelude().get_cloned(owner) ?? local
-            }
-        }
-    } else {
-        for name in names.keys_view() { s.add(name, 6, names.get_cloned(name) ?? "", "") }
-    }
+    let cx = lsp_cursor_new(be, move tree, ns, start)
+    let env = lsp_cursor_env(mut be, cx, start)
+    let s = LspSuggestions { prefix: doc.text[start..off].clone() }
     let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
     let pkg = for d in be.defs { if d.path == rel { break d.pkg.clone() } } else { "" }
-    for d in be.defs {
-        if d.private && d.path != rel && (d.pkg != pkg || dot) { continue }
-        let kind = lsp_completion_kind(d.tag)
-        if kind == 0 { continue }
-        let leaf = defs_last_segment(d.display)
-        if instance && d.display == owner {
-            for field in d.fields { s.add(field, 5, leaf, d.field_docs.get_cloned_str(field) ?? "") }
-        }
-        if dot && !instance && d.display == owner {
-            for op in d.operations { s.add(op.name, 2, op.sig, op.docs) }
-        }
-        if d.display == blood.declared_join(owner, leaf) && (!instance || d.tag == "fn") {
-            s.add(leaf, if instance { 2 } else { kind }, d.sig, d.doc)
-        }
-    }
-    if dot && be.std_members.get_cloned_str(owner) is .Some(members) {
-        for member in members {
-            if !member.name.starts_with(s.prefix) || s.seen.contains_str(member.name) { continue }
-            let full = blood.declared_join(owner, member.name)
-            lsp_std_docs(be.std_lib, mut be.std_docs, member.path)
-            if be.std_docs.functions.get_cloned_str(full) is .Some(f) {
-                s.add(member.name, if instance { 2 } else { 3 }, f.sig, f.docs)
-            } else {
-                s.add(member.name, if instance { 2 } else { 1 }, full, "")
+    match lsp_subject(mut be, cx, env) {
+        .Member { ty } => {
+            if !lsp_ty_known(ty) { return [] }
+            lsp_add_fields(mut be, cx, mut s, ty, [], pkg)
+            for owner in lsp_method_owners(ty) {
+                lsp_add_declared(mut be, cx, mut s, owner, .Some(ty.clone()), rel, pkg)
+                lsp_add_local(mut s, cx, owner, .Some(ty.clone()))
             }
         }
+        .Variant { ty } => lsp_add_cases(mut be, cx, mut s, ty)
+        .Path { full } => {
+            lsp_add_cases(mut be, cx, mut s, LspTy { name: full.clone() })
+            if be.def_rows.get_cloned_str(full) is .Some(row) {
+                for op in be.defs[row].operations { s.add(op.name, LSP_KIND_METHOD, op.sig, op.docs) }
+            }
+            lsp_add_declared(mut be, cx, mut s, full, .None, rel, pkg)
+            lsp_add_local(mut s, cx, full, .None)
+        }
+        .Field { ty, written } => lsp_add_fields(mut be, cx, mut s, ty, written, pkg)
+        .Name => {
+            for name in env.keys_view() { s.add(name, LSP_KIND_VARIABLE, lsp_ty_text(env.get_cloned(name) ?? LspTy {}), "") }
+            let scope = ns.clone()
+            loop {
+                lsp_add_declared(mut be, cx, mut s, scope, .None, rel, pkg)
+                lsp_add_local(mut s, cx, scope, .None)
+                if scope == "" { break }
+                scope = lsp_ns_parent(scope)
+            }
+            for row in blood.resolve.PRELUDE_ITEMS { s.add(row.0, LSP_KIND_STRUCT, row.1, "") }
+            lsp_add_std_namespaces(be, mut s, "")
+            for word in LSP_PRIMITIVES { s.add(word, LSP_KIND_STRUCT, "", "") }
+            for word in LSP_KEYWORDS { s.add(word, LSP_KIND_KEYWORD, "", "") }
+        }
     }
-    // The first didOpen may already be incomplete. Offer declarations from
-    // the recovered syntax tree even before a workspace index exists.
-    for item in tree.items {
+    move s.items
+}
+
+/// Offer the recovered file's own declarations. The first didOpen may already be incomplete, before
+/// any index exists.
+priv fn lsp_add_local(mut s: LspSuggestions, cx: LspCursor, owner: str, recv: Option<LspTy>) {
+    for item in cx.tree.items {
         let full = blood.declared_join(item.ns, item.name)
         let leaf = defs_last_segment(full)
-        if instance && full == owner && item.kind is .Struct { fields } {
-            for field in fields { s.add(field.name, 5, leaf, "") }
-        }
         if full != blood.declared_join(owner, leaf) { continue }
+        if recv is .Some(ty) {
+            let shape = cx.shapes.get_view_str(full) ?? continue
+            if lsp_takes_receiver(shape, ty) { s.add(leaf, LSP_KIND_METHOD, full, "") }
+            continue
+        }
         match item.kind {
-            .Fn { .. } => s.add(leaf, if instance { 2 } else { 3 }, full, "")
-            .Struct { .. } => s.add(leaf, 22, full, "")
-            .Enum { .. } => s.add(leaf, 13, full, "")
-            .Const { .. } => s.add(leaf, 21, full, "")
+            .Fn { .. } => s.add(leaf, LSP_KIND_FUNCTION, full, "")
+            .Struct { .. } => s.add(leaf, LSP_KIND_STRUCT, full, "")
+            .Enum { .. } => s.add(leaf, LSP_KIND_ENUM, full, "")
+            .Const { .. } => s.add(leaf, LSP_KIND_CONSTANT, full, "")
             _ => ()
         }
     }
-    s.items
 }

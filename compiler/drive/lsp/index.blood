@@ -118,6 +118,15 @@ priv fn lsp_structural_head_of_key(k: blood.ingest.ImplTypeKey) -> Option<blood.
     }
 }
 
+/// A warm checkout may contain only user declarations. The sealed summary
+/// still provides public completion names without loading every std definition.
+priv fn lsp_std_catalog(mut be: LspBackend, library: StdOverlay, upstream_pkgs: Set<str>) {
+    let raw = library.pack([], [])
+    if (try blood_core.unpacked<CheckoutCatalog>(raw)).ok() is .Some(catalog) {
+        lsp_std_members(mut be.std_members, catalog.declarations, upstream_pkgs)
+    }
+}
+
 /// Derive trait metadata and structural impl heads from an already-verified `StdNames` table.
 priv fn lsp_build_std_nav(table: StdNames) -> Option<LspStdNav> {
     let raw_traits = table.methods.operations.entries() ?? return .None
@@ -157,7 +166,7 @@ priv fn lsp_build_std_nav(table: StdNames) -> Option<LspStdNav> {
     .Some(LspStdNav { traits: move traits, structural_heads: move structural_heads })
 }
 
-priv fn lsp_ensure_std_cache(mut be: LspBackend) -> bool needs { std.sys.Fs } {
+priv fn lsp_ensure_std_cache(mut be: LspBackend, upstream_pkgs: Set<str>) -> bool needs { std.sys.Fs } {
     if !be.std_lib.k2 || be.std_lib.dir.len() == 0
         || be.std_lib.key.is_zero() || be.std_lib.catalog.is_zero()
     {
@@ -166,7 +175,12 @@ priv fn lsp_ensure_std_cache(mut be: LspBackend) -> bool needs { std.sys.Fs } {
     if be.std_cache is .Some(sc)
         && sc.memo.key == be.std_lib.key && sc.memo.catalog == be.std_lib.catalog
     {
-        if sc.nav is .Some { return true }
+        // The overlay may have parsed this table without listing its public names.
+        if be.std_members.is_empty() {
+            let summary = sc.memo.table.summary.clone()
+            lsp_std_catalog(mut be, StdOverlay { catalog: .Some(move summary) }, upstream_pkgs)
+        }
+        if be.std_cache is .Some(held) && held.nav is .Some { return true }
         let .Some(sc) = std.mem.take(mut be.std_cache) else { return false }
         let nav = lsp_build_std_nav(sc.memo.table)
         let ok = nav is .Some
@@ -177,6 +191,10 @@ priv fn lsp_ensure_std_cache(mut be: LspBackend) -> bool needs { std.sys.Fs } {
     let tables = read_std_tables(bundle, false) ?? return false
     if tables.catalog != be.std_lib.catalog { return false }
     let parsed = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return false
+    if be.std_members.is_empty() {
+        let summary = parsed.summary.clone()
+        lsp_std_catalog(mut be, StdOverlay { catalog: .Some(move summary) }, upstream_pkgs)
+    }
     let nav = lsp_build_std_nav(parsed) ?? return false
     let memo = StdNamesMemo {
         key: be.std_lib.key, catalog: be.std_lib.catalog,
@@ -663,6 +681,8 @@ priv fn lsp_index_from_read(
         }
     }
     k2_need(mut read, user_rows)?
+    // The rows whose expressions are followed to what they name.
+    let linked_rows = [i for i in user_rows if be.wide || uri_by_rel.contains_str(cli_path_key(read.defs[i].path))]
 
     // Resolve and load referenced rows (including upstream `std` rows not yet bound under
     // `K2Open.Lazy` or omitted from `decls` by `QueryStd.overlay`) via `read.pin.name`.
@@ -671,9 +691,7 @@ priv fn lsp_index_from_read(
     let initial_n = read.defs.len()
     for i in 0u64..initial_n {
         if !read.defs[i].loaded || upstream_pkgs.contains_str(read.defs[i].name.pkg) { continue }
-        let rel = cli_path_key(read.defs[i].path)
-        if !uri_by_rel.contains_str(rel) { continue }
-        open_rows.push(i)
+        if !be.wide && !uri_by_rel.contains_str(cli_path_key(read.defs[i].path)) { continue }
         let slot_count = read.defs[i].slots.len()
         for s in 0u64..slot_count {
             let sid = read.defs[i].slots[s]
@@ -684,29 +702,29 @@ priv fn lsp_index_from_read(
         k2_need(mut read, extra_rows)?
     }
 
-    // Populate dot-call candidates for workspace rows directly (avoiding `scan_keeps_path` negation on
-    // `!`-prefixed filenames). When a workspace row has a dot call and an upstream `std` store is
+    // Populate dot-call candidates for linked rows directly (avoiding `scan_keeps_path` negation on
+    // `!`-prefixed filenames). When a linked row has a dot call and an upstream `std` store is
     // mounted, hydrate only the dot-call-relevant `std` closure via `StdNames` + `CandidateBucket`
     // (falling back to the full catalog scan only when `std.names` or a bucket lookup is absent).
-    let open_member_set = Set.new<str>()
-    let open_members: Vec<str> = []
-    for oi in user_rows {
+    let workspace_member_set = Set.new<str>()
+    let workspace_members: Vec<str> = []
+    for oi in linked_rows {
         for o in read.defs[oi].open {
             if o is blood.Open.DotCall { expr, member } &&
                 (!blood.builtin_copy_member(member) || k2_is_static_dot_call(read.defs, read.by_id, oi, expr)) {
-                if open_member_set.insert_str_view(member) {
-                    open_members.push(member.clone())
+                if workspace_member_set.insert_str_view(member) {
+                    workspace_members.push(member.clone())
                 }
             }
         }
     }
-    if open_members.len() > 0u64 {
+    if workspace_members.len() > 0u64 {
         let used_targeted = false
         if upstream_pkgs.len() > 0u64 {
-            let hydrated = if lsp_ensure_std_cache(mut be) {
+            let hydrated = if lsp_ensure_std_cache(mut be, upstream_pkgs) {
                 match be.std_cache {
                     .Some(LspStdCache { memo, nav: .Some(nav) }) => lsp_hydrate_std_dots_with(
-                        memo.table, nav, mut owner, mut read, open_rows, open_members,
+                        memo.table, nav, mut owner, mut read, linked_rows, workspace_members,
                         upstream_pkgs, mut name_to_row,
                     )?
                     .Some | .None => false
@@ -719,7 +737,7 @@ priv fn lsp_index_from_read(
         }
         let ix = k2_take_or_build_dot_index(mut read)
         let saved_dots: Vec<(u64, Vec<blood.DotCandidate>)> = []
-        let hit_wide = for oi in user_rows {
+        let hit_wide = for oi in linked_rows {
             if !read.dots_done[oi] {
                 if used_targeted {
                     saved_dots.push((oi, read.defs[oi].dots.clone()))
@@ -739,7 +757,7 @@ priv fn lsp_index_from_read(
             read.dot_index = .None
             lsp_hydrate_all_catalog(mut read, upstream_pkgs, mut name_to_row, lazy_decls)?
             ix = k2_take_or_build_dot_index(mut read)
-            for oi in user_rows {
+            for oi in linked_rows {
                 if !read.dots_done[oi] {
                     read.dots_done[oi] = true
                     k2_populate_dot_row(mut read.defs, read.by_id, read.by_stem, mut ix, oi)
@@ -749,12 +767,12 @@ priv fn lsp_index_from_read(
         read.dot_index = .Some(move ix)
     }
 
-    // Collect raw expression and direct type-slot target rows for open files so `be.defs` keeps
+    // Collect raw expression and direct type-slot target rows for linked files so `be.defs` keeps
     // only workspace defs plus upstream `std` defs actually targeted by hover/definition.
     let n = read.defs.len()
     let raw_targets_by_row: Map<u64, Map<u32, u64>> = Map.new()
     let kept_std = Set.new<u64>()
-    for oi in user_rows {
+    for oi in linked_rows {
         let d = read.defs[oi]
         let targets: Map<u32, u64> = Map.new()
         for e in 0u64..d.def.exprs.len() {
@@ -806,6 +824,7 @@ priv fn lsp_index_from_read(
 
     let defs: Vec<LspDefInfo> = Vec.with_capacity(kept_rows.len())
     let defs_by_path: Map<str, Vec<u64>> = Map.new()
+    let def_rows: Map<str, u64> = Map.with_capacity<str, u64>(kept_rows.len())
     let expr_targets_by_def: Map<u64, Map<u32, u64>> = Map.new()
     let idx_defs_by_rel: Map<str, Vec<blood.lsp.IndexedDef>> = Map.new()
     let pkg_by_rel: Map<str, str> = Map.new()
@@ -841,8 +860,11 @@ priv fn lsp_index_from_read(
             item_file_lo = a.file_byte_lo.to_u64()
             let span_hi = item_file_lo + (if stripped.len() > 0u64 { stripped.len() } else { 1u64 })
             item_span = blood.lsp.ByteSpan.new(item_file_lo, span_hi)
-            let label_kind = if d.tag == "test" { LspLabelKind.Literal } else { LspLabelKind.Ident }
-            sel_span = lsp_find_selection_span(stripped, item_file_lo, d.name.label, label_kind, item_span)
+            // A definition's own name is the last segment of a dotted one. A test's title is one literal.
+            let is_test = d.tag == "test"
+            let label = if is_test { d.name.label.clone() } else { defs_last_segment(d.name.label) }
+            let label_kind = if is_test { LspLabelKind.Literal } else { LspLabelKind.Ident }
+            sel_span = lsp_find_selection_span(stripped, item_file_lo, label, label_kind, item_span)
         }
         // `k2_attached` only attaches unexpanded derive stubs (`has_span == false`), so a spanned
         // item never has a parent row; `parent_row` only names `container` for those stubs.
@@ -854,19 +876,16 @@ priv fn lsp_index_from_read(
             .Some(pr) => if pr < n { .Some(read.defs[pr].display.clone()) } else { .None }
             .None => if d.name.ns != "" { .Some(d.name.ns.clone()) } else { .None }
         }
+        let expr_targets: Map<u32, u64> = Map.new()
         let indexed_exprs: Vec<blood.lsp.IndexedExpr> = []
         if d.loaded && !is_up {
             if raw_targets_by_row.get_cloned(i) is .Some(raw_t) {
-                let expr_targets: Map<u32, u64> = Map.new()
                 for eid in raw_t.keys_view() {
                     if raw_t.get_cloned(eid) is .Some(to_row) {
                         if row_to_out.get_cloned(to_row) is .Some(to_out) {
                             expr_targets.insert(eid, to_out)
                         }
                     }
-                }
-                if !expr_targets.is_empty() {
-                    expr_targets_by_def.insert(out_idx, move expr_targets)
                 }
             }
             if is_open && has_span {
@@ -913,9 +932,10 @@ priv fn lsp_index_from_read(
             })
         }
         let uses: Vec<LspOccurrence> = []
-        if has_span && d.loaded {
+        if has_span && d.loaded && (is_open || be.wide) {
             uses = lsp_occurrences(read, i, out_idx, row_to_out, kept_rows, expr_targets, item_file_lo, sel_span)
         }
+        if !expr_targets.is_empty() { expr_targets_by_def.insert(out_idx, move expr_targets) }
         let fields: Vec<str> = []
         if d.loaded && d.def.kind is .Struct { fields: fs, .. } {
             for f in fs { if !f.private || !is_up { fields.push(f.name.clone()) } }
@@ -926,7 +946,12 @@ priv fn lsp_index_from_read(
                 field_docs.insert(field.clone(), doc)
             }
         }
+        let decl = ""
+        let shaped = d.def.kind is .Struct || d.def.kind is .Enum || d.def.kind is .Refined
+        if d.loaded && shaped { decl = k2_def_source(read, d) }
+        if !lsp_is_derive_stub(d) { def_rows.insert(d.display.clone(), out_idx) }
         defs.push(LspDefInfo {
+            decl,
             operations,
             field_docs,
             uses,
@@ -970,16 +995,17 @@ priv fn lsp_index_from_read(
     if !read.pin.verify() { fail .Source(.Superseded) }
     if be.std_members.is_empty() && !upstream_pkgs.is_empty() {
         if read.sites.library.catalog is .Some(_) {
-            let raw = read.sites.library.pack([], [])
-            if (try blood_core.unpacked<CheckoutCatalog>(raw)).ok() is .Some(catalog) {
-                lsp_std_members(mut be.std_members, catalog.declarations, upstream_pkgs)
-            }
+            lsp_std_catalog(mut be, read.sites.library, upstream_pkgs)
+        } else if lazy_decls {
+            let _ = lsp_ensure_std_cache(mut be, upstream_pkgs)
         } else {
             lsp_std_members(mut be.std_members, read.decls, upstream_pkgs)
         }
     }
     be.defs = defs
     be.defs_by_path = defs_by_path
+    be.def_rows = def_rows
+    be.shapes = Map.new()
     be.expr_targets = expr_targets_by_def
     be.snapshots = next_snapshots
     be.open_base_text.clear()

@@ -1,0 +1,732 @@
+/// Expression types at a cursor whose file may not parse or check yet.
+///
+/// The checker owns types, but it answers only for a program that parses, and the text before a
+/// fresh `.` never does. This reads the written types instead: the recovered syntax tree for the
+/// open file, the last good index for the workspace, and the sealed sources for `std`. A type it
+/// cannot follow is `LspTy {}`, which completes nothing. It never guesses.
+namespace blood.drive;
+
+/// The identifier `lsp_completion_tree` puts at the cursor.
+priv const LSP_CURSOR: str = "bloodCursor"
+
+/// Nesting limit for one question, so a malformed or recursive tree still answers promptly.
+priv const LSP_INFER_FUEL: u64 = 48
+
+/// A type head and its arguments. Named heads are full display names. `[]`, `buf`, `()`, `(,)`
+/// and `fn` spell the structural ones; the last argument of `fn` is its result. `""` is unknown.
+priv struct LspTy {
+    priv name: str = ""
+    priv args: Vec<LspTy> = []
+}
+
+priv struct LspSlot {
+    /// Declared `priv`, so only its own package may name it.
+    priv private: bool = false
+    priv name: str
+    priv ty: LspTy
+}
+
+priv struct LspCase {
+    priv name: str
+    priv fields: Vec<LspSlot>
+}
+
+/// What a declaration contributes to a type question.
+priv struct LspShape {
+    priv is_fn: bool = false
+    priv generics: Vec<str> = []
+    priv params: Vec<LspSlot> = []
+    /// A function's result, a constant's type or an alias's base.
+    priv result: LspTy = LspTy {}
+    priv fields: Vec<LspSlot> = []
+    priv cases: Vec<LspCase> = []
+}
+
+/// The recovered file around one cursor. Its declarations win over the index, which is older.
+priv struct LspCursor {
+    priv tree: blood.Surface
+    priv ns: str
+    /// The display name of the function holding the cursor, or `""`.
+    priv within: str = ""
+    priv names: Set<str> = Set.new()
+    priv shapes: Map<str, LspShape> = Map.new()
+}
+
+priv fn lsp_ty_known(t: LspTy) -> bool { t.name != "" }
+
+/// How a type reads in a completion's detail: heads without their namespaces.
+priv fn lsp_ty_text(t: LspTy) -> str {
+    let args = std.text.join([lsp_ty_text(a) for a in t.args], ", ")
+    if t.name == "[]" { return "[$args]" }
+    if t.name == "(,)" { return "($args)" }
+    if t.name == "" { return "_" }
+    let leaf = defs_last_segment(t.name)
+    if t.args.is_empty() { leaf } else { "$leaf<$args>" }
+}
+
+priv fn lsp_ty_subst(t: LspTy, with: Map<str, LspTy>) -> LspTy {
+    if t.args.is_empty() && with.get_cloned_str(t.name) is .Some(known) { return known }
+    LspTy { name: t.name.clone(), args: [lsp_ty_subst(a, with) for a in t.args] }
+}
+
+/// Record what each of `generics` must be for `want` to describe `got`. The first answer wins.
+priv fn lsp_ty_unify(want: LspTy, got: LspTy, generics: Vec<str>, mut out: Map<str, LspTy>) {
+    if !lsp_ty_known(got) { return }
+    if want.args.is_empty() && generics.contains(want.name) {
+        if !out.contains_str(want.name) { out.insert(want.name.clone(), got.clone()) }
+        return
+    }
+    let n = if want.args.len() < got.args.len() { want.args.len() } else { got.args.len() }
+    for i in 0..n { lsp_ty_unify(want.args[i], got.args[i], generics, mut out) }
+}
+
+priv fn lsp_ns_parent(name: str) -> str {
+    let at = k2_last_dot(name) ?? return ""
+    name[0..at].clone()
+}
+
+/// The type a container yields to `for` and to an index.
+priv fn lsp_elem_ty(t: LspTy) -> LspTy {
+    let holds = t.name == "[]" || t.name == "buf" || t.name == "std.Vec" || t.name == "std.Set"
+    if holds && !t.args.is_empty() { t.args[0].clone() } else { LspTy {} }
+}
+
+/// The value `?` or `??` leaves of an `Option` or `Result`. A failing call already has its own type.
+priv fn lsp_unwrapped_ty(t: LspTy) -> LspTy {
+    if (t.name == "std.Option" || t.name == "std.Result") && !t.args.is_empty() { t.args[0].clone() } else { t.clone() }
+}
+
+/// The namespaces whose functions a value of this type can call with a dot. The structural
+/// owners are those of `blood.resolve.dot_builtin_owner`.
+priv fn lsp_method_owners(t: LspTy) -> Vec<str> {
+    if t.name == "[]" {
+        if t.args.len() == 1 && t.args[0].name == "u8" { return ["std.slice", "std.bytes"] }
+        return ["std.slice"]
+    }
+    if t.name == "buf" { return ["std.buf"] }
+    if t.name == "" || t.name == "()" || t.name == "(,)" || t.name == "fn" { return [] }
+    if blood.resolve.prelude_companion_ns(t.name) is .Some(module) { return ["std.$module"] }
+    [t.name.clone()]
+}
+
+/// Whether `full` is declared in the open file, the workspace or `std`.
+priv fn lsp_is_declared(be: LspBackend, cx: LspCursor, full: str) -> bool {
+    if cx.names.contains_str(full) || be.def_rows.contains_str(full) { return true }
+    let leaf = defs_last_segment(full)
+    let members = be.std_members.get_view_str(lsp_ns_parent(full)) ?? return false
+    for m in members.view_of() { if m.name == leaf { break true } } else { false }
+}
+
+/// The full name a written path means from inside `ns`: the nearest enclosing declaration, then
+/// the prelude. An unknown name comes back as written, which is also how a type parameter reads.
+priv fn lsp_full_name(be: LspBackend, cx: LspCursor, ns: str, name: str) -> str {
+    let scope = ns.clone()
+    loop {
+        let full = blood.declared_join(scope, name)
+        if lsp_is_declared(be, cx, full) { return full }
+        if scope == "" { break }
+        scope = lsp_ns_parent(scope)
+    }
+    let dot = std.text.find(name, ".") ?? name.len()
+    let head = name[0..dot].clone()
+    let rest = name[dot..name.len()].clone()
+    if rest != "" && blood.resolve.prelude_companion_ns(head) is .Some(module) { return "std.$module$rest" }
+    for row in blood.resolve.PRELUDE_ITEMS {
+        if row.0 == head { return "${row.1}$rest" }
+    }
+    if rest != "" {
+        let owner = lsp_full_name(be, cx, ns, head)
+        if owner != head { return "$owner$rest" }
+    }
+    name.clone()
+}
+
+priv fn lsp_written_ty(be: LspBackend, cx: LspCursor, tree: blood.Surface, ns: str, ty: blood.SurfaceTyId) -> LspTy {
+    match tree.types[ty.index()].kind {
+        .Unit => LspTy { name: "()" }
+        .Path { name, args } => LspTy {
+            name: lsp_full_name(be, cx, ns, name),
+            args: [lsp_written_ty(be, cx, tree, ns, a) for a in args],
+        }
+        .Slice { elem } | .Array { elem, .. } => LspTy { name: "[]", args: [lsp_written_ty(be, cx, tree, ns, elem)] }
+        .Buf { elem } => LspTy { name: "buf", args: [lsp_written_ty(be, cx, tree, ns, elem)] }
+        .Tuple { items } => LspTy { name: "(,)", args: [lsp_written_ty(be, cx, tree, ns, a) for a in items] }
+        .View { elem } => lsp_written_ty(be, cx, tree, ns, elem)
+        .Fn { params, ret } | .Closure { params, ret, .. } => {
+            let args = [lsp_written_ty(be, cx, tree, ns, p.ty) for p in params]
+            args.push(if ret is .Some(r) { lsp_written_ty(be, cx, tree, ns, r) } else { LspTy { name: "()" } })
+            LspTy { name: "fn", args }
+        }
+        _ => LspTy {}
+    }
+}
+
+priv fn lsp_written_slots(be: LspBackend, cx: LspCursor, tree: blood.Surface, ns: str, fields: Vec<blood.SurfaceField>) -> Vec<LspSlot> {
+    [LspSlot { name: f.name.clone(), ty: lsp_written_ty(be, cx, tree, ns, f.ty), private: f.private } for f in fields]
+}
+
+/// `ns` is where the item's own types are looked up. For a companion that includes its owner.
+priv fn lsp_item_shape(be: LspBackend, cx: LspCursor, tree: blood.Surface, item: blood.SurfaceItem, ns: str) -> LspShape {
+    let shape = LspShape { generics: [g.name.clone() for g in item.generics] }
+    match item.kind {
+        .Fn { generics, params, ret, .. } | .Sig { generics, params, ret, .. } => {
+            shape.is_fn = true
+            shape.generics = [g.name.clone() for g in generics]
+            shape.params = [LspSlot { name: p.name.clone(), ty: lsp_written_ty(be, cx, tree, ns, p.ty) } for p in params]
+            shape.result = if ret is .Some(r) { lsp_written_ty(be, cx, tree, ns, r) } else { LspTy { name: "()" } }
+        }
+        .Struct { fields } => { shape.fields = lsp_written_slots(be, cx, tree, ns, fields) }
+        .Enum { variants } => {
+            for v in variants {
+                shape.cases.push(LspCase { name: v.name.clone(), fields: lsp_written_slots(be, cx, tree, ns, v.fields) })
+            }
+        }
+        .Const { ty, .. } | .Alias { ty, .. } => { shape.result = lsp_written_ty(be, cx, tree, ns, ty) }
+        _ => ()
+    }
+    shape
+}
+
+/// Index the recovered file's own declarations. Names come first, because a field's type can be
+/// declared further down.
+priv fn lsp_cursor_new(be: LspBackend, move tree: blood.Surface, ns: str, offset: u64) -> LspCursor {
+    let cx = LspCursor { tree, ns: ns.clone() }
+    for item in cx.tree.items {
+        if item.name != "" { let _ = cx.names.insert(blood.declared_join(item.ns, item.name)) }
+    }
+    let shapes: Map<str, LspShape> = Map.new()
+    for item in cx.tree.items {
+        if item.name == "" { continue }
+        let full = blood.declared_join(item.ns, item.name)
+        if item.span.lo.to_u64() <= offset && offset <= item.span.hi.to_u64() { cx.within = full.clone() }
+        shapes.insert(full.clone(), lsp_item_shape(be, cx, cx.tree, item, lsp_ns_parent(full)))
+    }
+    cx.shapes = move shapes
+    cx
+}
+
+/// A signature without the body an intrinsic has on its header line.
+priv fn lsp_fn_header(sig: str) -> str { sig[0..(std.text.find(sig, " = @") ?? sig.len())].clone() }
+
+/// The source to read a declaration's shape from. A function needs only its header.
+priv fn lsp_shape_source(mut be: LspBackend, full: str) -> Option<str> needs { std.sys.Fs } {
+    if be.def_rows.get_cloned_str(full) is .Some(row) {
+        let d = be.defs[row]
+        if d.decl != "" { return .Some(d.decl.clone()) }
+        if d.tag == "fn" { return .Some("${lsp_fn_header(d.sig)} { }") }
+        if d.tag == "const" { return .Some("${d.sig} = 0") }
+    }
+    let leaf = defs_last_segment(full)
+    let members = be.std_members.get_cloned_str(lsp_ns_parent(full)) ?? return .None
+    let path = for m in members { if m.name == leaf { break m.path.clone() } } else { return .None }
+    lsp_std_docs(be.std_lib, mut be.std_docs, path)
+    if be.std_docs.functions.get_view_str(full) is .Some(f) { return .Some("${f.sig} { }") }
+    be.std_docs.sources.get_cloned_str(full)
+}
+
+/// The shape declared as `full`, read once per index and kept until the next one.
+priv fn lsp_shape(mut be: LspBackend, cx: LspCursor, full: str) -> Option<LspShape> needs { std.sys.Fs } {
+    if cx.shapes.get_cloned_str(full) is .Some(local) { return .Some(local) }
+    if be.shapes.get_cloned_str(full) is .Some(seen) { return seen }
+    let shape: Option<LspShape> = .None
+    if lsp_shape_source(mut be, full) is .Some(source) && (try blood.parse(source)) is .Ok(tree) && !tree.items.is_empty() {
+        shape = .Some(lsp_item_shape(be, cx, tree, tree.items[0], lsp_ns_parent(full)))
+    }
+    be.shapes.insert(full.clone(), shape.clone())
+    shape
+}
+
+/// What a type's own arguments make of its declaration's type parameters.
+priv fn lsp_owner_args(shape: LspShape, t: LspTy) -> Map<str, LspTy> {
+    let with: Map<str, LspTy> = Map.new()
+    for i in 0..shape.generics.len() {
+        if i < t.args.len() { with.insert(shape.generics[i].clone(), t.args[i].clone()) }
+    }
+    with
+}
+
+priv fn lsp_field_ty(mut be: LspBackend, cx: LspCursor, base: LspTy, name: str) -> LspTy needs { std.sys.Fs } {
+    if base.name == "(,)" {
+        for i in 0..base.args.len() { if name == "$i" { return base.args[i].clone() } }
+        return LspTy {}
+    }
+    let shape = lsp_shape(mut be, cx, base.name) ?? return LspTy {}
+    for f in shape.fields {
+        if f.name == name { return lsp_ty_subst(f.ty, lsp_owner_args(shape, base)) }
+    }
+    LspTy {}
+}
+
+priv fn lsp_method(mut be: LspBackend, cx: LspCursor, recv: LspTy, member: str) -> Option<LspShape> needs { std.sys.Fs } {
+    for owner in lsp_method_owners(recv) {
+        if lsp_shape(mut be, cx, "$owner.$member") is .Some(shape) && shape.is_fn { return .Some(shape) }
+    }
+    .None
+}
+
+/// What a call makes of its function's type parameters. The receiver and plain arguments decide
+/// first, so a closure sees its parameter types before its body is read for its result.
+priv fn lsp_call_args(
+    mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, shape: LspShape, recv: Option<LspTy>,
+    args: Vec<blood.SurfaceArg>, fuel: u64,
+) -> Map<str, LspTy> needs { std.sys.Fs } {
+    let with: Map<str, LspTy> = Map.new()
+    let skip: u64 = 0
+    if recv is .Some(t) && !shape.params.is_empty() {
+        lsp_ty_unify(shape.params[0].ty, t, shape.generics, mut with)
+        skip = 1
+    }
+    if shape.generics.is_empty() || fuel == 0 { return with }
+    for closures in [false, true] {
+        for i in 0..args.len() {
+            if i + skip >= shape.params.len() { break }
+            let is_closure = cx.tree.exprs[args[i].value.index()].kind is .Closure
+            if is_closure != closures { continue }
+            let want = shape.params[i + skip].ty.clone()
+            let got = if closures {
+                lsp_closure_ty(mut be, cx, env, args[i].value, lsp_ty_subst(want, with), fuel - 1)
+            } else { lsp_expr_ty(mut be, cx, env, args[i].value, fuel - 1) }
+            lsp_ty_unify(want, got, shape.generics, mut with)
+        }
+    }
+    with
+}
+
+/// Name a closure's parameters. A written type wins over what the callee expects.
+priv fn lsp_bind_closure(
+    be: LspBackend, cx: LspCursor, mut env: Map<str, LspTy>, params: Vec<blood.SurfaceClosureParam>, want: LspTy,
+) {
+    for i in 0..params.len() {
+        let ty = if params[i].ty is .Some(t) { lsp_written_ty(be, cx, cx.tree, cx.ns, t) }
+            else if want.name == "fn" && i + 1 < want.args.len() { want.args[i].clone() }
+            else { LspTy {} }
+        env.insert(params[i].name.clone(), ty)
+    }
+}
+
+/// A closure's type, with its result read from its body.
+priv fn lsp_closure_ty(
+    mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, e: blood.SurfaceExprId, want: LspTy, fuel: u64,
+) -> LspTy needs { std.sys.Fs } {
+    let .Closure { params, body, .. } = cx.tree.exprs[e.index()].kind else { return LspTy {} }
+    let inner = env.clone()
+    lsp_bind_closure(be, cx, mut inner, params, want)
+    let args = [inner.get_cloned(p.name) ?? LspTy {} for p in params]
+    args.push(lsp_expr_ty(mut be, cx, inner, body, fuel))
+    LspTy { name: "fn", args }
+}
+
+/// A dotted path as a value: a binding and its fields, a constant, or an enum's variant.
+priv fn lsp_path_ty(mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, path: str) -> LspTy needs { std.sys.Fs } {
+    if path == "true" || path == "false" { return LspTy { name: "bool" } }
+    let segs = std.text.split(path, ".")
+    if env.get_cloned(segs[0]) is .Some(bound) {
+        let ty = bound
+        for i in 1..segs.len() { ty = lsp_field_ty(mut be, cx, ty, segs[i]) }
+        return ty
+    }
+    let full = lsp_full_name(be, cx, cx.ns, path)
+    if lsp_shape(mut be, cx, full) is .Some(shape) && !shape.is_fn && lsp_ty_known(shape.result) { return shape.result.clone() }
+    lsp_variant_owner_ty(mut be, cx, full)
+}
+
+/// The enum type when `full` names one of its variants.
+priv fn lsp_variant_owner_ty(mut be: LspBackend, cx: LspCursor, full: str) -> LspTy needs { std.sys.Fs } {
+    let owner = lsp_ns_parent(full)
+    let shape = lsp_shape(mut be, cx, owner) ?? return LspTy {}
+    let leaf = defs_last_segment(full)
+    for c in shape.cases { if c.name == leaf { return LspTy { name: owner } } }
+    LspTy {}
+}
+
+/// The function a call reaches, and the receiver when a dot supplies its first argument.
+priv struct LspCallee {
+    priv shape: LspShape
+    priv recv: Option<LspTy> = .None
+}
+
+priv fn lsp_method_callee(mut be: LspBackend, cx: LspCursor, recv: LspTy, member: str) -> Option<LspCallee> needs { std.sys.Fs } {
+    let shape = lsp_method(mut be, cx, recv, member) ?? return .None
+    .Some(LspCallee { shape, recv: .Some(recv.clone()) })
+}
+
+priv fn lsp_callee(mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, callee: blood.SurfaceExprId, fuel: u64) -> Option<LspCallee> needs { std.sys.Fs } {
+    match cx.tree.exprs[callee.index()].kind {
+        .Path { name } => {
+            let head = name[0..(std.text.find(name, ".") ?? name.len())]
+            if env.contains_str(head) {
+                if head.len() == name.len() { return .None }
+                let recv = lsp_path_ty(mut be, cx, env, lsp_ns_parent(name))
+                return lsp_method_callee(mut be, cx, recv, defs_last_segment(name))
+            }
+            let shape = lsp_shape(mut be, cx, lsp_full_name(be, cx, cx.ns, name)) ?? return .None
+            if shape.is_fn { .Some(LspCallee { shape }) } else { .None }
+        }
+        .Field { base, name } => lsp_member_callee(mut be, cx, env, base, name, fuel)
+        .Applied { base, .. } => if fuel == 0 { .None } else { lsp_callee(mut be, cx, env, base, fuel - 1) }
+        _ => .None
+    }
+}
+
+/// `base.member(..)`, where `base` is a value or, as in `Vec<u8>.new()`, a type.
+priv fn lsp_member_callee(
+    mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, base: blood.SurfaceExprId, member: str, fuel: u64,
+) -> Option<LspCallee> needs { std.sys.Fs } {
+    if fuel == 0 { return .None }
+    let ty = lsp_expr_ty(mut be, cx, env, base, fuel - 1)
+    if lsp_ty_known(ty) { return lsp_method_callee(mut be, cx, ty, member) }
+    let head = match cx.tree.exprs[base.index()].kind {
+        .Applied { base: named, .. } => named
+        _ => base
+    }
+    let .Path { name } = cx.tree.exprs[head.index()].kind else { return .None }
+    let shape = lsp_shape(mut be, cx, lsp_full_name(be, cx, cx.ns, "$name.$member")) ?? return .None
+    if shape.is_fn { .Some(LspCallee { shape }) } else { .None }
+}
+
+priv fn lsp_literal_ty(spelling: str) -> LspTy {
+    if spelling.starts_with("\"") || spelling.starts_with("r\"") || spelling.starts_with("r#") { return LspTy { name: "str" } }
+    if spelling == "true" || spelling == "false" { return LspTy { name: "bool" } }
+    // An unsuffixed number takes its slot's type, which only the checker knows.
+    for name in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64"] {
+        if spelling.ends_with(name) { return LspTy { name: name.clone() } }
+    }
+    LspTy {}
+}
+
+priv fn lsp_expr_ty(mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, e: blood.SurfaceExprId, fuel: u64) -> LspTy needs { std.sys.Fs } {
+    if fuel == 0 { return LspTy {} }
+    let left = fuel - 1
+    match cx.tree.exprs[e.index()].kind {
+        .Lit { spelling } => lsp_literal_ty(spelling)
+        .Format { .. } => LspTy { name: "str" }
+        .Path { name } => lsp_path_ty(mut be, cx, env, name)
+        .Field { base, name } => {
+            let recv = lsp_expr_ty(mut be, cx, env, base, left)
+            lsp_field_ty(mut be, cx, recv, name)
+        }
+        .Index { base, .. } => lsp_elem_ty(lsp_expr_ty(mut be, cx, env, base, left))
+        .ByteSlice { base, .. } => {
+            let whole = lsp_expr_ty(mut be, cx, env, base, left)
+            if whole.name == "std.Vec" { LspTy { name: "[]", args: whole.args.clone() } } else { whole }
+        }
+        .Construct { head, .. } => {
+            let .Path { name } = cx.tree.exprs[head.index()].kind else { return LspTy {} }
+            let full = lsp_full_name(be, cx, cx.ns, name)
+            let choice = lsp_variant_owner_ty(mut be, cx, full)
+            if lsp_ty_known(choice) { choice } else { LspTy { name: full } }
+        }
+        .Call { callee, args, .. } => {
+            if lsp_callee(mut be, cx, env, callee, left) is .Some(c) {
+                let with = lsp_call_args(mut be, cx, env, c.shape, c.recv, args, left)
+                return lsp_ty_subst(c.shape.result, with)
+            }
+            let .Path { name } = cx.tree.exprs[callee.index()].kind else { return LspTy {} }
+            lsp_variant_owner_ty(mut be, cx, lsp_full_name(be, cx, cx.ns, name))
+        }
+        .DotCall { recv, member, args, .. } => {
+            let c = lsp_member_callee(mut be, cx, env, recv, member, left) ?? return LspTy {}
+            let with = lsp_call_args(mut be, cx, env, c.shape, c.recv, args, left)
+            lsp_ty_subst(c.shape.result, with)
+        }
+        .Propagate { operand } | .Default { operand, .. } => lsp_unwrapped_ty(lsp_expr_ty(mut be, cx, env, operand, left))
+        .TryResult { operand } => LspTy { name: "std.Result", args: [lsp_expr_ty(mut be, cx, env, operand, left)] }
+        .Unary { operand, .. } => lsp_expr_ty(mut be, cx, env, operand, left)
+        .Move { value } => lsp_expr_ty(mut be, cx, env, value, left)
+        .Is { .. } => LspTy { name: "bool" }
+        .List { items } => {
+            let elem = if items.is_empty() { LspTy {} } else { lsp_expr_ty(mut be, cx, env, items[0], left) }
+            LspTy { name: "std.Vec", args: [elem] }
+        }
+        .Tuple { items } => {
+            let args: Vec<LspTy> = []
+            for item in items { args.push(lsp_expr_ty(mut be, cx, env, item, left)) }
+            LspTy { name: "(,)", args }
+        }
+        .If { then_branch, .. } => lsp_expr_ty(mut be, cx, env, then_branch, left)
+        .Block { tail, .. } => if tail is .Some(t) { lsp_expr_ty(mut be, cx, env, t, left) } else { LspTy { name: "()" } }
+        .Provide { body, .. } | .Try { body, .. } => lsp_expr_ty(mut be, cx, env, body, left)
+        .Match { arms, .. } => {
+            for arm in arms {
+                let ty = lsp_expr_ty(mut be, cx, env, arm.body, left)
+                if lsp_ty_known(ty) { return ty }
+            }
+            LspTy {}
+        }
+        _ => LspTy {}
+    }
+}
+
+/// The types a pattern's parts match, in the order of its fields, given the value's type. An
+/// error pattern in `catch` names its own type.
+priv fn lsp_pat_slots(mut be: LspBackend, cx: LspCursor, path: str, fields: Vec<blood.SurfacePatField>, ty: LspTy) -> Vec<LspTy> needs { std.sys.Fs } {
+    let leaf = defs_last_segment(path)
+    let owner = ty.clone()
+    if !lsp_ty_known(owner) && !path.starts_with(".") {
+        let full = lsp_full_name(be, cx, cx.ns, path)
+        let choice = lsp_variant_owner_ty(mut be, cx, full)
+        owner = if lsp_ty_known(choice) { choice } else { LspTy { name: full } }
+    }
+    let shape = lsp_shape(mut be, cx, owner.name) ?? return [LspTy {} for _f in fields]
+    let slots = for c in shape.cases { if c.name == leaf { break c.fields.clone() } } else { shape.fields.clone() }
+    let with = lsp_owner_args(shape, owner)
+    let out: Vec<LspTy> = []
+    for i in 0..fields.len() {
+        let named = for s in slots { if s.name == fields[i].name { break s.ty.clone() } } else {
+            if i < slots.len() { slots[i].ty.clone() } else { LspTy {} }
+        }
+        out.push(lsp_ty_subst(named, with))
+    }
+    out
+}
+
+/// Bind a pattern's names to the types of the parts they match.
+priv fn lsp_bind_pat(mut be: LspBackend, cx: LspCursor, mut env: Map<str, LspTy>, pat: blood.SurfacePatId, ty: LspTy) needs { std.sys.Fs } {
+    match cx.tree.pats[pat.index()].kind {
+        .Name { path } => if !path.contains(".") && path != "_" { env.insert(path.clone(), ty.clone()) }
+        .Variant { path, fields, .. } => {
+            let slots = lsp_pat_slots(mut be, cx, path, fields, ty)
+            for i in 0..fields.len() { lsp_bind_pat(mut be, cx, mut env, fields[i].pat, slots[i]) }
+        }
+        .Tuple { items } => for i in 0..items.len() {
+            lsp_bind_pat(mut be, cx, mut env, items[i], if i < ty.args.len() { ty.args[i].clone() } else { LspTy {} })
+        }
+        .Or { alts } => for alt in alts { lsp_bind_pat(mut be, cx, mut env, alt, ty) }
+        _ => ()
+    }
+}
+
+/// Bind what a condition's `is` tests name. Only `&&` keeps a binding for the guarded block.
+priv fn lsp_bind_condition(mut be: LspBackend, cx: LspCursor, mut env: Map<str, LspTy>, cond: blood.SurfaceExprId, fuel: u64) needs { std.sys.Fs } {
+    if fuel == 0 { return }
+    match cx.tree.exprs[cond.index()].kind {
+        .Is { value, pat } => {
+            let ty = lsp_expr_ty(mut be, cx, env, value, fuel - 1)
+            lsp_bind_pat(mut be, cx, mut env, pat, ty)
+        }
+        .Binary { lhs, rhs, .. } => {
+            lsp_bind_condition(mut be, cx, mut env, lhs, fuel - 1)
+            lsp_bind_condition(mut be, cx, mut env, rhs, fuel - 1)
+        }
+        _ => ()
+    }
+}
+
+/// Every binding in scope at `offset`. The last good check answers where the source alone cannot.
+priv fn lsp_cursor_env(mut be: LspBackend, cx: LspCursor, offset: u64) -> Map<str, LspTy> needs { std.sys.Fs } {
+    let env: Map<str, LspTy> = Map.new()
+    for item in cx.tree.items {
+        match item.kind {
+            .Fn { params, body, .. } => if lsp_inside(cx.tree, body, offset) {
+                for p in params { env.insert(p.name.clone(), lsp_written_ty(be, cx, cx.tree, cx.ns, p.ty)) }
+            }
+            _ => ()
+        }
+    }
+    // Children precede parents in the arena, so counting down enters the outer scopes first.
+    let n = cx.tree.exprs.len()
+    while n > 0 {
+        n -= 1
+        match cx.tree.exprs[n].kind {
+            .Let { name, ty, value, body } => if lsp_inside(cx.tree, body, offset) {
+                let found = if ty is .Some(t) { lsp_written_ty(be, cx, cx.tree, cx.ns, t) }
+                    else { lsp_expr_ty(mut be, cx, env, value, LSP_INFER_FUEL) }
+                if !lsp_ty_known(found) { found = lsp_checked_ty(be, cx, name) }
+                env.insert(name.clone(), found)
+            }
+            .LetPat { pat, ty, value, body, .. } => if lsp_inside(cx.tree, body, offset) {
+                let found = if ty is .Some(t) { lsp_written_ty(be, cx, cx.tree, cx.ns, t) }
+                    else { lsp_expr_ty(mut be, cx, env, value, LSP_INFER_FUEL) }
+                lsp_bind_pat(mut be, cx, mut env, pat, found)
+            }
+            .For { pat, start, end, body, .. } => if lsp_inside(cx.tree, body, offset) {
+                let from = lsp_expr_ty(mut be, cx, env, start, LSP_INFER_FUEL)
+                let elem = if end is .Some(stop) {
+                    let to = lsp_expr_ty(mut be, cx, env, stop, LSP_INFER_FUEL)
+                    if lsp_ty_known(from) { from } else { to }
+                } else { lsp_elem_ty(from) }
+                lsp_bind_pat(mut be, cx, mut env, pat, elem)
+            }
+            .Comprehension { item, pat, source, end, .. } => if lsp_inside(cx.tree, item, offset) {
+                let from = lsp_expr_ty(mut be, cx, env, source, LSP_INFER_FUEL)
+                lsp_bind_pat(mut be, cx, mut env, pat, if end is .Some(_) { from } else { lsp_elem_ty(from) })
+            }
+            .Closure { params, body, .. } => if lsp_inside(cx.tree, body, offset) {
+                let want = lsp_expected_ty(mut be, cx, env, n, LSP_INFER_FUEL)
+                lsp_bind_closure(be, cx, mut env, params, want)
+            }
+            .Match { scrutinee, arms } => for arm in arms {
+                let guarded = if arm.guard is .Some(g) { lsp_inside(cx.tree, g, offset) } else { false }
+                if guarded || lsp_inside(cx.tree, arm.body, offset) {
+                    let ty = lsp_expr_ty(mut be, cx, env, scrutinee, LSP_INFER_FUEL)
+                    lsp_bind_pat(mut be, cx, mut env, arm.pat, ty)
+                }
+            }
+            .Try { arms, .. } => for arm in arms {
+                if lsp_inside(cx.tree, arm.body, offset) { lsp_bind_pat(mut be, cx, mut env, arm.pat, LspTy {}) }
+            }
+            .If { cond, then_branch, .. } => if lsp_inside(cx.tree, then_branch, offset) {
+                lsp_bind_condition(mut be, cx, mut env, cond, LSP_INFER_FUEL)
+            }
+            .While { cond, body } => if lsp_inside(cx.tree, body, offset) {
+                lsp_bind_condition(mut be, cx, mut env, cond, LSP_INFER_FUEL)
+            }
+            .TailLoop { init, body } => if lsp_inside(cx.tree, body, offset) {
+                for i in init {
+                    let ty = if i.ty is .Some(t) { lsp_written_ty(be, cx, cx.tree, cx.ns, t) }
+                        else { lsp_expr_ty(mut be, cx, env, i.value, LSP_INFER_FUEL) }
+                    env.insert(i.name.clone(), ty)
+                }
+            }
+            _ => ()
+        }
+    }
+    env
+}
+
+/// The type the program around expression `at` wants there. This is what `.Variant` abbreviates.
+priv fn lsp_expected_ty(mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, at: u64, fuel: u64) -> LspTy needs { std.sys.Fs } {
+    if fuel == 0 { return LspTy {} }
+    let left = fuel - 1
+    // A parent follows its children in the arena.
+    for k in at + 1..cx.tree.exprs.len() {
+        match cx.tree.exprs[k].kind {
+            .Binary { lhs, rhs, .. } => {
+                if lhs.index() == at { return lsp_expr_ty(mut be, cx, env, rhs, left) }
+                if rhs.index() == at { return lsp_expr_ty(mut be, cx, env, lhs, left) }
+            }
+            .Let { ty, value, body, .. } | .LetPat { ty, value, body, .. } => {
+                if value.index() == at {
+                    return if ty is .Some(t) { lsp_written_ty(be, cx, cx.tree, cx.ns, t) } else { LspTy {} }
+                }
+                if body.index() == at { return lsp_expected_ty(mut be, cx, env, k, left) }
+            }
+            .Construct { head, fields, .. } => for f in fields {
+                if f.value.index() == at {
+                    let .Path { name } = cx.tree.exprs[head.index()].kind else { return LspTy {} }
+                    return lsp_field_ty(mut be, cx, LspTy { name: lsp_full_name(be, cx, cx.ns, name) }, f.name)
+                }
+            }
+            .Call { callee, args, .. } => for i in 0..args.len() {
+                if args[i].value.index() == at {
+                    let c = lsp_callee(mut be, cx, env, callee, left) ?? return LspTy {}
+                    return lsp_param_ty(mut be, cx, env, c, args, i, left)
+                }
+            }
+            .DotCall { recv, member, args, .. } => for i in 0..args.len() {
+                if args[i].value.index() == at {
+                    let c = lsp_member_callee(mut be, cx, env, recv, member, left) ?? return LspTy {}
+                    return lsp_param_ty(mut be, cx, env, c, args, i, left)
+                }
+            }
+            .Assign { place, value } => if value.index() == at { return lsp_expr_ty(mut be, cx, env, place, left) }
+            .Default { operand, fallback } => if fallback.index() == at {
+                return lsp_unwrapped_ty(lsp_expr_ty(mut be, cx, env, operand, left))
+            }
+            .Return { value } => if value is .Some(v) && v.index() == at { return lsp_result_ty(mut be, cx) }
+            .Closure { body, .. } => if body.index() == at {
+                let want = lsp_expected_ty(mut be, cx, env, k, left)
+                return if want.name == "fn" && !want.args.is_empty() { want.args[want.args.len() - 1].clone() } else { LspTy {} }
+            }
+            .Block { tail, .. } => if tail is .Some(t) && t.index() == at { return lsp_expected_ty(mut be, cx, env, k, left) }
+            .If { then_branch, else_branch, .. } => {
+                let other = if else_branch is .Some(b) { b.index() == at } else { false }
+                if then_branch.index() == at || other { return lsp_expected_ty(mut be, cx, env, k, left) }
+            }
+            .Match { arms, .. } | .Try { arms, .. } => for arm in arms {
+                if arm.body.index() == at { return lsp_expected_ty(mut be, cx, env, k, left) }
+            }
+            .Provide { body, .. } => if body.index() == at { return lsp_expected_ty(mut be, cx, env, k, left) }
+            _ => ()
+        }
+    }
+    for item in cx.tree.items {
+        match item.kind {
+            .Fn { body, .. } => if body.index() == at { return lsp_result_ty(mut be, cx) }
+            .Const { ty, value } => if value.index() == at { return lsp_written_ty(be, cx, cx.tree, cx.ns, ty) }
+            _ => ()
+        }
+    }
+    LspTy {}
+}
+
+/// The type of the parameter that argument `i` fills. The argument itself decides nothing.
+priv fn lsp_param_ty(
+    mut be: LspBackend, cx: LspCursor, env: Map<str, LspTy>, c: LspCallee, args: Vec<blood.SurfaceArg>, i: u64, fuel: u64,
+) -> LspTy needs { std.sys.Fs } {
+    let at = if c.recv is .Some(_) { i + 1 } else { i }
+    if at >= c.shape.params.len() { return LspTy {} }
+    let before: Vec<blood.SurfaceArg> = []
+    for j in 0..i { before.push(args[j]) }
+    let with = lsp_call_args(mut be, cx, env, c.shape, c.recv, before, fuel)
+    lsp_ty_subst(c.shape.params[at].ty, with)
+}
+
+priv fn lsp_result_ty(mut be: LspBackend, cx: LspCursor) -> LspTy needs { std.sys.Fs } {
+    let shape = lsp_shape(mut be, cx, cx.within) ?? return LspTy {}
+    if shape.is_fn { shape.result.clone() } else { LspTy {} }
+}
+
+/// The type wanted at the cursor inside `pat`, which matches a value of type `ty`.
+priv fn lsp_cursor_pat_ty(mut be: LspBackend, cx: LspCursor, pat: blood.SurfacePatId, ty: LspTy, fuel: u64) -> Option<LspTy> needs { std.sys.Fs } {
+    if fuel == 0 { return .None }
+    match cx.tree.pats[pat.index()].kind {
+        .Name { path } => if defs_last_segment(path) == LSP_CURSOR { return .Some(ty.clone()) }
+        .Variant { path, fields, .. } => {
+            if defs_last_segment(path) == LSP_CURSOR { return .Some(ty.clone()) }
+            let slots = lsp_pat_slots(mut be, cx, path, fields, ty)
+            for i in 0..fields.len() {
+                if lsp_cursor_pat_ty(mut be, cx, fields[i].pat, slots[i], fuel - 1) is .Some(found) { return .Some(found) }
+            }
+        }
+        .Tuple { items } => for i in 0..items.len() {
+            let part = if i < ty.args.len() { ty.args[i].clone() } else { LspTy {} }
+            if lsp_cursor_pat_ty(mut be, cx, items[i], part, fuel - 1) is .Some(found) { return .Some(found) }
+        }
+        .Or { alts } => for alt in alts {
+            if lsp_cursor_pat_ty(mut be, cx, alt, ty, fuel - 1) is .Some(found) { return .Some(found) }
+        }
+        _ => ()
+    }
+    .None
+}
+
+/// Read a type the checker spelled, such as an inlay hint's.
+priv fn lsp_spelled_ty(be: LspBackend, cx: LspCursor, spelled: str) -> LspTy {
+    let tree = (try blood.parse("const t: $spelled = 0")).ok() ?? return LspTy {}
+    if tree.items.is_empty() { return LspTy {} }
+    let .Const { ty, .. } = tree.items[0].kind else { return LspTy {} }
+    lsp_written_ty(be, cx, tree, cx.ns, ty)
+}
+
+/// The type the last successful check gave `name` in the function around the cursor.
+priv fn lsp_checked_ty(be: LspBackend, cx: LspCursor, name: str) -> LspTy {
+    let spelled = be.let_types.get_cloned_str("${cx.within}/$name") ?? return LspTy {}
+    if spelled == "" { LspTy {} } else { lsp_spelled_ty(be, cx, spelled) }
+}
+
+/// Keep the checked types of unannotated bindings past the edit that breaks the file. A name bound
+/// twice in one function to different types is kept as `""`, because an edit can reorder them.
+priv fn lsp_remember_let_types(mut be: LspBackend) {
+    let fresh: Map<str, str> = Map.new()
+    for path in be.uri_by_rel.keys_view() {
+        let uri = be.uri_by_rel.get_cloned_str(path) ?? continue
+        let doc = be.open_docs.get_view_str(uri) ?? continue
+        let hints = be.inlay_hints.get_view_str(uri) ?? continue
+        let rows = be.defs_by_path.get_view_str(path) ?? continue
+        for hint in hints.view_of() {
+            let hi = doc.index.position_to_offset(doc.text, hint.position, be.encoding)
+            let lo = hi
+            while lo > 0 && lsp_is_ident_byte(doc.text.byte(lo - 1)) { lo -= 1 }
+            let owner = for row in rows.view_of() {
+                let d = be.defs[row]
+                if d.span.lo <= lo && hi <= d.span.hi { break d.display.clone() }
+            } else { continue }
+            let key = "$owner/${doc.text[lo..hi]}"
+            let ty = if hint.label.starts_with(": ") { hint.label[2..hint.label.len()].clone() } else { continue }
+            let clash = if fresh.get_cloned_str(key) is .Some(seen) { seen != ty } else { false }
+            fresh.insert(key, if clash { "" } else { ty })
+        }
+    }
+    for key in fresh.keys_view() { be.let_types.insert(key.clone(), fresh.get_cloned(key) ?? "") }
+}

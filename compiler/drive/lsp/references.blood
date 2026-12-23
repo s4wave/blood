@@ -125,15 +125,28 @@ priv fn lsp_occurrences(
     out
 }
 
-priv fn lsp_references(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64, include_declaration: bool) -> Vec<blood.lsp.Location> needs { std.sys.Fs } {
+priv fn lsp_symbol_at(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Option<LspSymbol> {
     // Never mix a failed overlay refresh with ranges from an older revision.
-    if !be.current_index { return [] }
-    let snap = be.snapshots.get_cloned(doc.uri) ?? return []
-    if snap.text != doc.text { return [] }
-    let hit = snap.lookup(off) ?? return []
-    let symbol = for occ in be.defs[hit.def_index].uses {
+    if !be.current_index { return .None }
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    if snap.text != doc.text { return .None }
+    let hit = snap.lookup(off) ?? return .None
+    for occ in be.defs[hit.def_index].uses {
         if occ.span.touches(off) { break Option<LspSymbol>.Some(occ.symbol) }
-    } else { Option<LspSymbol>.None } ?? return []
+    } else { .None }
+}
+
+/// Every use of the symbol at `off`. A definition can be used in files that are not open, so the
+/// first question after an edit links the whole workspace; a local's uses are already linked.
+priv fn lsp_references(
+    mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64, include_declaration: bool,
+) -> Vec<blood.lsp.Location> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let symbol = lsp_symbol_at(be, doc, off) ?? return []
+    if symbol.local is .None && !be.wide {
+        // The diagnostics are the ones already published for this text.
+        let _ = lsp_refresh(mut be, true)
+        symbol = lsp_symbol_at(be, doc, off) ?? return []
+    }
     let out: Vec<blood.lsp.Location> = []
     let seen = Set.new<str>()
     let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
@@ -143,9 +156,14 @@ priv fn lsp_references(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64, include
             if occ.symbol != symbol || (occ.declaration && !include_declaration) { continue }
             if !seen.insert("${d.path}:${occ.span.lo}") { continue }
             let uri = lsp_uri_for_rel(be, be.uri_by_rel, d.path) ?? continue
-            let (text, idx) = lsp_read_file_text(be, be.uri_by_rel, d.path, mut cache, false) ?? continue
-            if occ.span.hi > text.len() { continue }
-            out.push(blood.lsp.Location { uri, range: occ.span.to_range(idx, text, be.encoding) })
+            let enc = be.encoding
+            // The file may have changed since the index read it.
+            let fits = false
+            let range = lsp_with_file_text_range(be, be.uri_by_rel, d.path, mut cache, .Live) { text, idx =>
+                fits = occ.span.hi <= text.len()
+                occ.span.to_range(idx, text, enc)
+            } ?? continue
+            if fits { out.push(blood.lsp.Location { uri, range }) }
         }
     }
     out
