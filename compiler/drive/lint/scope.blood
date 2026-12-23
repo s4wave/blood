@@ -444,6 +444,11 @@ priv fn lint_k2_scope_paths(
         LintTargets.Full => return LintScope.Full
         LintTargets.Missing(err) => return LintScope.Missing(err)
     }
+    lint_k2_path_scope(move paths, decls, program, cfg)
+}
+
+/// Shared by CLI targets and already-canonical open document paths.
+priv fn lint_k2_path_scope(move paths: Set<str>, decls: [V2Decl], program: blood.drive_core.PkgProgram, cfg: blood.lint.LintConfig) -> LintScope {
     if paths.len() == 0 || blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport) {
         return LintScope.Paths(paths)
     }

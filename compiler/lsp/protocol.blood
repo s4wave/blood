@@ -2,8 +2,7 @@
 ///
 /// Covers lifecycle (`initialize`, `initialized`, `shutdown`, `exit`), cancellation
 /// (`$/cancelRequest`), full-document sync (`didOpen`, `didChange`, `didSave`, `didClose`), and
-/// the four alpha intelligence features (`publishDiagnostics`, `hover`, `definition`,
-/// `documentSymbol`).
+/// document and workspace intelligence.
 namespace blood.lsp;
 
 /// JSON-RPC protocol version string required on every message.
@@ -229,6 +228,31 @@ pub struct TextDocumentSyncOptions {
     @std.Json(omit_empty: true) save: Option<SaveOptions> = .None,
 }
 
+@derive(std.Json, std.Eq)
+pub struct CompletionOptions {
+    @std.Json(rename: "triggerCharacters") pub trigger_characters: Vec<str>,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CompletionItem {
+    pub label: str,
+    pub kind: u32,
+    pub detail: str,
+    @std.Json(omit_empty: true) pub documentation: Option<MarkupContent> = .None,
+}
+
+@derive(std.Json, std.Eq, Copy)
+pub struct ReferenceContext {
+    @std.Json(rename: "includeDeclaration") pub include_declaration: bool,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ReferenceParams {
+    @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    pub context: ReferenceContext,
+}
+
 /// Capabilities advertised by `blood lsp`.
 @derive(std.Json, std.Eq)
 pub struct ServerCapabilities {
@@ -236,6 +260,8 @@ pub struct ServerCapabilities {
     text_document_sync: TextDocumentSyncOptions,
     hover_provider: bool,
     definition_provider: bool,
+    pub completion_provider: CompletionOptions,
+    pub references_provider: bool,
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,
@@ -303,7 +329,7 @@ pub struct DidSaveTextDocumentParams {
     @std.Json(omit_empty: true) text: Option<str> = .None,
 }
 
-/// Parameters shared by `textDocument/hover` and `textDocument/definition`.
+/// Parameters shared by `textDocument/completion`, `textDocument/hover` and `textDocument/definition`.
 @derive(std.Json, std.Eq)
 pub struct TextDocumentPositionParams {
     @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,

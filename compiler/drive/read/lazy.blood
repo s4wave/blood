@@ -404,17 +404,22 @@ fn k2_std_row_text(file: StdFile, lineage: blood.ingest.Lineage) -> Option<(str,
 /// The frame for `path` in the mounted K2 sysroot pack. The pack is read and authenticated against
 /// the manifest's digest once; only the one frame is decoded.
 fn k2_std_frame(mut read: K2Read, path: str) -> Option<StdFile> needs { std.sys.Fs } {
-    if !read.lib.k2 { return .None }
-    let count = read.lib.paths.len()
-    let at = k2_std_path_at(read.lib.paths, path) ?? return .None
-    if read.std_pack is .None {
-        let found: Option<(std.sys.Stat, Vec<u8>)> = try blood.store_v2.read_bounded("${std_bundle(read.lib.dir, read.lib.key)}/std.pack", STD_PACK_LIMIT)
+    k2_std_frame_for(read.lib, mut read.std_pack, path)
+}
+
+/// Share the authenticated frame reader with long-lived completion sessions.
+priv fn k2_std_frame_for(lib: QueryStd, mut pack: Option<Vec<u8>>, path: str) -> Option<StdFile> needs { std.sys.Fs } {
+    if !lib.k2 { return .None }
+    let count = lib.paths.len()
+    let at = k2_std_path_at(lib.paths, path) ?? return .None
+    if pack is .None {
+        let found: Option<(std.sys.Stat, Vec<u8>)> = try blood.store_v2.read_bounded("${std_bundle(lib.dir, lib.key)}/std.pack", STD_PACK_LIMIT)
         let (_, raw) = found ?? return .None
-        if blood_core.digest(K2_PACK_DOMAIN, raw.view_of()) != read.lib.pack_digest { return .None }
-        read.std_pack = Option<Vec<u8>>.Some(raw)
+        if blood_core.digest(K2_PACK_DOMAIN, raw.view_of()) != lib.pack_digest { return .None }
+        pack = Option<Vec<u8>>.Some(raw)
     }
-    let .Some(bytes) = read.std_pack else { return .None }
-    k2_std_frame_at(bytes, at, count, read.lib.key, path)
+    let .Some(bytes) = pack else { return .None }
+    k2_std_frame_at(bytes, at, count, lib.key, path)
 }
 
 /// Frame `at` of `count` in an authenticated pack, decoded only when it is the one asked for.

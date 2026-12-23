@@ -120,6 +120,8 @@ fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) -> LspR
             }
             LspReply.Hover { id, result: res, token }
         },
+        LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: [], token },
+        LspAction.References { id, token, .. } => LspReply.References { id, result: [], token },
         LspAction.Definition { id, doc, token, .. } => {
             LspReply.Definition {
                 id,
@@ -1971,4 +1973,22 @@ test "lsp uri: uri_to_rel_path_in preserves literal backslashes on POSIX" {
     assert uri_to_rel_path_in("file:///other/b.blood", "/workspace", .Posix)? is .None
     assert uri_to_rel_path_in("file:///C:/workspace/a/b.blood", "C:\\workspace", .Windows)? == .Some("a/b.blood")
     assert uri_to_rel_path_in("file:///C:/other/b.blood", "C:\\workspace", .Windows)? is .None
+}
+
+test "completion and references track request tokens and UTF-16 offsets" {
+    let s = Server.new("test")
+    let host = lsp_test_host()
+    let init = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#)
+    assert init[0].contains("completionProvider") && init[0].contains("referencesProvider")
+    let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","languageId":"blood","version":1,"text":"🌱x"}}}"#)
+    let start = s.step(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":2},"context":{"triggerKind":1}}}"#)
+    let .Action { action: .Completion { id, byte_offset, token, .. } } = start[0] else { assert false; return }
+    assert byte_offset == 4
+    let _ = s.step(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#)
+    assert server_apply(mut s, .Completion { id: id.clone(), result: [], token }).is_empty()
+    let refs = s.step(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3},"context":{"includeDeclaration":true}}}"#)
+    assert refs[0] is .Action { action: .References { byte_offset: 5, include_declaration: true, .. } }
+    let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3}}}"#)
+    assert invalid[0].contains("-32602")
 }

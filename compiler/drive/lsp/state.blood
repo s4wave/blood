@@ -62,6 +62,12 @@ priv struct LspDefInfo {
     priv selection_span: blood.lsp.ByteSpan
     priv parent_def_index: Option<u64> = .None
     priv container_name: Option<str> = .None
+    priv uses: Vec<LspOccurrence> = []
+    priv fields: Vec<str> = []
+    priv operations: Vec<LspMember> = []
+    priv field_docs: Map<str, str> = Map.new()
+    priv private: bool = false
+    priv pkg: str = ""
 }
 
 /// Resolved `std` trait metadata: its nominal origin, store ordinal, display name, and visibility.
@@ -91,6 +97,8 @@ priv struct LspBackend {
     priv encoding: blood.lsp.PositionEncoding = .Utf16
     priv resident: blood.query.ResidentState
     priv scratch_db: Option<str> = .None
+    priv std_members: Map<str, Vec<LspStdMember>> = Map.new()
+    priv std_docs: LspStdDocs = LspStdDocs {}
     priv store_lease: Option<blood.drive_core.WorkspaceStore.Lease> = .None
     priv std_loaded: bool = false
     priv std_dir: Option<str> = .None
@@ -103,6 +111,7 @@ priv struct LspBackend {
     priv nav_by_uri: Map<str, LspDocNav> = Map.new()
     priv defs: Vec<LspDefInfo> = []
     priv defs_by_path: Map<str, Vec<u64>> = Map.new()
+    priv current_index: bool = false
     /// Non-empty per-definition expression-target maps (`expr_id -> def_index`), keyed by
     /// `LspDefInfo.def_index` (index into `defs`) and populated only for loaded open-document
     /// definitions so closed definitions do not pay an inline `Map` header.
@@ -468,6 +477,8 @@ priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) need
     lib.frozen = true
     be.std_dir = dir_opt
     be.std_stamp = move stamp
+    be.std_members = Map.new()
+    be.std_docs = LspStdDocs {}
     be.std_lib = move lib
     be.std_cache = .None
     be.std_loaded = true

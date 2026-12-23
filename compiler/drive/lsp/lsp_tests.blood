@@ -156,6 +156,14 @@ test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbo
             _ => assert false
         }
 
+        let query_doc = lt_doc(uri_b.clone(), 1, src_b.clone())
+        let with_decl = lsp_references(be, query_doc, call_off, true)
+        assert with_decl.len() == 2
+        let calls = lsp_references(be, query_doc, call_off, false)
+        assert calls.len() == 1 && calls[0].uri == uri_b
+        assert calls[0].range.end.character == calls[0].range.start.character + 6
+        assert lsp_references(be, query_doc, call_off - 3, true).is_empty()
+
         // 5. Unsaved type error (.Check) AND linearity error (.Access) both emit diagnostics.
         let bad_type_b = "namespace demo.b;\n\npub fn compute() -> u64 {\n    \"wrong\"\n}\n"
         let rep_bad = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 2i64, bad_type_b) })
@@ -512,7 +520,14 @@ test "lsp_backend: mounted std-store hover and dot-call hover (frozen), local st
         defer lsp_backend_close(mut be_local)
         let r_loc = lsp_backend_handle(mut be_local, .DidOpen { doc: lt_doc(local_uri.clone(), 1i64, std_lib_src.clone()) })
         match lt_diags_for(r_loc, local_uri.clone()) {
-            .Some((_, diags)) => assert diags.len() == 0u64
+            .Some((_, diags)) => {
+                // These plain data declarations are linted alongside compiler diagnostics.
+                assert !diags.is_empty()
+                for diag in diags {
+                    assert diag.code == .Some("unmarked_copy")
+                    assert diag.severity == .Some(blood.lsp.DIAG_HINT)
+                }
+            }
             .None => assert false
         }
         assert be_local.std_dir is .None
@@ -689,7 +704,14 @@ test "lsp_backend: derive stubs are excluded from physical spans, hover, and sym
         let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
         let open_rep = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, src.clone()) })
         match lt_diags_for(open_rep, uri) {
-            .Some((_, diags)) => assert diags.len() == 0u64
+            .Some((_, diags)) => {
+                // These plain data declarations are linted alongside compiler diagnostics.
+                assert !diags.is_empty()
+                for diag in diags {
+                    assert diag.code == .Some("unmarked_copy")
+                    assert diag.severity == .Some(blood.lsp.DIAG_HINT)
+                }
+            }
             .None => assert false
         }
 
@@ -4149,5 +4171,55 @@ test "lsp_backend: initialize resolves external workspace store read-only and re
         let be_env = lsp_backend_new(LspBackendConfig { db: "$root/db", db_from_env: true, identity: id })
         lsp_handle_initialize(mut be_env, .None, .Some(root.clone()), .Utf16)
         assert be_env.cfg.db == ""
+    }
+}
+
+test "lsp_backend: recover completion scopes before first successful refresh" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let src = "namespace demo\npub struct Row { pub count: u64 }\npub fn Row.read(r: Row) -> u64 { r.count }\npub fn total(row: Row) -> u64 {\n    if true { let hidden = 4; () }\n    let shown = 3\n    "
+        let uri = "file:///demo/main.blood"
+        let at = src.len()
+        let doc = lt_doc(uri.clone(), 1, src.clone())
+        let items = lsp_complete(mut be, doc, at)
+        let labels = [item.label.clone() for item in items]
+        assert labels.contains("row") && labels.contains("shown") && labels.contains("total") && labels.contains("Row")
+        assert !labels.contains("hidden") && !labels.contains("count")
+        let dot = lt_doc(uri.clone(), 2, "${src}row.")
+        let members = lsp_complete(mut be, dot, dot.text.len())
+        let names = [item.label.clone() for item in members]
+        assert names.contains("count") && names.contains("read") && !names.contains("total")
+        let comment = lt_doc(uri.clone(), 3, "${src}// sh")
+        assert lsp_complete(mut be, comment, comment.text.len()).is_empty()
+    }
+}
+
+test "lsp_backend: lint on overlays selects the binder and respects the root allow list" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-lsp-lint")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let disk_text = "namespace demo\npub fn main() -> u64 { 0 }\n"
+        lt_put("$root/main.blood", disk_text)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let line = "pub fn main() -> u64 { let spare: u64 = 42; 0 }"
+        let edit = "namespace demo\n$line\n"
+        let opened = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, edit.clone()) })
+        let .Some((_, warnings)) = lt_diags_for(opened, uri) else { assert false; return }
+        let start = lt_find_byte(line, "spare").to_u32()
+        assert warnings.len() == 1
+        assert warnings[0].code == .Some("unused_local") && warnings[0].severity == .Some(blood.lsp.DIAG_WARNING)
+        assert warnings[0].range.start.line == 1 && warnings[0].range.start.character == start
+        assert warnings[0].range.end.character == start + 5
+        lt_put("$root/blood-lint.json", r#"{"allow":["unused_local"]}"#)?
+        let next = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, edit) })
+        let .Some((ver, cleared)) = lt_diags_for(next, uri) else { assert false; return }
+        assert ver == .Some(2) && cleared.is_empty()
+        assert std.sys.Fs.read_text("$root/main.blood")? == disk_text
+        assert (try std.os.lstat("$root/.blood")).is_err()
     }
 }
