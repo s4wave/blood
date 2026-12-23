@@ -588,6 +588,8 @@ test "the runtime root keeps each subsystem on its own 64-byte line, and both bl
         prev = lo >> 6u64
     }
     assert (ROOT_SLAB_L1 & 63u64) == 0u64 && (ROOT_SLAB_L1 >> 6u64) > prev
+    // Stackful tasks never run on Windows, so their words may only take the places of Windows' own.
+    assert ROOT_TASK_STATE == ROOT_WIN_NT_CREATE_FILE && ROOT_TASK_SCHED == ROOT_WIN_NT_STATUS_FN && ROOT_THREAD_PARKS == ROOT_WIN_NT_SET_INFO_FILE
     assert TLS_HOST_CPU + 8u64 <= 512u64 && TLS_FLAGS == 0u64
 }
 
@@ -681,6 +683,11 @@ test "RtTls is 512 bytes aligned 16 with distinct 8-byte-aligned slots and reser
     }
     assert TLS_STEPS_RESERVE == 352
     assert TLS_CONTRACT_STEPS == 360
+    // Stackful tasks count down from the last word (`std/rt/stask/ctx.blood`).
+    for off in [TLS_TASK_PIN, TLS_TASK_WORKER, TLS_TASK] {
+        assert off + 8 <= TLS_BYTES
+        occupied.push(off)
+    }
     for i in 0u64..occupied.len() {
         for j in (i + 1u64)..occupied.len() {
             assert occupied[i] != occupied[j]
@@ -715,15 +722,16 @@ test "TLS_FLAGS writers store bit 32 directly and RtTls tail starts zeroed" {
     if std.os.target_os() == 3 { return }
     tls_set(TLS_FLAGS, saved)
 
+    // The runner may have come in through a C entry, which the pin word counts.
     let main_tail_zero = for i in 32u64..64u64 {
-        if tls_get(i * 8) != 0 { break false }
+        if i * 8 != TLS_TASK_PIN && tls_get(i * 8) != 0 { break false }
     } else { true }
     assert main_tail_zero
 
     let w_tail_zero = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
         scope {
             let t = fork {
-                for i in 32u64..64u64 { if tls_get(i * 8) != 0 { break false } } else { true }
+                for i in 32u64..64u64 { if i * 8 != TLS_TASK_PIN && tls_get(i * 8) != 0 { break false } } else { true }
             }
             match std.tasks.Task.join(move t) {
                 .Ok(v) => v,

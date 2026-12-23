@@ -10,6 +10,15 @@ pub fn export_frame_mode(mode: RtMode) -> ExportFrameMode {
 }
 
 pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode, target: LlvmTarget) {
+    if mode is ExportFrameMode.Program && tasks_switch_supported(RtMode.Program, target) {
+        // A program keeps no frame chain, but a stackful task must not leave its thread while C waits
+        // for it to return ([[std.rt.TLS_TASK_PIN]]).
+        for e in [("enter(ptr %f, ptr %owned, i64 %wm)", "add"), ("leave(ptr %f)", "sub")] {
+            let (head, op): (str, str) = e
+            out.push("define ${link}void @__blood_export_$head #0 {\nentry:\n  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n  %n = load i64, ptr %pp, align 8\n  %m = $op i64 %n, 1\n  store i64 %m, ptr %pp, align 8\n  ret void\n}\n\n")
+        }
+        return
+    }
     if mode is ExportFrameMode.Program {
         out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n\n")
         return
