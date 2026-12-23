@@ -97,9 +97,18 @@ pub fn std.rt.atomic_fetch_or_at<T: std.Copy>(addr: u64, val: T, order: Ordering
 pub fn std.rt.park_u32_raw(addr: u64, expected: u32) = @intrinsic("park_u32");
 pub fn std.rt.wake_one_u32_raw(addr: u64) = @intrinsic("wake_one_u32");
 pub fn std.rt.wake_all_u32_raw(addr: u64) = @intrinsic("wake_all_u32");
-@inline pub fn std.rt.park_u32(addr: u64, expected: u32) { std.rt.park_u32_raw(addr, expected) }
-@inline pub fn std.rt.wake_one_u32(addr: u64) { std.rt.wake_one_u32_raw(addr) }
-@inline pub fn std.rt.wake_all_u32(addr: u64) { std.rt.wake_all_u32_raw(addr) }
+/// Waits for a wake on `addr` unless its `u32` already differs from `expected`. A stackful task
+/// parks and leaves its thread to other tasks; any other caller parks the thread. May return early.
+pub fn std.rt.park_u32(addr: u64, expected: u32) {
+    if std.rt.task_try_park(addr, expected, 0u64) { return }
+    std.rt.thread_park_count(1u32)
+    std.rt.park_u32_raw(addr, expected)
+    std.rt.thread_park_count(0xFFFF_FFFFu32)
+}
+/// Wakes one task or thread parked on `addr`.
+pub fn std.rt.wake_one_u32(addr: u64) { if std.rt.task_wake_first(addr, 1u64) { std.rt.wake_one_u32_raw(addr) } }
+/// Wakes every task and thread parked on `addr`.
+pub fn std.rt.wake_all_u32(addr: u64) { if std.rt.task_wake_first(addr, std.u64.MAX) { std.rt.wake_all_u32_raw(addr) } }
 pub fn std.rt.cell_load_at<T: ?Discard>(addr: u64) -> T = @intrinsic("cell_load_at");
 pub fn std.rt.rt_slice_mut_at<T>(addr: u64) -> [T] = @intrinsic("rt_slice_mut_at");
 pub fn std.rt.cell_store_at<T: ?Discard>(addr: u64, move val: T) = @intrinsic("cell_store_at");

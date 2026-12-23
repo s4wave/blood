@@ -251,7 +251,7 @@ test "Windows MSVC targets emit valid Win64/AAPCS64 IR with _errno and pass clan
         assert rt_x64.contains("call void @__blood_arena_scratch_reset()") && rt_x64.contains("call void @_aligned_free(ptr %base)")
         assert rt_x64.contains("@__blood_rt_root = dso_local global [1024 x i8] zeroinitializer, align 64\n")
         assert rt_x64.contains("@__blood_rt_tls = dso_local thread_local global [512 x i8] zeroinitializer, align 16\n")
-        assert rt_x64.contains("@__blood_tls_tid = dso_local thread_local global [1 x i8] zeroinitializer, align 16\n")
+        assert rt_x64.contains("@__blood_tls_tid = dso_local thread_local global [8 x i8] zeroinitializer, align 16\n")
         assert rt_x64.contains("uwtable") && rt_arm.contains("uwtable")
         assert rt_x64.contains("define hidden void @__blood_rt_init()")
 

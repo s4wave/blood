@@ -360,9 +360,7 @@ pub fn push_control_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan
             } else { inst_ir2(mut e.out, fe, "  ~0 = ptrtoint ptr ~1 to i64", reg_ssa(fe, dst), sym) }
         }
         BirOp.CurrentTid { dst } => {
-            fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tid))
-            let n = fresh_tmp(mut fe)
-            emit_ir2(mut e.out, fe, "  %tidp_~n = ~0\n  ~1 = ptrtoint ptr %tidp_~n to i64\n", n, rt_tls_addr_call(c.rt_mode, c.target, "@__blood_tls_tid"), reg_ssa(fe, dst))
+            emit_current_tid(mut e.out, mut fe, c, dst)
         }
         BirOp.CpuHas { dst, mask } => {
             let allowed = x86_cpu_has_mask_allowed(c.target, c.target_attrs, c.simd_isa)

@@ -1,0 +1,113 @@
+/// The record and stack behind one stackful task.
+///
+/// A task's record sits at the top of its own stack mapping, so starting a task maps or reuses one
+/// block and allocates nothing else. The compiler's runtime (`compiler/llvm/runtime/task_switch.blood`)
+/// owns the first [[TASK_CTX_BYTES]] and swaps the thread-locals listed here; the scheduler
+/// (`std/rt/stask/sched.blood`) owns the rest.
+namespace std.rt;
+
+/// The record's switch words: the parked task's stack pointer, the stack pointer of the worker that
+/// resumed it, then one saved word per task-owned thread-local.
+pub const TASK_CTX_SP: u64 = 0u64
+pub const TASK_CTX_WORKER_SP: u64 = 8u64
+pub const TASK_CTX_SAVED: u64 = 16u64
+pub const TASK_CTX_BYTES: u64 = 256u64
+
+/// The running stackful task's record address (word 45 of [[RtTls]]), `0` on a worker's own stack
+/// and on every other thread.
+pub const TLS_TASK: u64 = 360u64
+/// This thread's stackful-task worker block (word 46), `0` on every other thread.
+pub const TLS_TASK_WORKER: u64 = 368u64
+
+/// The [[RtTls]] words that describe what a task is doing rather than its thread: cancellation,
+/// scopes, traps, masks and held locks. They leave with a parked task and return with it. Allocator
+/// caches, profiling counters and [[TLS_TASK_WORKER]] stay with the thread.
+pub const TASK_TLS_WORDS: [u64; 24] = [
+    TLS_POOL_RUN_HEAD, TLS_POOL_ROOT_TAG, std.sync.TLS_HELD_MUTEX, std.sync.TLS_EXPORT_DEPTH,
+    TLS_CANCEL_CELL, TLS_CANCEL_HUB, TLS_POOL_SLOT_PAGE, TLS_POOL_SLOT_HINT, TLS_CANCEL_WAIT,
+    TLS_JOB_TRAP_CODE, TLS_PENDING_BOX, TLS_PENDING_DROP, TLS_UNWIND_TRAP_CODE,
+    TLS_UNWIND_BOX_HEAD, TLS_UNWIND_CLEANUP_HEAD, TLS_NATIVE_JOIN_LIVE, TLS_NATIVE_JOIN_CELL,
+    std.hot.TLS_HELD_HOT_LEASE, std.hot.TLS_HOT_LEASE_UNWIND_ABI, TLS_MASK_DEPTH, TLS_CONT_STATE,
+    TLS_JOB_ID, TLS_CONT_END, TLS_TASK,
+]
+/// Where [[TLS_TASK]]'s saved word sits, seeded with the task's own address before its first run.
+priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 23u64 * 8u64
+
+/// The scheduler's words, after the switch context.
+priv const T_NEXT: u64 = 256u64
+/// What the task asked its worker to do when it left its stack: a `TASK_ACT_*`.
+priv const T_ACTION: u64 = 264u64
+/// The park in progress: its address, the value it expects there, and its deadline (`0` for none).
+priv const T_ADDR: u64 = 272u64
+priv const T_EXPECT: u64 = 280u64
+priv const T_DEADLINE: u64 = 288u64
+/// The task's place in the timer heap plus one, `0` when it is in none, or [[TIMER_FIRING]].
+priv const T_TIMER: u64 = 296u64
+/// Neighbours in a parking bucket, and whether the task is linked there (guarded by the bucket).
+priv const T_LOT_PREV: u64 = 304u64
+priv const T_LOT_NEXT: u64 = 312u64
+priv const T_LINKED: u64 = 320u64
+/// The job: its scope's live word, its code, its packet and the packet's size.
+priv const T_LIVE: u64 = 328u64
+priv const T_CODE: u64 = 336u64
+priv const T_ENV: u64 = 344u64
+priv const T_PAY: u64 = 352u64
+/// A packet of at most [[JOB_INLINE]] bytes, copied here.
+priv const T_PACKET: u64 = 384u64
+priv const TASK_REC_BYTES: u64 = 448u64
+
+priv const TASK_ACT_YIELD: u64 = 0u64
+priv const TASK_ACT_PARK: u64 = 1u64
+priv const TASK_ACT_DONE: u64 = 2u64
+
+/// Address space each task's stack reserves. Pages are committed as a task first touches them.
+pub const TASK_STACK_BYTES: u64 = 262144u64
+/// The unmapped bytes at the low end of each stack: one page on every supported host.
+priv const TASK_GUARD_BYTES: u64 = 16384u64
+/// Stacks are mapped this many at a time, so 100,000 tasks stay far below Linux's limit of 65,530
+/// mappings.
+priv const TASK_SLAB_STACKS: u64 = 64u64
+/// Linux 6.13: makes pages fault without splitting the mapping, as `mprotect` would.
+priv const MADV_GUARD_INSTALL: i32 = 102
+
+@target(os = "linux", os = "macos")
+priv shareable extern service TaskSwitchSys {
+    fn init(ctx: u64, top: u64, entry: u64, tid: u64) -> u64 = "blood_rt_task_init";
+    fn resume(ctx: u64) = "blood_rt_task_resume";
+    fn suspend(ctx: u64) = "blood_rt_task_suspend";
+    @c_symbol("blood_rt_task_entry") fn entry() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_task_worker") fn worker() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_task_hook") fn hook() -> std.ffi.CFn<u64>;
+}
+
+/// The record of the task running on this thread, or `0`.
+@inline
+pub fn task_current() -> u64 {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return 0u64 }
+    tls_get(TLS_TASK)
+}
+
+/// Maps one slab of stacks with a guard at the foot of each and returns its base, or `0` when the
+/// host refuses the memory or the guards.
+@cold
+@overflow(wrap)
+priv fn task_slab_map() -> u64 {
+    if std.os.target_os() >= 2u8 { return 0u64 }
+    let bytes = TASK_SLAB_STACKS * TASK_STACK_BYTES
+    provide { std.rt.RtSys } {
+        let base = std.rt.RtSys.mmap(
+            0u64, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE, -1, 0u64,
+        )
+        if base == std.rt.MAP_FAILED || base == 0u64 { return 0u64 }
+        for i in 0u64..TASK_SLAB_STACKS {
+            let foot = base + i * TASK_STACK_BYTES
+            let guarded = std.os.linux() && std.rt.RtSys.madvise(foot, TASK_GUARD_BYTES, MADV_GUARD_INSTALL) == 0
+            if !guarded && std.rt.RtSys.mprotect(foot, TASK_GUARD_BYTES, std.rt.PROT_NONE) != 0 {
+                let _ = std.rt.RtSys.munmap(base, bytes)
+                return 0u64
+            }
+        }
+        base
+    }
+}
