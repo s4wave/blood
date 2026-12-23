@@ -25,7 +25,7 @@ test "an arena rewind in a module with no arena slice still runs the thread's dr
         push_region_op(mut out, mut fe, c, m, mut memo, BirOp.ArenaRestore { watermark: 0 })?
         assert out.contains("  %ar_d_0 = load ptr, ptr %__tls.__blood_arena_drops.1, align 8\n  %ar_has_0 = icmp ne ptr %ar_d_0, null\n  br i1 %ar_has_0, label %ar_run_0, label %ar_wm_0, !prof !0\n")
         assert out.contains("ar_run_0:\n  call void @__blood_arena_restore(i64 %r_0)\n  br label %ar_done_0\n")
-        assert out.contains("ar_wm_0:\n  %__tls.__blood_arena_wm.2 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %r_0, ptr %__tls.__blood_arena_wm.2, align 8\n  br label %ar_done_0\nar_done_0:\n")
+        assert out.contains("ar_wm_0:\n  %__tls.__blood_arena_wm.2 = ${tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_arena_wm")}\n  store i64 %r_0, ptr %__tls.__blood_arena_wm.2, align 8\n  br label %ar_done_0\nar_done_0:\n")
         assert fe.tls_refs.contains("@__blood_arena_drops") && fe.tls_refs.contains("@__blood_arena_wm")
         if std.os.linux() { provide { std.os.Libc } {
             let ll = "source_filename = \"arena_restore\"\n@__blood_arena_drops = external thread_local global ptr, align 8\n@__blood_arena_wm = external thread_local global i64, align 8\n"
