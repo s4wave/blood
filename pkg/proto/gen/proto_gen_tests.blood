@@ -755,6 +755,35 @@ enum E { E_UNKNOWN = 0; }
     assert code.contains("w.unknown_fields(msg.unknown)")
 }
 
+test "a prefixed UNKNOWN value stays distinct from the catch-all in every use of its enum" {
+    // Starpc's rpcproto.proto has this shape: the prefix strips to a bare UNKNOWN, which is also the zero value.
+    let built = build_one("rpc.proto", "syntax = \"proto3\";
+package srpc;
+message CallData {
+  ErrorCode error_code = 5;
+  repeated ErrorCode error_causes = 6;
+}
+enum ErrorCode {
+  ERROR_CODE_UNKNOWN = 0;
+  ERROR_CODE_RESET = 1;
+}
+")
+    assert built.diagnostics.len() == 0
+    let .Some(schema) = built.schema else { assert false; return }
+    let code = generate_all(schema)[0].content
+
+    // The enum declares both variants and maps each in both directions.
+    assert code.contains("pub enum ErrorCode {\n    Unknown_,\n    Reset,\n    Unknown(i32),\n}")
+    need_line(code, "        .Unknown_ => 0,")
+    need_line(code, "        .Unknown(n) => n,")
+    need_line(code, "        0 => .Unknown_,")
+    need_line(code, "        other => .Unknown(other),")
+
+    // Defaults name the declared zero value, which needs no payload.
+    need_line(code, "    fn default() -> Self { .Unknown_ }")
+    need_line(code, "    pub error_code: ErrorCode = .Unknown_,")
+}
+
 test "oneof slots and variants use valid names throughout the codec" {
     let schema = must_schema_ok(build_one("o.proto", "syntax = \"proto3\"; message M { oneof unknown { int32 _1 = 5; } }"))
     let code = generate_all(schema)[0].content
