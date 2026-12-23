@@ -1300,7 +1300,10 @@ pub fn via_helper<T: std.Marker>(x: T) -> u64 {
         let cap = query_v2_capture(mut disk, app, program, mut st, false)
         req.scope = qv2_scope(cmd, program, be_w.std_lib.packages, req.upstream)
         qv2_pkg_parameters(program.names, cap.delta.pkgs, be_w.std_lib.packages, mut req)
-        let .Ok((owner, using_scratch)) = lsp_open_session(mut be_w) else { assert false; return }
+        let incompatible = req.clone()
+        incompatible.domains = qv2_domains(id, "different-target")
+        assert !lsp_can_reuse_catalog(incompatible)
+        let .Ok((owner, using_scratch)) = lsp_open_session(mut be_w, req) else { assert false; return }
         assert !using_scratch
         let .Some(ix) = checkout_index(be_w.std_lib.key, cap.delta, cap.digests, program.files.view_of(), program.names, req, cmd, app) else { assert false; return }
         let chg = Set.new<str>()
@@ -1389,7 +1392,7 @@ pub fn broken(b: MyBox) -> u64 {
         w_req.upstream = .Some(be_wide.std_lib.key)
         let w_st = StatCacheV3 {}
         let w_cap = query_v2_capture(mut disk, app_w, w_prog, mut w_st, false)
-        let .Ok((w_owner, w_scratch)) = lsp_open_session(mut be_wide) else { assert false; return }
+        let .Ok((w_owner, w_scratch)) = lsp_open_session(mut be_wide, w_req) else { assert false; return }
         assert w_scratch
         w_req.cache_dir = ""
         w_req.scope = qv2_scope(cmd, w_prog, be_wide.std_lib.packages, w_req.upstream)
@@ -4221,5 +4224,34 @@ test "lsp_backend: lint on overlays selects the binder and respects the root all
         assert ver == .Some(2) && cleared.is_empty()
         assert std.sys.Fs.read_text("$root/main.blood")? == disk_text
         assert (try std.os.lstat("$root/.blood")).is_err()
+    }
+}
+
+test "lsp_backend: inferred let types follow checked bindings and half-open ranges" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-lsp-hints")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let src = "namespace demo\npub fn count() -> u16 { 7 }\npub fn read() -> u16 {\n    let n = count()\n    let result: u16 = n\n    result\n}\n"
+        lt_put("$root/main.blood", src)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        let first = blood.lsp.Position { line: 0, character: 0 }
+        let bind = blood.lsp.Position { line: 3, character: 9 }
+        let last = blood.lsp.Position { line: 7, character: 0 }
+        let full = blood.lsp.Range { start: first, end: last }
+        let hints = lsp_hints_in_range(be, uri, 1, full)
+        assert hints.len() == 1 && hints[0].label == ": u16" && hints[0].kind == 1 && hints[0].position == bind
+        assert lsp_hints_in_range(be, uri, 1, blood.lsp.Range { start: first, end: bind }).is_empty()
+        assert lsp_hints_in_range(be, uri, 1, blood.lsp.Range { start: bind, end: last }).len() == 1
+        assert lsp_hints_in_range(be, uri, 2, full).is_empty()
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, src.replace("u16", "u32")) })
+        let changed = lsp_hints_in_range(be, uri, 2, full)
+        assert changed.len() == 1 && changed[0].label == ": u32"
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 3, "namespace demo\npub fn read() {") })
+        assert lsp_hints_in_range(be, uri, 3, full).is_empty()
     }
 }

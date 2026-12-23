@@ -50,12 +50,14 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.nav_by_uri = Map.new()
     be.uri_by_rel = Map.new()
+    be.inlay_hints = Map.new()
     be.current_index = false
     be.has_indexed = false
 }
 
 priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     be.current_index = false
+    be.inlay_hints = Map.new()
     lsp_ensure_roots(mut be)
     if be.open_docs.len() == 0u64 {
         lsp_clear_index(mut be)
@@ -146,7 +148,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         return lsp_located_faults_reply(be, capture.faults, capture.delta, uri_by_rel, upstream_paths)
     }
 
-    let (owner, using_scratch) = match lsp_open_session(mut be) {
+    let (owner, using_scratch) = match lsp_open_session(mut be, request) {
         .Ok(pair) => pair
         .Err(why) => {
             lsp_log("open store failed: $why")
@@ -385,6 +387,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             lsp_log("lint failed: ${qv2_query_fault_text(fault)}")
         }
     }
+    be.inlay_hints = lsp_collect_hints(be, mut cs, read)
     blood.query.QuerySession.into_resident(move cs, mut be.resident)
     lsp_build_diag_reply(be.open_docs, by_uri)
 }
@@ -656,6 +659,10 @@ priv fn lsp_backend_handle(
                 lsp_resolve_definition(be, doc, byte_offset)
             }
             .Definition { id, result, token }
+        }
+        .InlayHints { id, uri, version, range, token } => {
+            let result = lsp_hints_in_range(be, uri, version, range)
+            .InlayHints { id, result, token }
         }
         .Completion { id, doc, byte_offset, token } => {
             let result = lsp_complete(mut be, doc, byte_offset)

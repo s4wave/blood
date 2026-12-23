@@ -121,6 +121,7 @@ fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) -> LspR
             LspReply.Hover { id, result: res, token }
         },
         LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: [], token },
+        LspAction.InlayHints { id, token, .. } => LspReply.InlayHints { id, result: [], token },
         LspAction.References { id, token, .. } => LspReply.References { id, result: [], token },
         LspAction.Definition { id, doc, token, .. } => {
             LspReply.Definition {
@@ -151,6 +152,7 @@ priv fn lsp_test_action_token(ev: LspEvent) -> u64 {
     match ev {
         LspEvent.Action { action } => match action {
             LspAction.Hover { token, .. } => token,
+            LspAction.InlayHints { token, .. } => token,
             LspAction.Definition { token, .. } => token,
             LspAction.DocumentSymbols { token, .. } => token,
             LspAction.WorkspaceSymbols { token, .. } => token,
@@ -1990,5 +1992,22 @@ test "completion and references track request tokens and UTF-16 offsets" {
     let refs = s.step(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3},"context":{"includeDeclaration":true}}}"#)
     assert refs[0] is .Action { action: .References { byte_offset: 5, include_declaration: true, .. } }
     let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3}}}"#)
+    assert invalid[0].contains("-32602")
+}
+
+test "inlay hints use versioned ranges and reject cancelled replies" {
+    let s = Server.new("test")
+    let host = lsp_test_host()
+    let init = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#)
+    assert init[0].contains(r#""inlayHintProvider":true"#)
+    let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","languageId":"blood","version":7,"text":"let a = 1"}}}"#)
+    let req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a"},"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":8}}}}"#
+    let events = s.step(req)
+    let .Action { action: .InlayHints { id, uri, version, range, token } } = events[0] else { assert false; return }
+    assert version == 7 && uri == "file:///a" && range == lsp_test_range(0, 2, 0, 8)
+    let _ = s.step(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#)
+    assert server_apply(mut s, .InlayHints { id: id.clone(), result: [], token }).is_empty()
+    let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a"}}}"#)
     assert invalid[0].contains("-32602")
 }

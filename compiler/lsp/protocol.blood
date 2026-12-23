@@ -241,6 +241,21 @@ pub struct CompletionItem {
     @std.Json(omit_empty: true) pub documentation: Option<MarkupContent> = .None,
 }
 
+/// A type label inserted after a binding name, without editing the buffer.
+@derive(std.Json, std.Eq)
+pub struct InlayHint {
+    pub position: Position,
+    pub label: str,
+    /// InlayHintKind.Type in LSP 3.17.
+    pub kind: u32 = 1,
+}
+
+@derive(std.Json, std.Eq)
+pub struct InlayHintParams {
+    @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
+    pub range: Range,
+}
+
 @derive(std.Json, std.Eq, Copy)
 pub struct ReferenceContext {
     @std.Json(rename: "includeDeclaration") pub include_declaration: bool,
@@ -262,6 +277,7 @@ pub struct ServerCapabilities {
     definition_provider: bool,
     pub completion_provider: CompletionOptions,
     pub references_provider: bool,
+    pub inlay_hint_provider: bool,
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,

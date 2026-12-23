@@ -1,0 +1,154 @@
+/// Project the checked locals of the current overlay onto the declaration
+/// tokens already indexed for references. No type checking happens on scroll.
+namespace blood.drive;
+
+priv fn lsp_hint_type_name(full: str, ns: str) -> str {
+    for row in blood.resolve.PRELUDE_ITEMS {
+        if row.1 == full { return row.0.clone() }
+    }
+    let leaf = defs_last_segment(full)
+    if blood.declared_join(ns, leaf) == full { leaf } else { full.clone() }
+}
+
+/// A callee's return type can refer to a declaration absent from the caller's
+/// direct slots. Resolve that path with the same checked edges as diagnostics.
+priv fn lsp_hint_type(
+    mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, own: [QuerySlotTarget],
+    d: K2Def, tree: blood.TyTree,
+) -> Option<str> needs { std.sys.Fs } {
+    let slots: Vec<str> = []
+    let deep = Map.new<u64, str>()
+    let tried = Set.new<u64>()
+    for node in tree.types.nodes {
+        match node {
+            .Infer { .. } | .Variant { .. } => return .None
+            .Named { slot, .. } => {
+                if slot.forwarded { return .None }
+                if slot.slots.len() == 1 {
+                    let at = slot.slots[0].to_u64()
+                    if at >= own.len() { return .None }
+                    let .Follow(id) = own[at] else { return .None }
+                    let full = query_binding_name(mut cs, mut cache, id)
+                    if full == "" { return .None }
+                    if at >= slots.len() {
+                        let extra = at + 1 - slots.len()
+                        slots.reserve(extra)
+                        while slots.len() <= at { slots.push("") }
+                    }
+                    slots[at] = lsp_hint_type_name(full, d.name.ns)
+                } else if slot.slots.len() > 1 {
+                    let key = blood.drive_core.slot_key(slot) ?? return .None
+                    if !tried.contains(key) {
+                        query_record_deep_slot(mut cs, mut cache, own, slot, mut tried, mut deep)
+                        let full = deep.get_cloned(key) ?? return .None
+                        deep.insert(key, lsp_hint_type_name(full, d.name.ns))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let pres = blood.Presentation {
+        name: d.name.label.clone(), docs: "", locals: [], slots,
+        type_params: d.sidecar.type_params.clone(),
+    }
+    blood.drive_core.spell_ty(tree, blood.drive_core.SlotNames { pres: .Some(pres), deep })
+}
+
+priv fn lsp_cfg_hints(
+    mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, own: [QuerySlotTarget],
+    d: K2Def, cfg: blood.cfg.Cfg, mut pending: Map<u32, u64>,
+    doc: blood.lsp.OpenDoc, encoding: blood.lsp.PositionEncoding, mut hints: Vec<blood.lsp.InlayHint>,
+) needs { std.sys.Fs } {
+    if pending.is_empty() { return }
+    for local in cfg.locals.rows {
+        let .Some(slot) = local.pres_local else { continue }
+        let offset = pending.get_cloned(slot) ?? continue
+        let ty = blood.detach_ty(cfg.types, local.ty)
+        let label = lsp_hint_type(mut cs, mut cache, own, d, ty) ?? continue
+        let position = doc.index.offset_to_position(doc.text, offset, encoding)
+        hints.push(blood.lsp.InlayHint { position, label: ": $label" })
+        let _ = pending.remove(slot)
+        if pending.is_empty() { return }
+    }
+    for closure in cfg.closures.rows {
+        lsp_cfg_hints(mut cs, mut cache, own, d, closure.body, mut pending, doc, encoding, mut hints)
+    }
+}
+
+priv fn lsp_member_hints(
+    mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, d: K2Def, indexed: LspDefInfo,
+    doc: blood.lsp.OpenDoc, encoding: blood.lsp.PositionEncoding, mut hints: Vec<blood.lsp.InlayHint>,
+) needs { std.sys.Fs } {
+    let inferred = Set.new<u32>()
+    for item in d.open {
+        if item is .LetType { expr } { let _ = inferred.insert(expr) }
+    }
+    if inferred.is_empty() { return }
+    let pending = Map.new<u32, u64>()
+    for occ in indexed.uses {
+        if occ.declaration && occ.expr is .Some(e) && inferred.contains(e) && occ.symbol.local is .Some(slot) {
+            pending.insert(slot, occ.span.hi)
+        }
+    }
+    if pending.is_empty() { return }
+    let raw = query_output_opt(mut cs, blood.query.member_product(d.id, .Check), .TypedCore) ?? return
+    let core = blood.query.decode_answer<blood.query.CheckCore>(raw.view_of()) ?? return
+    let .Checked { cfg, ops, step_cfg, slot_lineages, .. } = core.types else { return }
+    let own: Vec<QuerySlotTarget> = []
+    for lineage in slot_lineages {
+        if lineage is .Some(lin) { own.push(.Follow(blood.query.as_id(lin))) }
+        else { own.push(.Missing) }
+    }
+    lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, cfg, mut pending, doc, encoding, mut hints)
+    for op in ops {
+        lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, op, mut pending, doc, encoding, mut hints)
+    }
+    if step_cfg is .Some(step) {
+        lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, step, mut pending, doc, encoding, mut hints)
+    }
+}
+
+priv fn lsp_collect_hints(
+    be: LspBackend, mut cs: blood.query.QuerySession, read: K2Read,
+) -> Map<str, Vec<blood.lsp.InlayHint>> needs { std.sys.Fs } {
+    let out = Map.new<str, Vec<blood.lsp.InlayHint>>()
+    let cache = QueryDiagNameCache {}
+    for path in be.uri_by_rel.keys_view() {
+        let uri = be.uri_by_rel.get_cloned_str(path) ?? continue
+        let doc = be.open_docs.get_view_str(uri) ?? continue
+        let rows = be.defs_by_path.get_view_str(path) ?? continue
+        let hints: Vec<blood.lsp.InlayHint> = []
+        for i in rows.view_of() {
+            let row = read.by_id.get_cloned(be.defs[i].id) ?? continue
+            lsp_member_hints(mut cs, mut cache, read.defs[row], be.defs[i], doc, be.encoding, mut hints)
+        }
+        hints.sort_by(|a: blood.lsp.InlayHint, b: blood.lsp.InlayHint| -> Ordering {
+            blood.lsp.compare_positions(a.position, b.position)
+        })
+        out.insert(uri, move hints)
+    }
+    out
+}
+
+priv fn lsp_hint_lower_bound(items: [blood.lsp.InlayHint], pos: blood.lsp.Position) -> u64 {
+    let lo = 0u64
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if blood.lsp.compare_positions(items[mid].position, pos) is .Less { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn lsp_hints_in_range(be: LspBackend, uri: str, version: i64, range: blood.lsp.Range) -> Vec<blood.lsp.InlayHint> {
+    if !be.current_index { return [] }
+    let doc = be.open_docs.get_view_str(uri) ?? return []
+    if doc.version != version { return [] }
+    let items = be.inlay_hints.get_view_str(uri) ?? return []
+    let lo = lsp_hint_lower_bound(items.view_of(), range.start)
+    let hi = lsp_hint_lower_bound(items.view_of(), range.end)
+    if lo >= hi { return [] }
+    items.slice(lo, hi)
+}

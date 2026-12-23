@@ -301,9 +301,9 @@ impl Mark for u64 {
 
         let be = lsp_backend_new(LspBackendConfig { root: root.clone(), db: "$dir/db", identity: id.clone() })
         defer lsp_backend_close(mut be)
-        let .Ok((owner, _)) = lsp_open_session(mut be) else { assert false; return }
         let lsp_inv = k2r_inv("$dir/db", .Show { names: ["app.types.Local"], mode: .Sig })
         let lsp_read = k2r_lazy(lsp_inv, root, id)?
+        let .Ok((owner, _)) = lsp_open_session(mut be, lsp_read.request) else { assert false; return }
         let uri_map: Map<str, str> = Map.new()
         let open_rels: Vec<str> = []
         let up_pkgs: Set<str> = Set.new<str>()

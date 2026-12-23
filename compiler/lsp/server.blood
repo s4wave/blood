@@ -38,6 +38,7 @@ pub enum LspAction {
     DidClose { uri: str },
     Hover { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     Completion { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
+    InlayHints { id: RpcId, uri: str, version: i64, range: Range, token: u64 },
     References { id: RpcId, doc: OpenDoc, byte_offset: u64, include_declaration: bool, token: u64 },
     Definition { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     DocumentSymbols { id: RpcId, doc: OpenDoc, token: u64 },
@@ -58,6 +59,7 @@ pub enum LspReply {
     Diagnostics { batch: Vec<PublishDiagnosticsParams>, active_uris: Option<Set<str>> = .None },
     Hover { id: RpcId, result: Option<Hover>, token: u64 },
     Completion { id: RpcId, result: Vec<CompletionItem>, token: u64 },
+    InlayHints { id: RpcId, result: Vec<InlayHint>, token: u64 },
     References { id: RpcId, result: Vec<Location>, token: u64 },
     Definition { id: RpcId, result: Option<Location>, token: u64 },
     DocumentSymbols { id: RpcId, result: Vec<DocumentSymbol>, token: u64 },
@@ -93,6 +95,7 @@ priv fn null_reply(move action: LspAction) -> LspReply {
         LspAction.DidClose { .. } => LspReply.None,
         LspAction.Hover { id, token, .. } => LspReply.Hover { id, result: Option.None, token },
         LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: [], token },
+        LspAction.InlayHints { id, token, .. } => LspReply.InlayHints { id, result: [], token },
         LspAction.References { id, token, .. } => LspReply.References { id, result: [], token },
         LspAction.Definition { id, token, .. } => LspReply.Definition { id, result: Option.None, token },
         LspAction.DocumentSymbols { id, token, .. } => LspReply.DocumentSymbols { id, result: [], token },
@@ -113,6 +116,7 @@ pub enum ServerPhase {
 priv enum PendingRequestKind {
     Hover,
     Completion,
+    InlayHints,
     References,
     Definition,
     DocumentSymbols,
@@ -160,6 +164,7 @@ pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
         hover_provider: true,
         definition_provider: true,
         references_provider: true,
+        inlay_hint_provider: true,
         completion_provider: CompletionOptions { trigger_characters: ["."] },
         document_symbol_provider: true,
         workspace_symbol_provider: true,
@@ -380,6 +385,16 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
                 action_event(LspAction.Hover { id, doc, byte_offset: off, token })
             },
         }
+    }
+    if method == "textDocument/inlayHint" {
+        let params = std.json.decode<InlayHintParams>(params_json) ?? return single_err_reply(id, ERR_INVALID_PARAMS, "invalid inlayHint params")
+        if compare_positions(params.range.start, params.range.end) is .Greater {
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid inlayHint range")
+        }
+        let uri = move params.text_document.uri
+        let version = s.docs.version(uri) ?? return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        let token = record_in_flight(mut s, id, PendingRequestKind.InlayHints)
+        return action_event(LspAction.InlayHints { id, uri, version, range: params.range, token })
     }
     if method == "textDocument/completion" {
         let params: TextDocumentPositionParams = try {
@@ -975,6 +990,10 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
                 .Some(loc) => [encode_rpc_response(rpc_ok(id, std.json.encode<Location>(loc)))],
                 .None => [encode_rpc_response(rpc_ok_null(id))],
             }
+        },
+        LspReply.InlayHints { id, result, token } => {
+            if !take_matching_in_flight(mut s, id, PendingRequestKind.InlayHints, token) { return [] }
+            [encode_rpc_response(rpc_ok(id, std.json.encode<Vec<InlayHint>>(result)))]
         },
         LspReply.Completion { id, result, token } => {
             if !take_matching_in_flight(mut s, id, PendingRequestKind.Completion, token) { return [] }
