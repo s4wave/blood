@@ -63,7 +63,7 @@ test "ELF runtime TLS declarations bind locally in programs, libraries and resid
 test "ELF arena exports declare their intrinsics and bind runtime TLS locally" {
     let unit = export_arena_probe()?
     assert unit.ir.contains("@__blood_arena_base = external ")
-    assert unit.ir.contains("call ptr @llvm.threadlocal.address.p0(")
+    assert unit.ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_arena_base"))
     assert elf_declaration_error(unit.ir) == ""
 }
 

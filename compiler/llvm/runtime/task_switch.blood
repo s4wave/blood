@@ -39,10 +39,13 @@ priv const TASK_TLS_UNLIMITED: u64 = 7u64
 /// LLVM treats `llvm.threadlocal.address` as a constant of the function and keeps it across calls,
 /// but a call may park the task and return on another thread. Reading `inaccessiblemem` makes this
 /// form equal only to another with no call between them.
+///
+/// The macOS form makes a call, so it clobbers `lr`. LLVM ignores the name `x30` without a word, and
+/// a leaf function would then return into itself.
 pub fn tls_fresh_addr_call(target: LlvmTarget, sym: str) -> str {
     let attrs = "nounwind memory(inaccessiblemem: read)"
     match target {
-        .Aarch64MacOs => "call ptr asm \"adrp x0, $${1:c}@TLVPPAGE\\0Aldr x0, [x0, $${1:c}@TLVPPAGEOFF]\\0Aldr x16, [x0]\\0Ablr x16\", \"={x0},i,~{x16},~{x17},~{x30},~{nzcv}\"(ptr $sym) $attrs"
+        .Aarch64MacOs => "call ptr asm \"adrp x0, $${1:c}@TLVPPAGE\\0Aldr x0, [x0, $${1:c}@TLVPPAGEOFF]\\0Aldr x16, [x0]\\0Ablr x16\", \"={x0},i,~{x16},~{x17},~{lr},~{nzcv}\"(ptr $sym) $attrs"
         .X86_64Linux => "call ptr asm \"movq %fs:0, $$0\\0Aaddq $${1:P}@GOTTPOFF(%rip), $$0\", \"=r,i,~{dirflag},~{fpsr},~{flags}\"(ptr $sym) $attrs"
         _ => "call ptr asm \"mrs $$0, tpidr_el0\\0Aadrp x16, :gottprel:$${1:c}\\0Aldr x16, [x16, :gottprel_lo12:$${1:c}]\\0Aadd $$0, $$0, x16\", \"=&r,i,~{x16}\"(ptr $sym) $attrs"
     }
@@ -60,8 +63,8 @@ priv fn push_task_switch_asm(mut out: str, target: LlvmTarget) {
         ("stp x19, x20, [sp, #-160]!\\0Astp x21, x22, [sp, #16]\\0Astp x23, x24, [sp, #32]\\0Astp x25, x26, [sp, #48]\\0Astp x27, x28, [sp, #64]\\0Astp x29, x30, [sp, #80]\\0Astp d8, d9, [sp, #96]\\0Astp d10, d11, [sp, #112]\\0Astp d12, d13, [sp, #128]\\0Astp d14, d15, [sp, #144]\\0Amov x9, sp\\0Astr x9, [x0]\\0Aldr x9, [x1]\\0Amov sp, x9\\0Aldp x21, x22, [sp, #16]\\0Aldp x23, x24, [sp, #32]\\0Aldp x25, x26, [sp, #48]\\0Aldp x27, x28, [sp, #64]\\0Aldp x29, x30, [sp, #80]\\0Aldp d8, d9, [sp, #96]\\0Aldp d10, d11, [sp, #112]\\0Aldp d12, d13, [sp, #128]\\0Aldp d14, d15, [sp, #144]\\0Aldp x19, x20, [sp], #160\\0Aret",
          "mov x0, x19\\0Amov x29, xzr\\0Ablr x20\\0Abrk #1")
     }
-    out.push("define hidden void @blood_rt_task_switch(i64 %save, i64 %load) naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$switch_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
-    out.push("define hidden void @blood_rt_task_boot() naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$boot_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
+    out.push("define private void @blood_rt_task_switch(i64 %save, i64 %load) naked noinline #0 {\nentry:\n  call void asm sideeffect \"$switch_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
+    out.push("define private void @blood_rt_task_boot() naked noinline #0 {\nentry:\n  call void asm sideeffect \"$boot_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
 }
 
 /// One exchange of `width`-typed `cell` with the record word at byte `off`. `k` names the values.
@@ -85,10 +88,16 @@ priv fn push_task_exchange_all(mut out: str, tag: str) {
     }
 }
 
+/// The `blood_rt_task_*` symbols of an image that cannot switch stacks: `blood_rt_task_init` answers
+/// `0`, so `std` never reaches the rest.
+pub fn push_task_switch_stubs(mut out: str, link: str) {
+    out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @blood_rt_task_resume(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}i64 @blood_rt_task_steps(i64 %left) #0 {\nentry:\n  ret i64 %left\n}\n\ndefine ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  ret i64 0\n}\n\n")
+}
+
 /// Defines the `blood_rt_task_*` symbols `std.rt`'s stackful tasks call.
 pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
     if !tasks_switch_supported(mode, target) {
-        out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @blood_rt_task_resume(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}i64 @blood_rt_task_steps(i64 %left) #0 {\nentry:\n  ret i64 %left\n}\n\ndefine ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  ret i64 0\n}\n\n")
+        push_task_switch_stubs(mut out, link)
         return
     }
     push_task_switch_asm(mut out, target)
