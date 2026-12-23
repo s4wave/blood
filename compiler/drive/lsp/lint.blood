@@ -1,5 +1,6 @@
 /// Live lint shares the checked overlay and publication batch with compiler errors.
 /// No CLI dispatch, cache publication, or fix passes occur on this path.
+/// `unwired_export` stays with `blood lint`: it checks and walks the whole workspace, on every edit.
 namespace blood.drive;
 
 priv struct LspLintPlan {
@@ -7,11 +8,10 @@ priv struct LspLintPlan {
     priv entries: Vec<blood_core.DefEntry>
     priv paths: Set<str>
     priv mounted: bool
-    priv wired: bool
 }
 
 priv fn lsp_lint_plan(
-    mut disk: blood.drive_core.Disk, mut read: K2Read, program: blood.drive_core.PkgProgram,
+    mut disk: blood.drive_core.Disk, mut read: K2Read,
     open_rels: Vec<str>, mounted: bool,
 ) -> Option<LspLintPlan> needs { std.os.Libc, std.sys.Fs } {
     let cfg = match lint_load_config(mut disk, read.root, [], .Compact) {
@@ -20,12 +20,11 @@ priv fn lsp_lint_plan(
     }
     let paths = Set.new<str>()
     for rel in open_rels { let _ = paths.insert(rel.clone()) }
-    let scope = lint_k2_path_scope(paths.clone(), read.decls.view_of(), program, cfg)
     let entries = match (try read.pin.entries()) {
         .Ok(rows) => rows
         .Err(fault) => { lsp_log("lint catalog: ${qv2_query_fault_text(fault)}"); return .None }
     }
-    .Some(LspLintPlan { cfg, entries, paths, mounted, wired: scope is .PathsWired })
+    .Some(LspLintPlan { cfg, entries, paths, mounted })
 }
 
 /// Whole-item findings select the declaration. A let expression extends over
@@ -53,7 +52,7 @@ priv fn lsp_lint_span(
 }
 
 priv fn lsp_lint_diagnostics(
-    be: LspBackend, mut cs: blood.query.QuerySession, read: K2Read, program: blood.drive_core.PkgProgram,
+    be: LspBackend, mut cs: blood.query.QuerySession, read: K2Read,
     plan: LspLintPlan, upstream_paths: Set<str>,
     mut cache: Map<str, (str, blood.lsp.LineIndex)>, mut by_uri: Map<str, Vec<blood.lsp.Diagnostic>>,
 ) needs { std.sys.Fs } fails { blood.query.QueryFault } {
@@ -61,21 +60,10 @@ priv fn lsp_lint_diagnostics(
     let decls = read.decls.view_of()
     let entry_at = Map.with_capacity<blood_core.DefId, u64>(entries.len())
     for i in 0..entries.len() { entry_at.insert(entries[i].id, i) }
-    let wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
-    // Missing checked edges cannot prove an export unreachable. Intrinsic
-    // rules can still report on available members in an erroneous program.
-    if plan.wired && cs.is_clean() {
-        let nodes = lint_k2_nodes(mut cs, read.sites, entries, decls, read.decl_at, plan.mounted, .ReachOnly)?
-        let result = lint_k2_graph_and_wiring(
-            mut cs, read.sites, entries, mut nodes, program, [], [], [],
-            .None, .Some(plan.paths.clone()), true, .Wiring, .None, plan.mounted,
-        )?
-        if result is .Done(_, reached) { wiring = reached }
-    }
     let names = Map.new<blood_core.DefId, str>()
-    let (report, _, _, contexts, paths) = lint_k2_stream_report(
+    let (report, _, contexts, paths) = lint_k2_stream_report(
         mut cs, read.sites, entries, decls, plan.mounted, .Some(plan.paths.clone()), .None,
-        wiring, plan.cfg, entry_at, read.decl_at, mut names,
+        Map.new(), plan.cfg, entry_at, read.decl_at, mut names,
     )?
     for finding in report.findings {
         let path = paths.get_cloned_str(finding.def_name) ?? continue
