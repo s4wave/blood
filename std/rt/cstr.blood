@@ -121,7 +121,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                 let shift: u64 = ffi_cstr_slot_shift_for_page(pg)
                 if pg > 0 && pg.to_u64() > (1u64 << shift) {
                     std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
+                    std.rt.wake_all_u32_raw(state_at)
                     break (0u64, 0u64, 0u64)
                 }
                 let m0: u64 = ffi_cstr_try_map(FFI_CSTR_HINT_AT, FFI_CSTR_RESERVE_16G)
@@ -133,7 +133,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                 }
                 if mapped == 0u64 || mapped == std.rt.MAP_FAILED {
                     std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
+                    std.rt.wake_all_u32_raw(state_at)
                     break (0u64, 0u64, 0u64)
                 }
                 let owner_slots: u64 = ffi_cstr_owner_slots(csize, shift)
@@ -156,7 +156,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                         let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(mapped, csize) }
                     }
                     std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
+                    std.rt.wake_all_u32_raw(state_at)
                     break (0u64, 0u64, 0u64)
                 }
                 rt_atomic_store_u64(root_at(ROOT_CSTR_BASE), 0u64, mapped)
@@ -164,7 +164,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                 rt_atomic_store_u64(root_at(ROOT_CSTR_SHIFT), 0u64, shift)
                 rt_atomic_store_u64(root_at(ROOT_CSTR_CUR), 0u64, owner_slots)
                 std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
-                std.rt.wake_all_u32(state_at)
+                std.rt.wake_all_u32_raw(state_at)
                 break (mapped, csize, shift)
             }
             continue(once_spin_or_park(state_at, 1u32, spins))
@@ -230,7 +230,7 @@ priv fn ffi_cstr_pool_unlock(cbase: u64) {
     )
     if !ok {
         std.rt.atomic_store_at<u32>(cbase, 0u32, std.sync.Ordering.Release)
-        if prev == 2u32 { std.rt.wake_all_u32(cbase) }
+        if prev == 2u32 { std.rt.wake_all_u32_raw(cbase) }
     }
 }
 

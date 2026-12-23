@@ -1,10 +1,14 @@
 /// The scheduler for stackful tasks (`std.tasks.StackTasks`): a fixed set of worker threads, each
 /// with a run queue, that switch between task stacks.
 ///
-/// Every `std` wait reaches [[task_hook_run]] through `park_u32`, `park_u32_timeout` and
+/// Every `std` wait reaches [[task_hook]] through `park_u32`, `park_u32_timeout` and
 /// `wake_*_u32`, so a task that waits on a channel, mutex, timer or join leaves its worker free.
 /// A thread that is not running a task keeps parking in the kernel. `TaskWorkers.tla` models how
 /// workers search, watch and sleep.
+///
+/// A task that cannot leave its thread ([[task_pinned]]) parks it, after handing the thread's worker
+/// block to another thread. So a worker in the model is a block, whichever thread runs it, and a
+/// thread without one makes tasks runnable as any outside thread does.
 namespace std.rt;
 
 /// The scheduler block. Its first word is the address of `blood_rt_task_call`, for callers that never
@@ -37,7 +41,16 @@ priv const S_INJ_TAIL: u64 = 528u64
 priv const S_INJ_LEN: u64 = 536u64
 priv const S_STACK_LOCK: u64 = 640u64
 priv const S_STACK_FREE: u64 = 648u64
+/// Worker threads with no block to run, linked through their `SP_*` nodes.
+priv const S_SPARE_LOCK: u64 = 656u64
+priv const S_SPARE_HEAD: u64 = 664u64
 priv const S_BYTES: u64 = 768u64
+
+/// A spare thread's node: the next one, the word it sleeps on, and the block it was given.
+priv const SP_NEXT: u64 = 0u64
+priv const SP_WAKE: u64 = 8u64
+priv const SP_BLOCK: u64 = 16u64
+priv const SP_BYTES: u64 = 32u64
 
 /// A worker block: its scheduler, its queue (lock, ends, length), the task to run next, the word it
 /// sleeps on, its idle link, whether it is in the idle list, its tick, and stacks it keeps.
@@ -80,7 +93,7 @@ priv const SCHED_FAIR_TICKS: u64 = 61u64
 /// between: on a busy host it could lose it for milliseconds while its search keeps others asleep.
 priv const SCHED_SEARCH_ROUNDS: u64 = 64u64
 
-/// Operations [[task_hook_run]] serves: `PARK(addr, expected, timeout_ns)` with `0` for no timeout,
+/// Operations [[task_hook]] serves: `PARK(addr, expected, timeout_ns)` with `0` for no timeout,
 /// and `WAKE(addr, limit)`, which answers how many tasks it woke.
 pub const TASK_OP_PARK: u64 = 1u64
 pub const TASK_OP_WAKE: u64 = 2u64
@@ -453,11 +466,12 @@ priv fn worker_glance(s: u64, w: u64) -> u64 {
 
 /// The body of a worker thread: run a task until it leaves its stack, then do what it asked.
 @overflow(wrap)
-priv fn worker_run(w: u64) {
-    let s = rt_load_u64(w, W_SCHED)
+priv fn worker_run(first: u64) {
+    let s = rt_load_u64(first, W_SCHED)
     provide { ThreadSys } { ThreadSys.thread_init() }
-    tls_set(TLS_TASK_WORKER, w)
+    let w = first
     while true {
+        tls_set(TLS_TASK_WORKER, w)
         let t = worker_next(s, w)
         loop {
             provide { TaskSwitchSys } { TaskSwitchSys.resume(t) }
@@ -466,13 +480,60 @@ priv fn worker_run(w: u64) {
                 if lot_park(s, t) { break }
                 continue
             }
-            if act == TASK_ACT_YIELD { worker_push(w, t) } else { task_finish(s, w, t) }
+            // The task may have given this thread's block away, so ask again whose it is.
+            let own = tls_get(TLS_TASK_WORKER)
+            if act != TASK_ACT_YIELD { task_finish(s, own, t) } else if own == 0u64 { sched_ready(s, t) } else { worker_push(own, t) }
             break
         }
+        let own = tls_get(TLS_TASK_WORKER)
+        w = if own != 0u64 { own } else { spare_wait(s) }
     }
 }
 
-/// Thread body of the worker whose block is at `w`. Worker threads live as long as the process.
+/// Gives this thread's worker block to a spare thread, or a new one, before its task parks it. The
+/// block's queued tasks and its place in every search go on as if the task had left. When the host
+/// refuses a thread the block stays, and other workers can still take its queue.
+@cold
+@overflow(wrap)
+priv fn worker_hand_off(s: u64) {
+    let w = tls_get(TLS_TASK_WORKER)
+    if w == 0u64 { return }
+    tls_set(TLS_TASK_WORKER, 0u64)
+    task_spin_lock(s + S_SPARE_LOCK)
+    let n = rt_load_u64(s, S_SPARE_HEAD)
+    if n != 0u64 { rt_store_u64(s, S_SPARE_HEAD, rt_load_u64(n, SP_NEXT)) }
+    task_spin_unlock(s + S_SPARE_LOCK)
+    if n == 0u64 {
+        if !worker_thread(w) { tls_set(TLS_TASK_WORKER, w) }
+        return
+    }
+    rt_store_u64(n, SP_BLOCK, w)
+    // The spare thread may free `n` from here on; the wake uses its address alone.
+    std.rt.atomic_store_at<u32>(n + SP_WAKE, WAKE_WORK, std.sync.Ordering.SeqCst)
+    std.rt.wake_one_u32_raw(n + SP_WAKE)
+}
+
+/// Sleeps until some task gives its worker block away, and returns it. There are never more spare
+/// threads than there were tasks waiting pinned at once.
+@cold
+@overflow(wrap)
+priv fn spare_wait(s: u64) -> u64 {
+    let n = rt_alloc_host(SP_BYTES)
+    if n == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+    std.rt.atomic_store_at<u32>(n + SP_WAKE, WAKE_NONE, std.sync.Ordering.Relaxed)
+    task_spin_lock(s + S_SPARE_LOCK)
+    rt_store_u64(n, SP_NEXT, rt_load_u64(s, S_SPARE_HEAD))
+    rt_store_u64(s, S_SPARE_HEAD, n)
+    task_spin_unlock(s + S_SPARE_LOCK)
+    while std.rt.atomic_load_at<u32>(n + SP_WAKE, std.sync.Ordering.SeqCst) == WAKE_NONE {
+        std.rt.park_u32_raw(n + SP_WAKE, WAKE_NONE)
+    }
+    let w = rt_load_u64(n, SP_BLOCK)
+    rt_free_host(n)
+    w
+}
+
+/// Thread body of a worker, starting with the block at `w`. Worker threads live as long as the process.
 @c_fn("blood_rt_task_worker")
 pub fn task_worker_entry(w: u64) -> u64 {
     worker_run(w)
@@ -491,6 +552,24 @@ priv fn worker_start(s: u64) -> bool {
     if i >= width { return false }
     let w = rt_load_u64(s, S_WORKERS) + i * W_BYTES
     rt_store_u64(w, W_SCHED, s)
+    let made = worker_thread(w)
+    // The host refused a thread: keep to those there are, and never ask again.
+    if !made {
+        if i == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+        std.rt.atomic_store_at<u64>(s + S_WIDTH, i, std.sync.Ordering.SeqCst)
+    } else {
+        std.rt.atomic_store_at<u64>(s + S_STARTED, i + 1u64, std.sync.Ordering.SeqCst)
+        // The new worker looks for work on its own, claiming the search if it is free.
+        std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
+    }
+    made
+}
+
+/// Starts a thread that runs the worker block at `w`. `false` when the host refuses.
+@cold
+@overflow(wrap)
+priv fn worker_thread(w: u64) -> bool {
+    if std.os.target_os() >= 2u8 { return false }
     if false { let _ = task_worker_entry(0u64) }
     let entry = std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.worker() })
     let attr_mem = rt_alloc_host(THREAD_ATTR_BYTES)
@@ -508,15 +587,6 @@ priv fn worker_start(s: u64) -> bool {
         }
     }
     rt_free_host(attr_mem)
-    // The host refused a thread: keep to those there are, and never ask again.
-    if !made {
-        if i == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
-        std.rt.atomic_store_at<u64>(s + S_WIDTH, i, std.sync.Ordering.SeqCst)
-    } else {
-        std.rt.atomic_store_at<u64>(s + S_STARTED, i + 1u64, std.sync.Ordering.SeqCst)
-        // The new worker looks for work on its own, claiming the search if it is free.
-        std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
-    }
     made
 }
 
@@ -556,10 +626,11 @@ priv fn task_stack_take(s: u64) -> u64 {
     base + TASK_STACK_BYTES - TASK_REC_BYTES
 }
 
-/// Gives a finished task's stack back.
+/// Gives a finished task's stack back: to `w` while it has room, else to every worker. `w` is `0` on a
+/// thread without a block.
 @overflow(wrap)
 priv fn task_stack_give(s: u64, w: u64, t: u64) {
-    let kept = rt_load_u64(w, W_FREE_LEN)
+    let kept = if w == 0u64 { W_FREE_MAX } else { rt_load_u64(w, W_FREE_LEN) }
     if kept < W_FREE_MAX {
         rt_store_u64(t, T_NEXT, rt_load_u64(w, W_FREE))
         rt_store_u64(w, W_FREE, t)
@@ -593,6 +664,7 @@ priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
         let _ = TaskSwitchSys.init(t, t, std.ffi.CFn.raw(TaskSwitchSys.entry()), t)
     }
     rt_store_u64(t, TASK_CTX_SELF, t)
+    rt_store_u64(t, TASK_CTX_LOCKDEP, LOCKDEP_TLS_OFF)
     rt_store_u64(t, T_LIVE, live)
     rt_store_u64(t, T_CODE, code)
     rt_store_u64(t, T_PAY, pay)
@@ -663,11 +735,11 @@ pub fn task_wait(live: u64, cell: u64, cap: u64) {
     }
 }
 
-/// Lets other tasks run. Outside a task it yields the thread.
+/// Lets other tasks run. Outside a task, or in one that is pinned, it yields the thread.
 @overflow(wrap)
 pub fn task_yield() {
     let t = task_current()
-    if t == 0u64 { pool_yield(); return }
+    if t == 0u64 || task_pinned() { pool_yield(); return }
     rt_store_u64(t, T_ACTION, TASK_ACT_YIELD)
     provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
 }
@@ -694,13 +766,18 @@ priv fn task_wake(s: u64, addr: u64, limit: u64) {
     }
 }
 
-/// Serves [[TASK_OP_PARK]] and [[TASK_OP_WAKE]] for `std` code that never names the scheduler.
+/// Serves [[TASK_OP_PARK]] and [[TASK_OP_WAKE]] for `std` code that never names the scheduler. A park
+/// answers `0` when the task is pinned and the caller must park the thread.
 @c_fn("blood_rt_task_hook")
 @overflow(wrap)
 pub fn task_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     if op == TASK_OP_PARK {
+        if task_pinned() {
+            worker_hand_off(s)
+            return 0u64
+        }
         task_park(tls_get(TLS_TASK), a0, a1, a2)
-        0u64
+        1u64
     } else { lot_wake(s, a0, a1) }
 }
 
