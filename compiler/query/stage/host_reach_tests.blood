@@ -1852,7 +1852,7 @@ pub fn main() -> u64 {
 
 test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boundaries without duplicating them" {
     assert RT_PROCESS_BOUNDARY_SYMS.len() == RT_PROCESS_BOUNDARIES.len()
-    assert RT_PROCESS_BOUNDARIES.len() == 18
+    assert RT_PROCESS_BOUNDARIES.len() == 20
     for i in 0..RT_PROCESS_BOUNDARIES.len() {
         let entry = RT_PROCESS_BOUNDARIES[i]
         let label = entry.label

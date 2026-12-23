@@ -181,7 +181,7 @@ priv struct RtProcessBoundary {
     priv tier: RtBoundaryTier = .Inherit
 }
 
-priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
+priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 15] = [
     RtProcessBoundary { label: "rt_alloc", vm_safe: true },
     RtProcessBoundary { label: "rt_free", vm_safe: true },
     RtProcessBoundary { label: "pool_block_hint", vm_safe: true },
@@ -196,6 +196,7 @@ priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
     RtProcessBoundary { label: "task_try_park", vm_safe: true },
     RtProcessBoundary { label: "task_wake_first", vm_safe: true },
     RtProcessBoundary { label: "thread_park_count", vm_safe: true },
+    RtProcessBoundary { label: "wake_u32_uc", vm_safe: true },
     RtProcessBoundary { label: "ScratchU64.new", vm_safe: true, tier: .RunDependent },
     RtProcessBoundary { label: "ScratchU64.wipe", vm_safe: true, tier: .RunDependent },
     RtProcessBoundary { label: "ScratchU32.new", vm_safe: true, tier: .RunDependent },
@@ -206,7 +207,7 @@ priv fn rt_process_boundary_sym(label: str) -> compiler.SymbolHash {
     compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
 }
 
-priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 14] = [
+priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 15] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[0].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[1].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[2].label),
@@ -221,6 +222,7 @@ priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 14] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[11].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[12].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[13].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[14].label),
 ]
 
 /// Trusted `std.rt` runtime boundaries listed in `RT_PROCESS_BOUNDARIES` whose
