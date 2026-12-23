@@ -1,0 +1,263 @@
+/// Recover a cursor expression in the live buffer. The parser gives us the
+/// precise scope of a binding even when a nested block reuses its name.
+namespace blood.drive;
+
+priv struct LspMember {
+    priv name: str
+    priv sig: str
+    priv docs: str
+}
+
+/// Use the same signature printer as blood show. Keep the docs even if
+/// the printer cannot resolve a slot in a partially checked declaration.
+priv fn lsp_service_members(mut read: K2Read, i: u64) -> Vec<LspMember> needs { std.sys.Fs } {
+    if !read.defs[i].loaded || !(read.defs[i].def.kind is .Service) { return [] }
+    let names = k2_op_names(read.defs[i].def)
+    let signatures: Vec<str> = match k2_show_op_sigs(mut read, i, names, .Compact) {
+        .Ok { lines } => lines
+        _ => []
+    }
+    let d = read.defs[i]
+    let .Service { ops, .. } = d.def.kind else { return [] }
+    let result: Vec<LspMember> = []
+    for j in 0..ops.len() {
+        if ops[j].private { continue }
+        let name = ops[j].name.clone()
+        let sig = if j < signatures.len() { signatures[j].clone() } else { d.display.clone() }
+        let docs = d.sidecar.member_docs.get_cloned_str(name) ?? ""
+        result.push(LspMember { name, sig, docs })
+    }
+    result
+}
+
+priv struct LspStdMember {
+    priv name: str
+    priv path: str
+}
+
+priv struct LspStdDocs {
+    priv pack: Option<Vec<u8>> = .None
+    priv files: Set<str> = Set.new()
+    priv functions: Map<str, LspMember> = Map.new()
+}
+
+/// Read the original signatures and comments of catalog-only functions
+/// from their sealed source frame once, when a matching prefix is requested.
+priv fn lsp_std_docs(lib: QueryStd, mut cache: LspStdDocs, path: str) needs { std.sys.Fs } {
+    if !cache.files.insert(path.clone()) { return }
+    let file = k2_std_frame_for(lib, mut cache.pack, path) ?? return
+    for row in file.rows {
+        if blood.ingest.vis_is_private(row.binding.name) { continue }
+        let .Some(sm) = row.source_map else { continue }
+        let form = blood.ingest.slot_form_decode_view(row.form.view_of()) ?? continue
+        if !(blood.ingest.form_template_tag(form.canon) is .Some(.Fn)) { continue }
+        let source = std.bytes.to_str(row.snippet.view_of()) ?? continue
+        let full = blood.declared_join(row.projection.ns, row.projection.label)
+        let sig = extract_def_sig(source, full, "fn")
+        let docs = blood.ingest.sourcemap_docs(source, sm.prefix_bytes, sm.docs_len)
+        cache.functions.insert(full.clone(), LspMember { name: defs_last_segment(full), sig, docs })
+    }
+}
+
+/// The sealed library also contains names not used by any open expression.
+/// Keep public spellings only, grouped by namespace or companion owner.
+priv fn lsp_std_members(mut members: Map<str, Vec<LspStdMember>>, decls: Vec<V2Decl>, packages: Set<str>) {
+    for d in decls {
+        if d.is_test || !packages.contains_str(d.name.pkg) || blood.ingest.vis_is_private(d.store_name) || !(d.key is .Item) { continue }
+        let full = k2_display(d.name)
+        let at = k2_last_dot(full) ?? continue
+        let leaf = full[at + 1..full.len()]
+        if leaf == "" || !lsp_is_ident_byte(leaf.byte(0)) { continue }
+        members.push_entry<str, LspStdMember>(full[0..at].clone(), LspStdMember { name: leaf.clone(), path: d.path.clone() })
+    }
+}
+
+priv struct LspSuggestions {
+    priv prefix: str
+    priv seen: Set<str> = Set.new()
+    priv items: Vec<blood.lsp.CompletionItem> = []
+}
+
+priv fn LspSuggestions.add(mut s: LspSuggestions, name: str, kind: u32, detail: str, docs: str) {
+    if name == "" || name == "_" || !name.starts_with(s.prefix) || !s.seen.insert(name.clone()) { return }
+    let documentation: Option<blood.lsp.MarkupContent> = if docs == "" {
+        .None
+    } else {
+        .Some(blood.lsp.MarkupContent { kind: blood.lsp.MARKUP_MARKDOWN, value: docs.clone() })
+    }
+    s.items.push(blood.lsp.CompletionItem { label: name.clone(), kind, detail: detail.clone(), documentation })
+}
+
+priv fn lsp_completion_tree(text: str, start: u64, end: u64) -> Option<blood.Surface> {
+    let before = text[0..start].clone()
+    before.push("bloodCursor")
+    // The inserted token must be an identifier, not part of a string or comment.
+    let tokens = blood.parse_lex(before) ?? return .None
+    if tokens.len() < 2 || tokens[tokens.len() - 2].span.lo.to_u64() != start { return .None }
+    let source = before.clone()
+    source.push(text[end..text.len()])
+    if (try blood.parse(source)) is .Ok(tree) { return .Some(tree) }
+    let closers: Vec<str> = []
+    for t in tokens {
+        if t.text == "(" { closers.push(")") }
+        else if t.text == "[" { closers.push("]") }
+        else if t.text == "{" { closers.push("}") }
+        else if t.text == ")" || t.text == "]" || t.text == "}" { let _ = closers.pop() ?? return .None }
+    }
+    while !closers.is_empty() { before.push(closers.pop() ?? break) }
+    (try blood.parse(before)).ok()
+}
+
+priv fn lsp_type_name(tree: blood.Surface, ty: blood.SurfaceTyId) -> str {
+    if tree.types[ty.index()].kind is .Path { name, .. } { name.clone() } else { "" }
+}
+
+priv fn lsp_value_type(tree: blood.Surface, value: blood.SurfaceExprId) -> str {
+    match tree.exprs[value.index()].kind {
+        .Construct { head, .. } => {
+            if tree.exprs[head.index()].kind is .Path { name } { return name.clone() }
+        }
+        .Lit { spelling } => if spelling.starts_with("\"") { return "str" }
+        .Format { .. } => return "str"
+        .Call { callee, .. } => {
+            if tree.exprs[callee.index()].kind is .Path { name } {
+                for item in tree.items {
+                    if item.name == name && item.kind is .Fn { ret: .Some(ty), .. } { return lsp_type_name(tree, ty) }
+                }
+            }
+        }
+        _ => ()
+    }
+    ""
+}
+
+priv fn lsp_inside(tree: blood.Surface, body: blood.SurfaceExprId, offset: u64) -> bool {
+    let span = tree.exprs[body.index()].span
+    span.lo.to_u64() <= offset && offset < span.hi.to_u64()
+}
+
+priv fn lsp_visible_bindings(tree: blood.Surface, offset: u64) -> Map<str, str> {
+    let names = Map.new<str, str>()
+    for item in tree.items {
+        if item.kind is .Fn { params, body, .. } && lsp_inside(tree, body, offset) {
+            for p in params { names.insert(p.name.clone(), lsp_type_name(tree, p.ty)) }
+        }
+    }
+    // Surface expressions are emitted inside out. Visit the enclosing scopes first.
+    let n = tree.exprs.len()
+    while n > 0 {
+        n -= 1
+        match tree.exprs[n].kind {
+            .Let { name, ty, value, body } => if lsp_inside(tree, body, offset) {
+                let detail = if ty is .Some(t) { lsp_type_name(tree, t) } else { lsp_value_type(tree, value) }
+                names.insert(name.clone(), detail)
+            }
+            .Closure { params, body, .. } => if lsp_inside(tree, body, offset) {
+                for p in params {
+                    let detail = if p.ty is .Some(t) { lsp_type_name(tree, t) } else { "" }
+                    names.insert(p.name.clone(), detail)
+                }
+            }
+            .For { pat, body, .. } | .LetPat { pat, body, .. } => if lsp_inside(tree, body, offset) {
+                if tree.pats[pat.index()].kind is .Name { path } { names.insert(path.clone(), "") }
+            }
+            _ => ()
+        }
+    }
+    names
+}
+
+priv fn lsp_completion_kind(tag: str) -> u32 {
+    if tag == "fn" { 3 }
+    else if tag == "struct" { 22 }
+    else if tag == "enum" { 13 }
+    else if tag == "const" { 21 }
+    else if defs_is_type_tag(tag) { 8 }
+    else { 0 }
+}
+
+priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Vec<blood.lsp.CompletionItem> needs { std.sys.Fs } {
+    if off > doc.text.len() { return [] }
+    let start = off
+    let end = off
+    while start > 0 && lsp_is_ident_byte(doc.text.byte(start - 1)) { start -= 1 }
+    while end < doc.text.len() && lsp_is_ident_byte(doc.text.byte(end)) { end += 1 }
+    let tree = lsp_completion_tree(doc.text, start, end) ?? return []
+    let names = lsp_visible_bindings(tree, start)
+    let s = LspSuggestions { prefix: doc.text[start..off].clone() }
+    let ns = tree.ns.clone()
+    for scope in tree.scopes { if scope.span.lo.to_u64() < start { ns = scope.ns.clone() } }
+    let dot = start > 0 && doc.text.byte(start - 1) == '.'
+    let owner = ns.clone()
+    let instance = false
+    if dot {
+        let lo = start - 1
+        while lo > 0 && (lsp_is_ident_byte(doc.text.byte(lo - 1)) || doc.text.byte(lo - 1) == '.') { lo -= 1 }
+        if lo == start - 1 { return [] }
+        let recv = doc.text[lo..start - 1]
+        if names.get_cloned_str(recv) is .Some(ty) {
+            if ty == "" { return [] }
+            instance = true
+            owner = ty
+        } else { owner = recv.clone() }
+        if !owner.contains(".") && defs_is_type_segment(owner) {
+            let local = blood.declared_join(ns, owner)
+            let known = for d in be.defs { if d.display == local { break true } } else { false }
+            if known { owner = local }
+            else if blood.resolve.prelude_companion_ns(owner) is .Some(module) {
+                owner = "std.$module"
+            } else {
+                owner = blood.resolve.std_prelude().get_cloned(owner) ?? local
+            }
+        }
+    } else {
+        for name in names.keys_view() { s.add(name, 6, names.get_cloned(name) ?? "", "") }
+    }
+    let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
+    let pkg = for d in be.defs { if d.path == rel { break d.pkg.clone() } } else { "" }
+    for d in be.defs {
+        if d.private && d.path != rel && (d.pkg != pkg || dot) { continue }
+        let kind = lsp_completion_kind(d.tag)
+        if kind == 0 { continue }
+        let leaf = defs_last_segment(d.display)
+        if instance && d.display == owner {
+            for field in d.fields { s.add(field, 5, leaf, d.field_docs.get_cloned_str(field) ?? "") }
+        }
+        if dot && !instance && d.display == owner {
+            for op in d.operations { s.add(op.name, 2, op.sig, op.docs) }
+        }
+        if d.display == blood.declared_join(owner, leaf) && (!instance || d.tag == "fn") {
+            s.add(leaf, if instance { 2 } else { kind }, d.sig, d.doc)
+        }
+    }
+    if dot && be.std_members.get_cloned_str(owner) is .Some(members) {
+        for member in members {
+            if !member.name.starts_with(s.prefix) || s.seen.contains_str(member.name) { continue }
+            let full = blood.declared_join(owner, member.name)
+            lsp_std_docs(be.std_lib, mut be.std_docs, member.path)
+            if be.std_docs.functions.get_cloned_str(full) is .Some(f) {
+                s.add(member.name, if instance { 2 } else { 3 }, f.sig, f.docs)
+            } else {
+                s.add(member.name, if instance { 2 } else { 1 }, full, "")
+            }
+        }
+    }
+    // The first didOpen may already be incomplete. Offer declarations from
+    // the recovered syntax tree even before a workspace index exists.
+    for item in tree.items {
+        let full = blood.declared_join(item.ns, item.name)
+        let leaf = defs_last_segment(full)
+        if instance && full == owner && item.kind is .Struct { fields } {
+            for field in fields { s.add(field.name, 5, leaf, "") }
+        }
+        if full != blood.declared_join(owner, leaf) { continue }
+        match item.kind {
+            .Fn { .. } => s.add(leaf, if instance { 2 } else { 3 }, full, "")
+            .Struct { .. } => s.add(leaf, 22, full, "")
+            .Enum { .. } => s.add(leaf, 13, full, "")
+            .Const { .. } => s.add(leaf, 21, full, "")
+            _ => ()
+        }
+    }
+    s.items
+}
