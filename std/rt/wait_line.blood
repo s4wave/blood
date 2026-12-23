@@ -1445,7 +1445,7 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
             if wake_bell {
                 let bell_a: u64 = round_a + WAIT_ROUND_BELL
                 let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
-                wake_one_u32(bell_a)
+                wake_u32_uc(bell_a, 1u64)
                 if retire_wake {
                     let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
                 } else {
@@ -1458,7 +1458,7 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
                             let (up, uok): (u64, bool) = atomic_cas_at<u64>(round_a, u, un, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
                             if !uok { continue(up) }
                             let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
-                            wake_one_u32(bell_a)
+                            wake_u32_uc(bell_a, 1u64)
                             let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
                             break
                         }
@@ -1503,10 +1503,10 @@ pub const WAIT_FLAG_STATE_HAS_LINE: u32 = 4u32
 pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a: u64) {
     let prev: u32 = atomic_fetch_or_at<u32>(state_a, WAIT_FLAG_STATE_SET, std.sync.Ordering.SeqCst)
     if (prev & WAIT_FLAG_STATE_SET) != 0u32 { return }
-    wake_all_u32(state_a)
+    wake_u32_uc(state_a, 0xFFFF_FFFF_FFFF_FFFFu64)
     if (prev & WAIT_FLAG_STATE_HAS_WAKE) != 0u32 {
         let _ = atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst)
-        wake_all_u32(wake_a)
+        wake_u32_uc(wake_a, 0xFFFF_FFFF_FFFF_FFFFu64)
     }
     if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return }
     let (lc0, lwon0): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
