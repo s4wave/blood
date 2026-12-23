@@ -884,7 +884,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
                 Option<BirLiteral>.Some(BirLiteral.Scalar { scalar: BirScalar.U8, bits: std.rt.STATE_ARENA_WM.to_u64() }),
             ],
         },
-        key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None,
+        key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None, rt_mode: RtMode.Library,
     }
     let adopt_body: str = ""
     state_set_op_for(mut adopt_body, mut adopt_fe, 0, 1, RtMode.Library, target)

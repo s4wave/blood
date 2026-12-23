@@ -41,13 +41,14 @@ priv const TASK_TLS_UNLIMITED: u64 = 7u64
 /// form equal only to another with no call between them.
 ///
 /// The macOS form makes a call, so it clobbers `lr`. LLVM ignores the name `x30` without a word, and
-/// a leaf function would then return into itself.
+/// a leaf function would then return into itself. The operand is a symbol (`Ws`, `S`): x86-64 refuses
+/// one that another image could replace as an immediate.
 pub fn tls_fresh_addr_call(target: LlvmTarget, sym: str) -> str {
     let attrs = "nounwind memory(inaccessiblemem: read)"
     match target {
-        .Aarch64MacOs => "call ptr asm \"adrp x0, $${1:c}@TLVPPAGE\\0Aldr x0, [x0, $${1:c}@TLVPPAGEOFF]\\0Aldr x16, [x0]\\0Ablr x16\", \"={x0},i,~{x16},~{x17},~{lr},~{nzcv}\"(ptr $sym) $attrs"
-        .X86_64Linux => "call ptr asm \"movq %fs:0, $$0\\0Aaddq $${1:P}@GOTTPOFF(%rip), $$0\", \"=r,i,~{dirflag},~{fpsr},~{flags}\"(ptr $sym) $attrs"
-        _ => "call ptr asm \"mrs $$0, tpidr_el0\\0Aadrp x16, :gottprel:$${1:c}\\0Aldr x16, [x16, :gottprel_lo12:$${1:c}]\\0Aadd $$0, $$0, x16\", \"=&r,i,~{x16}\"(ptr $sym) $attrs"
+        .Aarch64MacOs => "call ptr asm \"adrp x0, $${1:c}@TLVPPAGE\\0Aldr x0, [x0, $${1:c}@TLVPPAGEOFF]\\0Aldr x16, [x0]\\0Ablr x16\", \"={x0},S,~{x16},~{x17},~{lr},~{nzcv}\"(ptr $sym) $attrs"
+        .X86_64Linux => "call ptr asm \"movq %fs:0, $$0\\0Aaddq $${1:P}@GOTTPOFF(%rip), $$0\", \"=r,Ws,~{dirflag},~{fpsr},~{flags}\"(ptr $sym) $attrs"
+        _ => "call ptr asm \"mrs $$0, tpidr_el0\\0Aadrp x16, :gottprel:$${1:c}\\0Aldr x16, [x16, :gottprel_lo12:$${1:c}]\\0Aadd $$0, $$0, x16\", \"=&r,S,~{x16}\"(ptr $sym) $attrs"
     }
 }
 

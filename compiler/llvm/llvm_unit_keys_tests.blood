@@ -894,7 +894,7 @@ test "a fn unit with ArenaRestore declares external thread_local @__blood_arena_
     let inp = fixture_unit_input(w, 1, StepCount.Off, false)?
     let ir = emit_fn_unit(inp)?
     assert ir.contains("@__blood_arena_drops = external dso_local thread_local(initialexec) global ptr, align 8")
-    assert ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)")
+    assert ir.contains(tls_fresh_addr_call(LlvmTarget.X86_64Linux, "@__blood_arena_drops"))
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""

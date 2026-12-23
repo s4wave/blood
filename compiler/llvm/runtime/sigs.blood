@@ -750,7 +750,7 @@ priv const RT_BIT_HEAP_BYTES: u8 = rt_lo_bit_index(RtLoBit.HeapBytes)
 
 /// Runtime exports in their stable emission order. Bodies and target-specific C imports do
 /// not affect this ABI; only library exports add rows.
-pub const RT_SIGS: [RtSig; 94] = [
+pub const RT_SIGS: [RtSig; 102] = [
     RtSig { sym: "@__blood_buf_empty", shape: RtShape.Global { ty: "[8 x i8]", storage: RtStorage.Global, align: 64 } },
     RtSig { sym: "%ArenaDropNode", shape: RtShape.Type { body: "{ ptr, i64, ptr, i64, ptr }" } },
     RtSig { sym: "@__blood_heap_allocs", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_ALLOCS, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_ALLOCS }) } },
