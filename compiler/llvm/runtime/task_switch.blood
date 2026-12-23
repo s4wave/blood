@@ -17,14 +17,22 @@ pub fn tasks_switch_supported(mode: RtMode, target: LlvmTarget) -> bool {
 }
 
 /// Runtime thread-locals outside `RtTls` that hold a task's own state, with their LLVM types.
-/// Allocation counters and caches are absent: those stay with the thread.
-priv const TASK_TLS_SYMS: [(str, str); 5] = [
+/// Budgets compare a counter with a limit, so both go with the task. Allocator caches stay with the
+/// thread. The last three start with no limit ([[TASK_TLS_UNLIMITED]]).
+priv const TASK_TLS_SYMS: [(str, str); 10] = [
     ("@__blood_arena_base", "ptr"),
     ("@__blood_arena_wm", "i64"),
     ("@__blood_arena_drops", "ptr"),
     ("@__blood_active_scope", "ptr"),
     ("@__blood_tls_tid", "i64"),
+    ("@__blood_heap_allocs", "i64"),
+    ("@__blood_buffer_copies", "i64"),
+    ("@__blood_steps_left", "i64"),
+    ("@__blood_heap_deadline", "i64"),
+    ("@__blood_copy_deadline", "i64"),
 ]
+priv const TASK_TLS_TID: u64 = 4u64
+priv const TASK_TLS_UNLIMITED: u64 = 7u64
 
 /// A thread-local's address, read afresh after every call.
 ///
@@ -80,7 +88,7 @@ priv fn push_task_exchange_all(mut out: str, tag: str) {
 /// Defines the `blood_rt_task_*` symbols `std.rt`'s stackful tasks call.
 pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
     if !tasks_switch_supported(mode, target) {
-        out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @blood_rt_task_resume(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\n")
+        out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @blood_rt_task_resume(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}i64 @blood_rt_task_steps(i64 %left) #0 {\nentry:\n  ret i64 %left\n}\n\ndefine ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  ret i64 0\n}\n\n")
         return
     }
     push_task_switch_asm(mut out, target)
@@ -90,8 +98,16 @@ pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: L
     let x64 = target is .X86_64Linux
     let frame: u64 = if x64 { 72u64 } else { 160u64 }
     let (arg_at, entry_at, ret_at): (u64, u64, u64) = if x64 { (32u64, 24u64, 48u64) } else { (0u64, 8u64, 88u64) }
-    let tid_off = std.rt.TASK_CTX_SAVED + (std.rt.TASK_TLS_WORDS.len() + TASK_TLS_SYMS.len() - 1u64) * 8u64
-    out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  %cp = inttoptr i64 %ctx to ptr\n  %sp = sub i64 %top, $frame\n  %fp = inttoptr i64 %sp to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %fp, i8 0, i64 $frame, i1 false)\n  call void @llvm.memset.p0.i64(ptr align 8 %cp, i8 0, i64 ${std.rt.TASK_CTX_BYTES}, i1 false)\n  %arg = getelementptr inbounds i8, ptr %fp, i64 $arg_at\n  store i64 %ctx, ptr %arg, align 8\n  %ent = getelementptr inbounds i8, ptr %fp, i64 $entry_at\n  store i64 %body, ptr %ent, align 8\n  %ret = getelementptr inbounds i8, ptr %fp, i64 $ret_at\n  store ptr @blood_rt_task_boot, ptr %ret, align 8\n  store i64 %sp, ptr %cp, align 8\n  %tc = getelementptr inbounds i8, ptr %cp, i64 $tid_off\n  store i64 %tid, ptr %tc, align 8\n  ret i64 1\n}\n\n")
+    let tid_off = std.rt.TASK_CTX_SAVED + (std.rt.TASK_TLS_WORDS.len() + TASK_TLS_TID) * 8u64
+    out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  %cp = inttoptr i64 %ctx to ptr\n  %sp = sub i64 %top, $frame\n  %fp = inttoptr i64 %sp to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %fp, i8 0, i64 $frame, i1 false)\n  call void @llvm.memset.p0.i64(ptr align 8 %cp, i8 0, i64 ${std.rt.TASK_CTX_BYTES}, i1 false)\n  %arg = getelementptr inbounds i8, ptr %fp, i64 $arg_at\n  store i64 %ctx, ptr %arg, align 8\n  %ent = getelementptr inbounds i8, ptr %fp, i64 $entry_at\n  store i64 %body, ptr %ent, align 8\n  %ret = getelementptr inbounds i8, ptr %fp, i64 $ret_at\n  store ptr @blood_rt_task_boot, ptr %ret, align 8\n  store i64 %sp, ptr %cp, align 8\n  %tc = getelementptr inbounds i8, ptr %cp, i64 $tid_off\n  store i64 %tid, ptr %tc, align 8\n")
+    for j in TASK_TLS_UNLIMITED..TASK_TLS_SYMS.len() {
+        out.push("  %u$j = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_SAVED + (std.rt.TASK_TLS_WORDS.len() + j) * 8u64}\n  store i64 -1, ptr %u$j, align 8\n")
+    }
+    out.push("  ret i64 1\n}\n\n")
+    let steps = tls_fresh_addr_call(target, "@__blood_steps_left")
+    out.push("define ${link}i64 @blood_rt_task_steps(i64 %left) noinline #0 {\nentry:\n  %p = $steps\n  %was = load i64, ptr %p, align 8\n  store i64 %left, ptr %p, align 8\n  ret i64 %was\n}\n\n")
+    // The task may come back on another thread, so the limit goes back through a fresh address.
+    out.push("define ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  %was = call i64 @blood_rt_task_steps(i64 -1)\n  %sp = inttoptr i64 %s to ptr\n  %hp = getelementptr inbounds i8, ptr %sp, i64 ${std.rt.TASK_SCHED_HOOK}\n  %h = load ptr, ptr %hp, align 8\n  %r = call i64 %h(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2)\n  %now = call i64 @blood_rt_task_steps(i64 %was)\n  ret i64 %r\n}\n\n")
     out.push("define ${link}void @blood_rt_task_resume(i64 %ctx_i) noinline #0 {\nentry:\n  %ctx = inttoptr i64 %ctx_i to ptr\n  %back = add i64 %ctx_i, ${std.rt.TASK_CTX_WORKER_SP}\n  %tls = ${tls_fresh_addr_call(target, "@__blood_rt_tls")}\n")
     for j in 0u64..TASK_TLS_SYMS.len() { out.push("  %s$j = ${tls_fresh_addr_call(target, TASK_TLS_SYMS[j].0)}\n") }
     push_task_exchange_all(mut out, "i")

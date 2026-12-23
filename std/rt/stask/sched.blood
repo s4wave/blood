@@ -3,12 +3,15 @@
 ///
 /// Every `std` wait reaches [[task_hook_run]] through `park_u32`, `park_u32_timeout` and
 /// `wake_*_u32`, so a task that waits on a channel, mutex, timer or join leaves its worker free.
-/// A thread that is not running a task keeps parking in the kernel.
+/// A thread that is not running a task keeps parking in the kernel. `TaskWorkers.tla` models how
+/// workers search, watch and sleep.
 namespace std.rt;
 
-/// The scheduler block. Its first word is the hook's code address, for callers that never link it.
-priv const S_HOOK: u64 = 0u64
-priv const S_LOT: u64 = 8u64
+/// The scheduler block. Its first word is the address of `blood_rt_task_call`, for callers that never
+/// link the scheduler. That runs [[task_hook]], whose address is in the second, without a step limit.
+priv const S_CALL: u64 = 0u64
+priv const S_HOOK: u64 = TASK_SCHED_HOOK
+priv const S_LOT: u64 = 32u64
 priv const S_WORKERS: u64 = 16u64
 priv const S_WIDTH: u64 = 24u64
 priv const S_TIMER_LOCK: u64 = 128u64
@@ -73,7 +76,8 @@ priv const W_FREE_MAX: u64 = 64u64
 /// How often a worker takes a shared or queued task ahead of the one just woken, and looks at the
 /// timers, so a pair of tasks waking each other cannot starve the rest.
 priv const SCHED_FAIR_TICKS: u64 = 61u64
-/// Rounds over every queue before a worker without work sleeps.
+/// Rounds over every queue before a worker without work naps or sleeps. It never yields its CPU in
+/// between: on a busy host it could lose it for milliseconds while its search keeps others asleep.
 priv const SCHED_SEARCH_ROUNDS: u64 = 64u64
 
 /// Operations [[task_hook_run]] serves: `PARK(addr, expected, timeout_ns)` with `0` for no timeout,
@@ -168,7 +172,8 @@ priv fn sched_kick_slow(s: u64) {
         std.rt.atomic_store_at<u32>(w + W_WAKE, WAKE_WORK, std.sync.Ordering.SeqCst)
         std.rt.wake_one_u32_raw(w + W_WAKE)
     } else if !worker_start(s) {
-        std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
+        // A worker that lay down since saw this search and trusts it to look at its work.
+        search_release(s)
     }
 }
 
@@ -346,7 +351,7 @@ priv fn worker_search(s: u64, w: u64) -> u64 {
             let v = base + ((from + i) % n) * W_BYTES
             let t = worker_steal(w, v)
             if t != 0u64 { break t }
-            if round > 0u64 && (round & 7u64) == 0u64 {
+            if (round & 7u64) == 7u64 {
                 let next = std.rt.atomic_load_at<u64>(v + W_NEXT, std.sync.Ordering.SeqCst)
                 let tick = std.rt.atomic_load_at<u64>(v + W_TICK, std.sync.Ordering.Relaxed)
                 if next != 0u64 {
@@ -359,7 +364,6 @@ priv fn worker_search(s: u64, w: u64) -> u64 {
         } else { 0u64 }
         if got != 0u64 { break got }
         for k in 0u64..200u64 { let _ = std.u64.black_box(k) }
-        if (round & 15u64) == 15u64 { pool_yield() }
         continue(round + 1u64)
     }
 }
@@ -490,7 +494,7 @@ priv fn worker_start(s: u64) -> bool {
     if false { let _ = task_worker_entry(0u64) }
     let entry = std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.worker() })
     let attr_mem = rt_alloc_host(THREAD_ATTR_BYTES)
-    if attr_mem == 0u64 { return false }
+    if attr_mem == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
     let made = provide { ThreadAttrSys, ThreadSys } {
         let attr = ThreadPtr.Raw { addr: attr_mem }
         if ThreadAttrSys.init(attr) != 0i32 { false } else {
@@ -504,7 +508,11 @@ priv fn worker_start(s: u64) -> bool {
         }
     }
     rt_free_host(attr_mem)
-    if made {
+    // The host refused a thread: keep to those there are, and never ask again.
+    if !made {
+        if i == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+        std.rt.atomic_store_at<u64>(s + S_WIDTH, i, std.sync.Ordering.SeqCst)
+    } else {
         std.rt.atomic_store_at<u64>(s + S_STARTED, i + 1u64, std.sync.Ordering.SeqCst)
         // The new worker looks for work on its own, claiming the search if it is free.
         std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
@@ -568,6 +576,15 @@ priv fn task_stack_give(s: u64, w: u64, t: u64) {
 /// has already raised. `false` when there is no memory for a stack.
 @overflow(wrap)
 pub fn task_spawn(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    let steps = task_steps_set(std.u64.MAX)
+    let ok = task_spawn_unlimited(live, code, env, pay)
+    let _ = task_steps_set(steps)
+    ok
+}
+
+/// [[task_spawn]] without a step limit, which could otherwise end it while it holds a lock.
+@overflow(wrap)
+priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
     let s = task_sched()
     let t = task_stack_take(s)
     if t == 0u64 { return false }
@@ -748,6 +765,7 @@ priv fn task_sched_make() -> u64 {
     }
     task_zero_words(probe - 256u64, 128u64)
     if false { let _ = task_hook(0u64, 0u64, 0u64, 0u64, 0u64) }
+    rt_store_u64(s, S_CALL, std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.call() }))
     rt_store_u64(s, S_HOOK, std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.hook() }))
     rt_store_u64(s, S_WORKERS, s + S_BYTES)
     rt_store_u64(s, S_LOT, s + lot_at)
