@@ -540,7 +540,7 @@ priv fn chan_job_parts(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_pa
 /// Stack-pinned `TLS_UNWIND_CLEANUP_HEAD` node (`[prev, code, env, depth]` + `armed`) used only
 /// inside a native `@export` trap firewall (`mutex_unwind_depth() != 0`). Because recoverable traps
 /// skip Blood `defer`, the cleanup thunk decrements our parked-waiter slot and relays one
-/// `wake_one_u32_raw` if at least one sibling waiter remains parked.
+/// `wake_one_u32` if at least one sibling waiter remains parked.
 @repr(C) @interior_mut
 priv struct ChanParkNode {
     prev: u64,

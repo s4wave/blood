@@ -3188,6 +3188,7 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
     };
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, next_retry, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
+        std.rt.wake_all_u32(page + BLK_DONE_WAKE_OFF)
     true
 }
 
@@ -4900,10 +4901,10 @@ pub fn pool_publish_slot_on(page: u64, slot: u64) {
         ch + CH_DEQUES_OFF + (slot & 63u64) * DQ_BYTES
     }) + DQ_WAKE;
     let _ = std.rt.atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst);
-    std.rt.wake_one_u32_raw(wake_a);
+    std.rt.wake_one_u32(wake_a);
     if std.rt.atomic_load_at<u32>(page + INJ_EXT_WAITERS_OFF, std.sync.Ordering.SeqCst) != 0u32 {
         let _ = std.rt.atomic_fetch_add_at<u32>(page + INJ_WAIT_WAKE_OFF, 1u32, std.sync.Ordering.SeqCst);
-        std.rt.wake_all_u32_raw(page + INJ_WAIT_WAKE_OFF)
+        std.rt.wake_all_u32(page + INJ_WAIT_WAKE_OFF)
     }
 }
 

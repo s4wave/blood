@@ -4721,10 +4721,10 @@ test "cross-scheduler tracked Task.join and Task.cancel strip scheduler tag and 
     assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64
     assert std.rt.task_tls_read(std.rt.TLS_NATIVE_JOIN_LIVE) == 0u64
 
-    // Invalid scheduler tags trap fail-closed in task_native_join.
+    // A scheduler tag without a scope traps fail-closed in task_native_join.
     provide { std.os.Libc, std.test.TrapChild } {
         std.test.expect_trap_msg("requires_violation", || -> () {
-            std.rt.task_native_join(std.rt.TASK_ID_SCHED_MASK | 8u64, 0u64)
+            std.rt.task_native_join(std.rt.TASK_ID_SCHED_STACK, 0u64)
         })
         std.test.expect_trap_msg("requires_violation", || -> () {
             std.rt.task_native_join(std.rt.TASK_ID_SCHED_POOL, 0u64)

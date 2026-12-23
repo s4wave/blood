@@ -104,13 +104,15 @@ priv const RUNNER_FIBER_SYMS: [compiler.SymbolHash; 7] = [
     compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_park_timeout")),
 ]
 
-priv const RUNNER_NATIVE_TASK_SYMS: [compiler.SymbolHash; 6] = [
+priv const RUNNER_NATIVE_TASK_SYMS: [compiler.SymbolHash; 8] = [
     compiler.symbol_hash(compiler.public_symbol("std.rt.pool_fork")),
     compiler.symbol_hash(compiler.public_symbol("std.rt.pool_wait")),
     compiler.symbol_hash(compiler.public_symbol("std.rt.pool_width")),
     compiler.symbol_hash(compiler.public_symbol("std.rt.blocking_fork")),
     compiler.symbol_hash(compiler.public_symbol("std.rt.blocking_wait")),
     compiler.symbol_hash(compiler.public_symbol("std.rt.blocking_width")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.task_spawn")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.task_wait")),
 ]
 
 priv const RUNNER_PARK_TIMEOUT_SYM: compiler.SymbolHash =
@@ -190,6 +192,10 @@ priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
     RtProcessBoundary { label: "enter_blocking", vm_safe: true },
     RtProcessBoundary { label: "exit_blocking", vm_safe: true },
     RtProcessBoundary { label: "det_sched_dispatch", vm_safe: true },
+    RtProcessBoundary { label: "task_current", vm_safe: true },
+    RtProcessBoundary { label: "task_try_park", vm_safe: true },
+    RtProcessBoundary { label: "task_wake_first", vm_safe: true },
+    RtProcessBoundary { label: "thread_park_count", vm_safe: true },
     RtProcessBoundary { label: "ScratchU64.new", vm_safe: true, tier: .RunDependent },
     RtProcessBoundary { label: "ScratchU64.wipe", vm_safe: true, tier: .RunDependent },
     RtProcessBoundary { label: "ScratchU32.new", vm_safe: true, tier: .RunDependent },
@@ -270,9 +276,9 @@ fn is_audited_vm_host_op_helper(sym: compiler.SymbolHash) -> bool {
     false
 }
 
-priv fn runner_sym_in_6(syms: [compiler.SymbolHash; 6], h: compiler.SymbolHash) -> bool {
-    for i in 0..6 {
-        if syms[i] == h { return true }
+priv fn runner_native_task(h: compiler.SymbolHash) -> bool {
+    for i in 0..RUNNER_NATIVE_TASK_SYMS.len() {
+        if RUNNER_NATIVE_TASK_SYMS[i] == h { return true }
     }
     false
 }
@@ -366,7 +372,8 @@ pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtim
         if node.id is .Symbol { sym } {
             // Only skip the VM-safe runtime boundaries here: `rt_alloc`/`rt_free` are intercepted
             // in `vm_fibers`, `pool_block_hint` returns when idle, `lockdep_dispatch` and
-            // `det_sched_dispatch` are pure no-ops under the BIR VM (`std.perf.steps() != 0`). `enter_blocking` and
+            // `det_sched_dispatch` are pure no-ops under the BIR VM (`std.perf.steps() != 0`), as are the
+            // stackful-task hooks behind `park_u32` and `wake_*_u32`. `enter_blocking` and
             // `exit_blocking` also return immediately under the BIR VM (`std.perf.steps() != 0`,
             // and never map `ROOT_POOL_PAGE`). `ScratchU{64,32}.{new,wipe}` guard their native
             // Linux `mmap`/`munmap` and header-disarm paths behind `std.perf.steps() == 0`, so
@@ -378,7 +385,7 @@ pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtim
             // when reached.
             if is_vm_safe_boundary(sym) || sym == RUNNER_FIBERS_ACTIVE_SYM { continue }
             if is_fiber_only_boundary(sym) { saw_host = true; continue }
-            if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) { return VmCaseFlags {} }
+            if runner_native_task(sym) { return VmCaseFlags {} }
             if fiber_hook(node.id) { fibers = true }
         }
         if node.ccall { return VmCaseFlags {} }

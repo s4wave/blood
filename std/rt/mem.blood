@@ -748,6 +748,8 @@ pub fn tasks_hooked() -> bool {
 /// starts one.
 @overflow(wrap)
 priv fn task_dispatch(op: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    // Folds to a constant, so targets without the scheduler never name the indirect call.
+    if std.os.target_os() >= 2u8 { return 0u64 }
     let lo = std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_LO), std.sync.Ordering.Relaxed).to_u64()
     let s = lo | (std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_HI), std.sync.Ordering.Relaxed).to_u64() << 32u64)
     provide { DetHookCall } { DetHookCall.call(rt_load_u64(s, 0u64), op, s, a0, a1, a2) }
@@ -887,7 +889,9 @@ pub const ONCE_SPIN_BEFORE_PARK: u64 = 64u64;
 @overflow(trap)
 pub fn once_spin_or_park(state_at: u64, expected: u32, spins: u64) -> u64 {
     if spins >= ONCE_SPIN_BEFORE_PARK {
-        std.rt.park_u32(state_at, expected);
+        // Setup is brief and allocators wait here with a thread-local address in hand, so a stackful
+        // task blocks its thread rather than come back on another.
+        std.rt.park_u32_raw(state_at, expected);
         spins
     } else {
         spin_loop_hint();
