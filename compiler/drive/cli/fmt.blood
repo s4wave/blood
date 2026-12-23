@@ -1,0 +1,82 @@
+namespace blood.drive
+
+/// What `blood fmt` did, in path order.
+priv struct FmtRun {
+    /// Files laid out, or with `--check` the files that are not.
+    changed: Vec<str> = []
+    /// Files left alone, each with the reason.
+    refused: Vec<str> = []
+    clean: u64 = 0
+}
+
+/// `blood fmt [--check] [PATH...]`: format each file, and every source file under each directory;
+/// with no path, the working directory. A file that does not parse is reported and left as it was,
+/// and the rest are still formatted. Exits 1 when a file is refused, or under `check` when one
+/// would change.
+///
+/// Work is one read per source file, and one atomic write per file that changes.
+priv fn exec_fmt(paths: Vec<str>, check: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    let run = FmtRun {}
+    let files: Vec<str> = []
+    if paths.is_empty() { fmt_collect(".", mut files, mut run.refused) }
+    for path in paths { fmt_collect(path, mut files, mut run.refused) }
+    files.sort()
+    files.dedup()
+    for file in files {
+        try { fmt_file(file, check, mut run)? } catch { std.os.Errno { code } => run.refused.push("$file: errno $code") }
+    }
+    let ok = run.refused.is_empty() && !(check && !run.changed.is_empty())
+    let verb = if check { "would format" } else { "formatted" }
+    let lines = ["$verb $file" for file in run.changed]
+    for why in run.refused { lines.push(why.clone()) }
+    lines.push("${if ok { "ok" } else { "error" }}: fmt: ${run.changed.len()} $verb, ${run.clean} unchanged, ${run.refused.len()} refused")
+    render_command_output("fmt", "${std.text.join(lines, "\n")}\n", if ok { 0 } else { 1 }, ok, fmt)
+}
+
+/// Add `path`, or the source files below it. Manifests are data and not source, and dot
+/// directories, build output and symbolic links are not the package's own files.
+priv fn fmt_collect(path: str, mut files: Vec<str>, mut refused: Vec<str>) needs { std.os.Libc } {
+    let entries = try { std.os.list_dir(path)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOTDIR { refused.push("$path: errno $code") }
+            else if path.ends_with(".blood") { files.push(path.clone()) }
+            else { refused.push("$path: not a .blood file") }
+            return
+        }
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let child = if path == "." { e.name.clone() } else { std.path.join(path, e.name) }
+        if e.kind is .Dir {
+            if e.name != "target" && e.name != "node_modules" { fmt_collect(child, mut files, mut refused) }
+        } else if e.kind is .File && e.name.ends_with(".blood") && e.name != "package.blood" && e.name != "workspace.blood" {
+            files.push(child)
+        }
+    }
+}
+
+priv fn fmt_file(file: str, check: bool, mut run: FmtRun) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.Bytes.new()
+    std.os.read_file(file, mut bytes)?
+    let src = try { bytes.to_str()? } catch { std.Malformed { .. } => { run.refused.push("$file: not UTF-8"); return } }
+    let text = try { blood.format_source(src)? } catch {
+        blood.Rejected { diags } => {
+            let why = if diags[0].args.len() > 0 && diags[0].args[0] is .Word { text } { text.clone() } else { diags[0].code.name().clone() }
+            run.refused.push("$file:${fmt_line(src, blood.parse_offset(diags[0]))}: $why")
+            return
+        }
+    }
+    if text == src { run.clean += 1; return }
+    if !check { std.os.replace_file(file, std.bytes.of_str(text), .Synced)? }
+    run.changed.push(file.clone())
+}
+
+/// The 1-based line of byte `at`.
+priv fn fmt_line(src: str, at: u32) -> u64 {
+    let line: u64 = 1
+    for i in 0..src.len() {
+        if i >= at.to_u64() { break }
+        if src.byte(i) == '\n' { line += 1 }
+    }
+    line
+}

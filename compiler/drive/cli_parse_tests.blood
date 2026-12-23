@@ -701,6 +701,8 @@ test "cli_parse: guide accepts optional non-empty topic, rejects empty topic and
     assert verb_store_policy("guide") is StorePolicy.NoStore
     assert cli_help_all().contains("guide") && cli_help_all().contains("[topic|list]")
     assert pa(["guide"])?.cmd is Command.Guide { topic: "" }
+    assert pa(["fmt"])?.cmd is Command.Fmt { check: false, .. }
+    assert pa(["fmt", "--check", "src"])?.cmd is Command.Fmt { check: true, .. }
     assert pa(["guide", "std"])?.cmd is Command.Guide { topic: "std" }
     assert pa(["guide", "overview"])?.cmd is Command.Guide { topic: "overview" }
     assert pa(["guide", "list"])?.cmd is Command.Guide { topic: "list" }
@@ -2565,7 +2567,6 @@ test "cli_parse: blood help <verb> resolves VerbHelpRequested, rejects mixes/ext
     for row in [
         ("init", "did you mean 'blood new'?"),
         ("doc", "did you mean 'blood show --docs'?"),
-        ("fmt", "formatting is not implemented yet"),
         ("add", "did you mean 'blood pkg add'?"),
     ] {
         assert verb_spec(row.0) is Option.None && retired_verb_hint(row.0) is Option.None
