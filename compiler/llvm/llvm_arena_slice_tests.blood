@@ -29,6 +29,7 @@ priv fn arena_cap_probe(kind: ArenaCapElem, target: LlvmTarget, located: bool, f
     let md = module_metadata(located)
     let fe = plain_frame()
     fe.ptr_width = target_ptr_width(target)
+    fe.target = target
     fe.frame = ValueFrame { slots: [], regs: ["%r_0", "%r_1", "%r_2", "%r_3"], next: 0 }
     fe.blame_sym = "@.blame_probe"
     let triple: str = match target {
