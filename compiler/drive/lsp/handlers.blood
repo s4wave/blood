@@ -55,9 +55,10 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.has_indexed = false
 }
 
-priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+priv fn lsp_refresh(mut be: LspBackend, wide: bool = false) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     be.current_index = false
-    be.inlay_hints = Map.new()
+    be.wide = wide
+    if !wide { be.inlay_hints = Map.new() }
     lsp_ensure_roots(mut be)
     if be.open_docs.len() == 0u64 {
         lsp_clear_index(mut be)
@@ -329,6 +330,11 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
 
     be.current_index = true
+    // A wide pass follows a narrow one over the same text, which already checked it.
+    if wide {
+        let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
+        return lsp_build_diag_reply(be.open_docs, Map.new())
+    }
     // Request `Phase.Access` (matching `Command.Check` in `qv2_host_roots`) so ownership, borrow,
     // and linearity diagnostics are produced alongside `.Check` / `.Contract`.
     let open_products: Vec<blood_core.Product> = [
@@ -340,12 +346,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
         return lsp_build_diag_reply(be.open_docs, Map.new())
     }
-    // Reuse the CLI's graph roots only when an open file can emit a wiring warning.
-    // A lint setup failure leaves the compiler's normal Access roots intact.
-    let plan = lsp_lint_plan(mut disk, mut read, program, open_rels, !upstream_pkgs.is_empty())
-    if plan is .Some(lint) && lint.wired {
-        open_products = lint_k2_wired_products(lint.entries.view_of(), read.sites, lint.mounted, lint.paths)
-    }
+    let plan = lsp_lint_plan(mut disk, mut read, open_rels, !upstream_pkgs.is_empty())
     request.scope = .Roots(open_products)
     // Attach frozen std proofs strictly after setting the roots (`std_question`
     // requires `.Roots(_)` here) and before `inspect_resident` so gen-0 / scratch-store refreshes
@@ -381,13 +382,14 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             }
         }
     }
-    lsp_enrich_implicit_variants(mut be, mut cs, read, uri_by_rel, by_uri)
     if plan is .Some(lint) {
-        if (try lsp_lint_diagnostics(be, mut cs, read, program, lint, upstream_paths, mut file_cache, mut by_uri)) is .Err(fault) {
+        if (try lsp_lint_diagnostics(be, mut cs, read, lint, upstream_paths, mut file_cache, mut by_uri)) is .Err(fault) {
             lsp_log("lint failed: ${qv2_query_fault_text(fault)}")
         }
     }
     be.inlay_hints = lsp_collect_hints(be, mut cs, read)
+    lsp_remember_let_types(mut be)
+    lsp_enrich_implicit_variants(mut be, mut cs, read, uri_by_rel, by_uri)
     blood.query.QuerySession.into_resident(move cs, mut be.resident)
     lsp_build_diag_reply(be.open_docs, by_uri)
 }
@@ -669,7 +671,7 @@ priv fn lsp_backend_handle(
             .Completion { id, result, token }
         }
         .References { id, doc, byte_offset, include_declaration, token } => {
-            let result = lsp_references(be, doc, byte_offset, include_declaration)
+            let result = lsp_references(mut be, doc, byte_offset, include_declaration)
             .References { id, result, token }
         }
         .DocumentSymbols { id, doc, token } => {

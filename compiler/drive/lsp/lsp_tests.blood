@@ -32,6 +32,14 @@ priv fn lt_diags_for(reply: blood.lsp.LspReply, uri: str) -> Option<(Option<i64>
     .None
 }
 
+/// How many of `diags` are errors. Live lint also reports the unused locals and helpers a fixture
+/// declares only to look them up.
+priv fn lt_error_count(diags: Vec<blood.lsp.Diagnostic>) -> u64 {
+    let n = 0u64
+    for d in diags { if d.severity == .Some(blood.lsp.DIAG_ERROR) { n = n + 1u64 } }
+    n
+}
+
 priv fn lt_tree_walk(root: str, rel: str, mut out: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let cur = if rel == "" { root.clone() } else { "$root/$rel" }
     let entries = std.sys.Fs.list(cur.clone())?
@@ -157,12 +165,12 @@ test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbo
         }
 
         let query_doc = lt_doc(uri_b.clone(), 1, src_b.clone())
-        let with_decl = lsp_references(be, query_doc, call_off, true)
+        let with_decl = lsp_references(mut be, query_doc, call_off, true)
         assert with_decl.len() == 2
-        let calls = lsp_references(be, query_doc, call_off, false)
+        let calls = lsp_references(mut be, query_doc, call_off, false)
         assert calls.len() == 1 && calls[0].uri == uri_b
         assert calls[0].range.end.character == calls[0].range.start.character + 6
-        assert lsp_references(be, query_doc, call_off - 3, true).is_empty()
+        assert lsp_references(mut be, query_doc, call_off - 3, true).is_empty()
 
         // 5. Unsaved type error (.Check) AND linearity error (.Access) both emit diagnostics.
         let bad_type_b = "namespace demo.b;\n\npub fn compute() -> u64 {\n    \"wrong\"\n}\n"
@@ -891,6 +899,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
         }
         assert be.scratch_db is .None
         assert be.std_lib.files is .None
+        assert be.std_members.contains_str("std")
         let s0 = blood.query.ResidentState.stats(be.resident)
         assert s0.session_hits == 0u64 && s0.session_misses == 1u64
 
@@ -906,6 +915,10 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
             _ => assert false
         }
         let helper_off = lt_find_byte(main_src, "helper(3)") + 2u64
+        let refs = lsp_references(mut be, lt_doc(main_uri.clone(), 1, main_src.clone()), helper_off, true)
+        assert refs.len() == 2 && refs.any(|loc| loc.uri == helper_uri)
+        // Linking the closed file reuses the parked session and still loads no std rows.
+        assert be.wide && be.std_lib.files is .None
         match lsp_backend_handle(mut be, .Definition { id: id_rpc.clone(), doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()), byte_offset: helper_off, token: 3u64 }) {
             .Definition { result: .Some(loc), .. } => assert loc.uri == helper_uri
             _ => assert false
@@ -921,7 +934,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
         }
         assert be.std_lib.files is .None
         let s1 = blood.query.ResidentState.stats(be.resident)
-        assert s1.session_hits == 1u64 && s1.session_misses == 1u64
+        assert s1.session_hits == 2u64 && s1.session_misses == 1u64
 
         // 3. Unsaved didChange fixing the error (without dot calls) clears diagnostics, keeps std
         // unloaded, and resolves direct std hover + cross-file definition from lazy catalog rows.
@@ -933,7 +946,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
         }
         assert be.std_lib.files is .None
         let s2 = blood.query.ResidentState.stats(be.resident)
-        assert s2.session_hits == 1u64 && s2.session_misses == 2u64
+        assert s2.session_hits == 2u64 && s2.session_misses == 2u64
         let fixed_dbl = lt_find_byte(fixed_src, "std.dbl") + 4u64
         match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(main_uri.clone(), 3i64, fixed_src.clone()), byte_offset: fixed_dbl, token: 4u64 }) {
             .Hover { result: .Some(h), .. } => assert h.contents.value.contains("dbl") && h.contents.value.contains("Doubles a number")
@@ -2219,7 +2232,7 @@ test "lsp_backend: go-to-definition resolves explicit signature types, generics,
         let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
         let r0 = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()) })
         match lt_diags_for(r0, main_uri) {
-            .Some((_, diags)) => assert diags.len() == 0u64
+            .Some((_, diags)) => assert lt_error_count(diags) == 0u64
             .None => assert false
         }
 
@@ -2464,14 +2477,14 @@ test "lsp_backend: go-to-definition resolves parameters, local bindings, pattern
         let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
         let r0 = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()) })
         match lt_diags_for(r0, main_uri) {
-            .Some((_, diags)) => assert diags.len() == 0u64
+            .Some((_, diags)) => assert lt_error_count(diags) == 0u64
             .None => assert false
         }
 
         // Param bindings (including `mut count`, exact identifier span excluding `mut`).
         let item_param = lt_find_byte(main_src, "exercise(item:") + 9u64
         let count_param = lt_find_byte(main_src, "mut count:") + 4u64
-        let item_get_def = lt_find_byte(main_src, "fn Item.get") + 3u64
+        let item_get_def = lt_find_byte(main_src, "fn Item.get") + 8u64
         let pair_def = lt_find_byte(main_src, "struct Pair") + 7u64
         let bad_def = lt_find_byte(main_src, "struct Bad") + 7u64
 
@@ -2483,7 +2496,7 @@ test "lsp_backend: go-to-definition resolves parameters, local bindings, pattern
         let field_value = lt_find_byte(main_src, "item.value +") + 5u64
         let dot_get = lt_find_byte(main_src, "item.get()") + 5u64
         assert lt_def_at(mut be, main_uri, 1i64, main_src, field_value) is .None
-        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1i64, main_src, dot_get), main_uri, main_src, item_get_def, 8u64)
+        lt_assert_loc_at(lt_def_at(mut be, main_uri, 1i64, main_src, dot_get), main_uri, main_src, item_get_def, 3u64)
 
         // Sequential RHS self-shadowing (`let x = 1; let x = x + 2`) & block shadowing.
         let x1_def = lt_find_byte(main_src, "let x: u8 = 1u8") + 4u64
@@ -2603,7 +2616,7 @@ test "lsp_backend: go-to-definition for signature types and locals across unsave
         ], "\n")
         let r2 = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(main_uri.clone(), 2i64, v2_src.clone()) })
         match lt_diags_for(r2, main_uri) {
-            .Some((_, diags)) => assert diags.len() == 0u64
+            .Some((_, diags)) => assert lt_error_count(diags) == 0u64
             .None => assert false
         }
 
@@ -4198,6 +4211,64 @@ test "lsp_backend: recover completion scopes before first successful refresh" {
     }
 }
 
+/// The labels completion offers after `typed`, put where `src` has its `HERE` line.
+priv fn lt_labels(mut be: LspBackend, src: str, typed: str) -> Vec<str> needs { std.sys.Fs } {
+    let at = lt_find_byte(src, "HERE")
+    let text = src.replace("HERE", typed)
+    let doc = lt_doc("file:///demo/main.blood", 1, text)
+    [item.label.clone() for item in lsp_complete(mut be, doc, at + typed.len())]
+}
+
+test "lsp_backend: completion follows the type of the expression at the cursor" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let src = """
+            namespace demo
+            pub enum State { Open, Closed { why: Line } }
+            pub struct Line { pub sku: u64 }
+            pub fn Line.next(l: Line) -> Line { Line { sku: l.sku } }
+            pub struct Order { pub lines: Vec<Line>, pub state: State }
+            pub fn Order.first(o: Order) -> Line { o.lines[0].clone() }
+            pub fn load() -> Order { Order { lines: [], state: .Open } }
+            pub fn pick<T>(xs: Vec<T>, f: fn(T) -> bool) -> T { xs[0] }
+            pub fn run() -> u64 {
+                let order = load()
+                let state = order.state
+                HERE
+                0
+            }
+            """
+        // An unannotated binding, a call, an index, a chain and a generic result.
+        for typed in ["order.lines[0].", "order.first().", "order.first().next().", "load().first().", "pick(order.lines, { l => true })."] {
+            let got = lt_labels(mut be, src, typed)
+            assert got.contains("sku") && got.contains("next") && !got.contains("state") && !got.contains("load")
+        }
+        for typed in ["order.", "load()."] {
+            let got = lt_labels(mut be, src, typed)
+            assert got.contains("lines") && got.contains("state") && got.contains("first") && !got.contains("sku")
+        }
+        // Shorthand variants come from the type the place expects.
+        for typed in ["state == .", "let s: State = .", "match state { .", "State."] {
+            let got = lt_labels(mut be, src, typed)
+            assert got.contains("Open") && got.contains("Closed") && !got.contains("sku")
+        }
+        // A binding made by a loop, a closure or a pattern has the element's type.
+        for typed in ["for l in order.lines { l.", "pick(order.lines, { l => l.", "if state is .Closed { why } { why."] {
+            assert lt_labels(mut be, src, typed).contains("sku")
+        }
+        // A literal offers the fields it does not have yet.
+        let fields = lt_labels(mut be, src, "let o = Order { lines: [], s")
+        assert fields.contains("state") && !fields.contains("lines")
+        // A bare name offers what is in scope, keywords and primitives.
+        let bare = lt_labels(mut be, src, "o")
+        assert bare.contains("order") && !bare.contains("sku")
+        assert lt_labels(mut be, src, "whi").contains("while")
+        // A type nobody can name offers nothing rather than a guess.
+        assert lt_labels(mut be, src, "missing().").is_empty()
+    }
+}
+
 test "lsp_backend: lint on overlays selects the binder and respects the root allow list" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -4224,6 +4295,37 @@ test "lsp_backend: lint on overlays selects the binder and respects the root all
         assert ver == .Some(2) && cleared.is_empty()
         assert std.sys.Fs.read_text("$root/main.blood")? == disk_text
         assert (try std.os.lstat("$root/.blood")).is_err()
+    }
+}
+
+test "lsp_backend: references reach files that are not open and keep the published hints" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-lsp-refs")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let src = "namespace demo\npub fn count() -> u16 { 7 }\npub fn read() -> u16 {\n    let n = count()\n    n\n}\n"
+        lt_put("$root/main.blood", src)?
+        lt_put("$root/other.blood", "namespace demo\npub fn twice() -> u16 { count() + count() }\n")?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let doc = lt_doc(uri.clone(), 1, src.clone())
+        // Nothing calls `read` or `twice`; only `blood lint` walks the program to say so.
+        let opened = lsp_backend_handle(mut be, .DidOpen { doc: doc.clone() })
+        let .Some((_, warnings)) = lt_diags_for(opened, uri) else { assert false; return }
+        assert warnings.is_empty() && !be.wide
+        let start = blood.lsp.Position { line: 0, character: 0 }
+        let full = blood.lsp.Range { start, end: blood.lsp.Position { line: 6, character: 0 } }
+        assert lsp_hints_in_range(be, uri, 1, full).len() == 1
+        assert lsp_references(mut be, doc, lt_find_byte(src, "n = count"), true).len() == 2 && !be.wide
+        let ask = blood.lsp.LspAction.References {
+            id: .Int { value: 1 }, doc: doc.clone(), byte_offset: lt_find_byte(src, "count"), include_declaration: true, token: 0,
+        }
+        let .References { result, .. } = lsp_backend_handle(mut be, ask) else { assert false; return }
+        assert be.wide && result.len() == 4
+        assert [r.uri.clone() for r in result if r.uri.ends_with("/other.blood")].len() == 2
+        assert lsp_hints_in_range(be, uri, 1, full).len() == 1
     }
 }
 

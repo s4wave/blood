@@ -295,6 +295,24 @@ test "lsp protocol: RpcId and response envelopes distinguish absent, null, int, 
     assert !err_wire.contains("\"result\"")
 }
 
+test "lsp server: formatting returns the edits of blood fmt, and none for a buffer that does not parse" {
+    let s = Server.new("0")
+    let _ = s.step("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}")
+    let _ = server_apply(mut s, LspReply.None)
+    let ask = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\"},\"options\":{\"tabSize\":8,\"insertSpaces\":false}}}"
+    let texts = [
+        ("namespace a\\nfn f() {\\n  1\\n}\\n", "[{\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":2,\"character\":2}},\"newText\":\"\\n    \"}]"),
+        ("namespace a\\nfn f( {\\n", "\"result\":[]"),
+    ]
+    for (text, want) in texts {
+        let events = s.step_batch([
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"$text\"}}}",
+            ask.clone(),
+        ])
+        assert events.any({ e => e is .Send { frame } && frame.contains(want) })
+    }
+}
+
 test "lsp protocol: InitializeResult and recursive DocumentSymbol round-trip with camelCase keys" {
     let init_res: InitializeResult = InitializeResult {
         capabilities: default_capabilities(PositionEncoding.Utf8),
@@ -308,6 +326,7 @@ test "lsp protocol: InitializeResult and recursive DocumentSymbol round-trip wit
     assert wire.contains("\"documentSymbolProvider\":true")
     assert wire.contains("\"workspaceSymbolProvider\":true")
     assert wire.contains("\"foldingRangeProvider\":true")
+    assert wire.contains("\"documentFormattingProvider\":true")
     assert wire.contains("\"serverInfo\":{\"name\":\"blood\",\"version\":\"0.0.5\"}")
     let init_back: InitializeResult = std.json.decode<InitializeResult>(wire)?
     assert init_back == init_res
@@ -1969,14 +1988,6 @@ test "lsp server: unsaved new file didOpen, didChange fix, and didClose clear di
     assert out4.len() == 1u64 && out4[0u64].contains("\"diagnostics\":[]") && !s.published_uris.contains(uri)
 }
 
-test "lsp uri: uri_to_rel_path_in preserves literal backslashes on POSIX" {
-    assert uri_to_rel_path_in("file:///workspace/a%5Cb.blood", "/workspace", .Posix)? == .Some("a\\b.blood")
-    assert uri_to_rel_path_in("file:///workspace/..%5Cnote.blood", "/workspace", .Posix)? == .Some("..\\note.blood")
-    assert uri_to_rel_path_in("file:///other/b.blood", "/workspace", .Posix)? is .None
-    assert uri_to_rel_path_in("file:///C:/workspace/a/b.blood", "C:\\workspace", .Windows)? == .Some("a/b.blood")
-    assert uri_to_rel_path_in("file:///C:/other/b.blood", "C:\\workspace", .Windows)? is .None
-}
-
 test "completion and references track request tokens and UTF-16 offsets" {
     let s = Server.new("test")
     let host = lsp_test_host()
@@ -2010,4 +2021,12 @@ test "inlay hints use versioned ranges and reject cancelled replies" {
     assert server_apply(mut s, .InlayHints { id: id.clone(), result: [], token }).is_empty()
     let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a"}}}"#)
     assert invalid[0].contains("-32602")
+}
+
+test "lsp uri: uri_to_rel_path_in preserves literal backslashes on POSIX" {
+    assert uri_to_rel_path_in("file:///workspace/a%5Cb.blood", "/workspace", .Posix)? == .Some("a\\b.blood")
+    assert uri_to_rel_path_in("file:///workspace/..%5Cnote.blood", "/workspace", .Posix)? == .Some("..\\note.blood")
+    assert uri_to_rel_path_in("file:///other/b.blood", "/workspace", .Posix)? is .None
+    assert uri_to_rel_path_in("file:///C:/workspace/a/b.blood", "C:\\workspace", .Windows)? == .Some("a/b.blood")
+    assert uri_to_rel_path_in("file:///C:/other/b.blood", "C:\\workspace", .Windows)? is .None
 }

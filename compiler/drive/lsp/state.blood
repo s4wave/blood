@@ -69,6 +69,8 @@ priv struct LspDefInfo {
     priv field_docs: Map<str, str> = Map.new()
     priv private: bool = false
     priv pkg: str = ""
+    /// A struct, enum or refined type's source, which completion reads members from.
+    priv decl: str = ""
 }
 
 /// Resolved `std` trait metadata: its nominal origin, store ordinal, display name, and visibility.
@@ -113,6 +115,15 @@ priv struct LspBackend {
     priv nav_by_uri: Map<str, LspDocNav> = Map.new()
     priv defs: Vec<LspDefInfo> = []
     priv defs_by_path: Map<str, Vec<u64>> = Map.new()
+    /// Whether the index links uses in every file. Only find references needs that, and it costs a
+    /// pass over the whole workspace, so an edit links just the open files.
+    priv wide: bool = false
+    /// Rows of `defs` by display name.
+    priv def_rows: Map<str, u64> = Map.new()
+    /// Declaration shapes read since the last index; a miss is kept too.
+    priv shapes: Map<str, Option<LspShape>> = Map.new()
+    /// Checked types of unannotated bindings by `function/name`, kept across failed refreshes.
+    priv let_types: Map<str, str> = Map.new()
     priv current_index: bool = false
     /// Non-empty per-definition expression-target maps (`expr_id -> def_index`), keyed by
     /// `LspDefInfo.def_index` (index into `defs`) and populated only for loaded open-document
@@ -481,6 +492,7 @@ priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) need
     be.std_stamp = move stamp
     be.std_members = Map.new()
     be.std_docs = LspStdDocs {}
+    be.shapes = Map.new()
     be.std_lib = move lib
     be.std_cache = .None
     be.std_loaded = true

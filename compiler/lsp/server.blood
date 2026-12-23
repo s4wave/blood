@@ -169,6 +169,7 @@ pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
         document_symbol_provider: true,
         workspace_symbol_provider: true,
         folding_range_provider: true,
+        document_formatting_provider: true,
     }
 }
 
@@ -471,6 +472,14 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
                 send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<FoldingRange>>(ranges))))
             },
         }
+    }
+    if method == "textDocument/formatting" {
+        let params = std.json.decode<DocumentFormattingParams>(params_json) ?? return single_err_reply(id, ERR_INVALID_PARAMS, "invalid formatting params")
+        let doc = s.docs.get_cloned(params.text_document.uri) ?? return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        // A buffer that does not parse yet stays as it is; its diagnostics already say why.
+        let edits = blood.format_edits(doc.text) ?? []
+        let out = [TextEdit { range: doc.index.span_to_range(doc.text, e.lo, e.hi, s.encoding), new_text: e.text.clone() } for e in edits]
+        return send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<TextEdit>>(out))))
     }
     if method == "workspace/symbol" {
         let body: str = if params_json == "" { "{}" } else { params_json.clone() }
