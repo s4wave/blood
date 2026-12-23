@@ -944,11 +944,14 @@ pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
 }
 
 /// The LLVM IR call expression yielding the `ptr` to runtime thread-local `sym` at `mode`/`target`:
-/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
+/// `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`), [[tls_fresh_addr_call]] where a
+/// call may move the running task to another thread, or
 /// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
 pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
     if rt_tls_uses_accessor(mode, target) {
         "call ptr ${rt_tls_accessor_sym(sym)}()"
+    } else if tasks_switch_supported(mode, target) {
+        tls_fresh_addr_call(target, sym)
     } else {
         "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
     }

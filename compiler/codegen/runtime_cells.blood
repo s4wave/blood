@@ -2,7 +2,8 @@
 namespace compiler;
 
 /// The zeroed runtime singletons: `@lang("rt_root")`'s process-wide block, `@lang("rt_tls")`'s
-/// per-thread block, and the per-thread byte whose address is `current_tid()`.
+/// per-thread block, and the per-thread word behind `current_tid()`: the id of the stackful task
+/// running on the thread, or `0`, when the word's own address is the id.
 @derive(Copy)
 pub enum RtSingleton { Root, Tls, Tid }
 
@@ -17,7 +18,7 @@ pub fn rt_singleton(s: RtSingleton) -> RtSingletonRow {
         RtSingleton.Root => RtSingletonRow { sym: "@__blood_rt_root", tls: false, bytes: 1024, align: 64 }
         // 16, not 64: a Mach-O thread-local block is only as aligned as the `malloc` libdyld gives it.
         RtSingleton.Tls => RtSingletonRow { sym: "@__blood_rt_tls", tls: true, bytes: 512, align: 16 }
-        RtSingleton.Tid => RtSingletonRow { sym: "@__blood_tls_tid", tls: true, bytes: 1, align: 16 }
+        RtSingleton.Tid => RtSingletonRow { sym: "@__blood_tls_tid", tls: true, bytes: 8, align: 16 }
     }
 }
 

@@ -552,6 +552,7 @@ pub const TLS_POLL_CANCEL_WAKE: u64 = 232u64;
 /// Untagged (`0`) ids belong to deterministic/VM-fiber or custom `Tasks` layers.
 pub const TASK_ID_SCHED_POOL: u64 = 0x4000_0000_0000_0000u64;
 pub const TASK_ID_SCHED_BLOCKING: u64 = 0x8000_0000_0000_0000u64;
+pub const TASK_ID_SCHED_STACK: u64 = 0xC000_0000_0000_0000u64;
 pub const TASK_ID_SCHED_MASK: u64 = 0xC000_0000_0000_0000u64;
 pub const TASK_ID_ADDR_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64;
 pub const RUN_FRAME_PREV: u64 = 0u64;
@@ -574,7 +575,7 @@ pub const HELP_DEPTH_MAX: u64 = 24u64;
 /// [[DQ_DEEP_EXEC]] instead of the execution table), so trap unwind gives the count back.
 priv const EXEC_DEPTH_DEEP: u64 = 25
 /// A scope's live word: its children still counted in bits `0..31`, [[LIVE_PLACE_BIT]] (bit 32) while
-/// its owner is parked for a `max_concurrency` place, bits `33..39` unused (zero), the first captured
+/// its owner is parked for a `max_concurrency` place, [[LIVE_DRAIN_BIT]] (bit 33), bits `34..39` unused (zero), the first captured
 /// child trap kind (`1..=127`, `0` = none) in bits `40..46`, [[LIVE_META_BIT]] (bit 47) when a
 /// `ScopeMeta` record is registered in the pool page's open-scope table, and the 16-bit waiter slot tag
 /// (`slot + 1`) in bits `48..63` (covering all [[POOL_MAX_SLOTS]] slots). Adding `LIVE_DONE` takes
@@ -589,6 +590,8 @@ priv const LIVE_META_BIT: u64 = 0x0000_8000_0000_0000u64;
 /// Set by a scope's owner around its park for a place ([[pool_wait_place]]) and only then, so a child
 /// that ends meanwhile wakes it ([[live_done]]).
 priv const LIVE_PLACE_BIT: u64 = 0x0000_0001_0000_0000u64;
+/// Bit 33: a waiter wants only the last child's end ([[task_wait]]).
+priv const LIVE_DRAIN_BIT: u64 = 0x0000_0002_0000_0000u64;
 /// Brief user-space steal/completion scans with bounded pause before parking on `park_u32` (0 `sched_yield`).
 pub const SPIN_SCANS: u64 = 24u64;
 
@@ -9571,6 +9574,8 @@ pub fn park_point(
     min_last_now: u64 = 0,
 ) {
     if timeout_ns is .Some(0) { return }
+    // A stackful task holds no pool token and leaves its thread free, so it parks for the whole wait.
+    if task_try_park(addr, expect, timeout_ns ?? 0) { return }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
@@ -9654,6 +9659,8 @@ pub fn task_native_join(task_id: u64, cell: u64) {
         pool_wait(live, cell, 1)
     } else if tag == TASK_ID_SCHED_BLOCKING {
         blocking_wait(live, cell, 1u64);
+    } else if tag == TASK_ID_SCHED_STACK {
+        task_wait(live, cell, 1u64);
     } else {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
         return ()

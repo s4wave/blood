@@ -1,0 +1,101 @@
+/// Stackful task switching: the runtime half of `std/rt/stask/`.
+///
+/// A task owns a stack and an [[std.rt.TaskCtx]] record. Its worker enters it with
+/// `blood_rt_task_resume` and it returns to whichever worker holds it with
+/// `blood_rt_task_suspend`, so one task can run on many threads over its life. Resume runs on the
+/// worker's own stack, which never moves, so it alone exchanges the thread-locals that belong to a
+/// task with the copies kept in the record.
+///
+/// Only [[tasks_switch_supported]] images get the real definitions. Elsewhere `blood_rt_task_init`
+/// answers `0` and `std` keeps such tasks on `PoolTasks`.
+namespace compiler;
+
+/// Whether an image at `mode` on `target` can switch stacks. Other modes keep a `setjmp` chain
+/// per thread, which a task moving between threads would break.
+pub fn tasks_switch_supported(mode: RtMode, target: LlvmTarget) -> bool {
+    mode is .Program && (target is .Aarch64MacOs || target is .X86_64Linux || target is .Aarch64Linux)
+}
+
+/// Runtime thread-locals outside `RtTls` that hold a task's own state, with their LLVM types.
+/// Allocation counters and caches are absent: those stay with the thread.
+priv const TASK_TLS_SYMS: [(str, str); 5] = [
+    ("@__blood_arena_base", "ptr"),
+    ("@__blood_arena_wm", "i64"),
+    ("@__blood_arena_drops", "ptr"),
+    ("@__blood_active_scope", "ptr"),
+    ("@__blood_tls_tid", "i64"),
+]
+
+/// A thread-local's address, read afresh after every call.
+///
+/// LLVM treats `llvm.threadlocal.address` as a constant of the function and keeps it across calls,
+/// but a call may park the task and return on another thread. Reading `inaccessiblemem` makes this
+/// form equal only to another with no call between them.
+pub fn tls_fresh_addr_call(target: LlvmTarget, sym: str) -> str {
+    let attrs = "nounwind memory(inaccessiblemem: read)"
+    match target {
+        .Aarch64MacOs => "call ptr asm \"adrp x0, $${1:c}@TLVPPAGE\\0Aldr x0, [x0, $${1:c}@TLVPPAGEOFF]\\0Aldr x16, [x0]\\0Ablr x16\", \"={x0},i,~{x16},~{x17},~{x30},~{nzcv}\"(ptr $sym) $attrs"
+        .X86_64Linux => "call ptr asm \"movq %fs:0, $$0\\0Aaddq $${1:P}@GOTTPOFF(%rip), $$0\", \"=r,i,~{dirflag},~{fpsr},~{flags}\"(ptr $sym) $attrs"
+        _ => "call ptr asm \"mrs $$0, tpidr_el0\\0Aadrp x16, :gottprel:$${1:c}\\0Aldr x16, [x16, :gottprel_lo12:$${1:c}]\\0Aadd $$0, $$0, x16\", \"=&r,i,~{x16}\"(ptr $sym) $attrs"
+    }
+}
+
+/// `blood_rt_task_switch(save, load)`: pushes the callee-saved registers, stores the stack pointer
+/// at `save`, takes the one at `load`, pops and returns there. `blood_rt_task_boot` is where a
+/// fresh stack's first switch returns: it hands its record to `blood_rt_task_entry`, which never
+/// returns.
+priv fn push_task_switch_asm(mut out: str, target: LlvmTarget) {
+    let (switch_asm, boot_asm): (str, str) = if target is .X86_64Linux {
+        ("pushq %rbp\\0Apushq %rbx\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Amovq %rsp, (%rdi)\\0Amovq (%rsi), %rsp\\0Apopq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %rbx\\0Apopq %rbp\\0Aret",
+         "movq %rbx, %rdi\\0Axorl %ebp, %ebp\\0Acallq *%r12\\0Aud2")
+    } else {
+        ("stp x19, x20, [sp, #-160]!\\0Astp x21, x22, [sp, #16]\\0Astp x23, x24, [sp, #32]\\0Astp x25, x26, [sp, #48]\\0Astp x27, x28, [sp, #64]\\0Astp x29, x30, [sp, #80]\\0Astp d8, d9, [sp, #96]\\0Astp d10, d11, [sp, #112]\\0Astp d12, d13, [sp, #128]\\0Astp d14, d15, [sp, #144]\\0Amov x9, sp\\0Astr x9, [x0]\\0Aldr x9, [x1]\\0Amov sp, x9\\0Aldp x21, x22, [sp, #16]\\0Aldp x23, x24, [sp, #32]\\0Aldp x25, x26, [sp, #48]\\0Aldp x27, x28, [sp, #64]\\0Aldp x29, x30, [sp, #80]\\0Aldp d8, d9, [sp, #96]\\0Aldp d10, d11, [sp, #112]\\0Aldp d12, d13, [sp, #128]\\0Aldp d14, d15, [sp, #144]\\0Aldp x19, x20, [sp], #160\\0Aret",
+         "mov x0, x19\\0Amov x29, xzr\\0Ablr x20\\0Abrk #1")
+    }
+    out.push("define hidden void @blood_rt_task_switch(i64 %save, i64 %load) naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$switch_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
+    out.push("define hidden void @blood_rt_task_boot() naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$boot_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
+}
+
+/// One exchange of `width`-typed `cell` with the record word at byte `off`. `k` names the values.
+priv fn push_task_exchange(mut out: str, tag: str, k: u64, ty: str, cell: str, off: u64) {
+    let v = "${tag}$k"
+    out.push("  %c$v = getelementptr inbounds i8, ptr %ctx, i64 $off\n  %a$v = load $ty, ptr $cell, align 8\n  %b$v = load $ty, ptr %c$v, align 8\n  store $ty %b$v, ptr $cell, align 8\n  store $ty %a$v, ptr %c$v, align 8\n")
+}
+
+/// Exchanges every task-owned thread-local with the record at `%ctx`. Running it twice restores
+/// both sides, so resume uses the same code on the way in and on the way out.
+priv fn push_task_exchange_all(mut out: str, tag: str) {
+    let off = std.rt.TASK_CTX_SAVED
+    for i in 0u64..std.rt.TASK_TLS_WORDS.len() {
+        out.push("  %w$tag$i = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TASK_TLS_WORDS[i]}\n")
+        push_task_exchange(mut out, tag, i, "i64", "%w$tag$i", off)
+        off = off + 8u64
+    }
+    for j in 0u64..TASK_TLS_SYMS.len() {
+        push_task_exchange(mut out, "s$tag", j, TASK_TLS_SYMS[j].1, "%s$j", off)
+        off = off + 8u64
+    }
+}
+
+/// Defines the `blood_rt_task_*` symbols `std.rt`'s stackful tasks call.
+pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
+    if !tasks_switch_supported(mode, target) {
+        out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @blood_rt_task_resume(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\n")
+        return
+    }
+    push_task_switch_asm(mut out, target)
+    // The boot frame is what `blood_rt_task_switch` pops: every register zero but the two that
+    // `blood_rt_task_boot` reads and its own address as the return target. The x86-64 frame has a
+    // spare word so the stack is 16-byte aligned once that address is popped.
+    let x64 = target is .X86_64Linux
+    let frame: u64 = if x64 { 72u64 } else { 160u64 }
+    let (arg_at, entry_at, ret_at): (u64, u64, u64) = if x64 { (32u64, 24u64, 48u64) } else { (0u64, 8u64, 88u64) }
+    let tid_off = std.rt.TASK_CTX_SAVED + (std.rt.TASK_TLS_WORDS.len() + TASK_TLS_SYMS.len() - 1u64) * 8u64
+    out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  %cp = inttoptr i64 %ctx to ptr\n  %sp = sub i64 %top, $frame\n  %fp = inttoptr i64 %sp to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %fp, i8 0, i64 $frame, i1 false)\n  call void @llvm.memset.p0.i64(ptr align 8 %cp, i8 0, i64 ${std.rt.TASK_CTX_BYTES}, i1 false)\n  %arg = getelementptr inbounds i8, ptr %fp, i64 $arg_at\n  store i64 %ctx, ptr %arg, align 8\n  %ent = getelementptr inbounds i8, ptr %fp, i64 $entry_at\n  store i64 %body, ptr %ent, align 8\n  %ret = getelementptr inbounds i8, ptr %fp, i64 $ret_at\n  store ptr @blood_rt_task_boot, ptr %ret, align 8\n  store i64 %sp, ptr %cp, align 8\n  %tc = getelementptr inbounds i8, ptr %cp, i64 $tid_off\n  store i64 %tid, ptr %tc, align 8\n  ret i64 1\n}\n\n")
+    out.push("define ${link}void @blood_rt_task_resume(i64 %ctx_i) noinline #0 {\nentry:\n  %ctx = inttoptr i64 %ctx_i to ptr\n  %back = add i64 %ctx_i, ${std.rt.TASK_CTX_WORKER_SP}\n  %tls = ${tls_fresh_addr_call(target, "@__blood_rt_tls")}\n")
+    for j in 0u64..TASK_TLS_SYMS.len() { out.push("  %s$j = ${tls_fresh_addr_call(target, TASK_TLS_SYMS[j].0)}\n") }
+    push_task_exchange_all(mut out, "i")
+    out.push("  call void @blood_rt_task_switch(i64 %back, i64 %ctx_i)\n")
+    push_task_exchange_all(mut out, "o")
+    out.push("  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) noinline #0 {\nentry:\n  %back = add i64 %ctx, ${std.rt.TASK_CTX_WORKER_SP}\n  call void @blood_rt_task_switch(i64 %ctx, i64 %back)\n  ret void\n}\n\n")
+}

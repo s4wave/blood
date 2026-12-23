@@ -2091,6 +2091,8 @@ priv fn task_retire_published(move t: Task<(), NoError>) {
 priv enum NativeWait {
     Pool,
     Blocking,
+    /// Park the task, or the thread outside one ([[std.rt.task_wait]]).
+    Stack,
 }
 /// [[det_take_slot]] for native schedulers: only the owner waits, blocked in [[std.rt.pool_wait_place]]
 /// for `Pool` or parked via [[blocking_park_live_below]] for `Blocking`. Either runs jobs itself only
@@ -2111,6 +2113,7 @@ priv fn native_take_slot(frame: ScopeFrame, cap: u64, wait: NativeWait) {
         match wait {
             .Pool => std.rt.pool_wait_place(live_addr, cap),
             .Blocking => blocking_park_live_below(live_addr, cap),
+            .Stack => std.rt.task_wait(live_addr, 0u64, cap),
         }
         continue
     }
@@ -2208,6 +2211,78 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
         cancel_hub_retire_lockdep(frame.hub)
     }
     if tracked { std.rt.task_box_reap_tls() }
+}
+
+/// Tasks with stacks of their own, for programs with many tasks that mostly wait.
+///
+/// A task that waits in `std` (a channel, `Mutex`, `Semaphore`, `Latch`, `sleep`, a join or a scope's
+/// exit) leaves its worker thread to other tasks, so a hundred thousand can wait at once on
+/// [[Tasks.width]] threads. Each reserves [[std.rt.TASK_STACK_BYTES]] of address space and uses the
+/// pages it touches. A task may continue on a different thread after any wait; [[job_id]] and lock
+/// ownership follow the task.
+///
+/// A C call, a file or socket call and a long computation hold their worker, as in [[PoolTasks]],
+/// which suits short CPU-bound jobs better: starting one there switches no stack.
+///
+/// Runs as [[Tasks.Deterministic]] under the VM's fibers, and as [[PoolTasks]] where stacks cannot be
+/// switched (Windows, x86-64 macOS, WebAssembly, and library or host images).
+pub layer StackTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) {
+        if std.rt.fibers_active() { det_scope_exit(frame) }
+        else if std.rt.task_sched_ready() { stack_scope_exit(frame) }
+        else { pool_scope_exit(frame) }
+    }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        if std.rt.fibers_active() { det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job)) }
+        else if std.rt.task_sched_ready() { det_task_done(pool_task_cancel_key(frame), stack_fork_id(frame, job)) }
+        else { det_task_done(pool_task_cancel_key(frame), pool_fork_id(frame, job)) }
+    }
+    fn join(task_id: u64, cell: TaskCell) {
+        if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
+    }
+    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Stack) } }
+    fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 {
+        if std.rt.fibers_active() { return det_yield(frame) }
+        if std.rt.task_sched_ready() { std.rt.task_yield() } else { std.rt.pool_yield_now() }
+        det_yield_rng(frame)
+    }
+    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } } }
+    fn carrier_limit() -> u64 {
+        if std.rt.fibers_active() { std.rt.POOL_SLOTS }
+        else if std.rt.task_sched_ready() { POOL_LIVE_COUNT }
+        else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } }
+    }
+}
+
+priv fn stack_memory_check(ok: bool) requires ok {}
+
+/// A stackful fork's id is its scope's live address, as [[pool_fork_id]]'s is. Traps when the host
+/// has no memory for a stack: running the job on its producer instead could deadlock both.
+priv fn stack_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
+    let live_addr = cell_addr(frame.live)
+    task_box_check((live_addr & std.rt.TASK_ID_SCHED_MASK) == 0u64)
+    let (code, env, pay) = job_parts(job)
+    let cap: u64 = frame.max_concurrency ?? 0u64
+    if cap > 0u64 { native_take_slot(frame, cap, .Stack) } else { let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel) }
+    stack_memory_check(std.rt.task_spawn(live_addr, code, env, pay))
+    live_addr | std.rt.TASK_ID_SCHED_STACK
+}
+
+/// [[pool_scope_exit]] for stackful tasks: cancel, wait until no child is live, retire the hub.
+priv fn stack_scope_exit(frame: ScopeFrame) {
+    det_owner_check(task_tid() == frame.owner)
+    if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
+    if frame.on_exit is .Cancel {
+        cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+        native_cancel_hub_fire_at(cancel_hub_slot_addr(frame.hub))
+    }
+    std.rt.task_wait(cell_addr(frame.live), 0u64, 1u64)
+    std.rt.retire_cancel_hub(frame.hub)
 }
 
 /// Internal off-pool blocking OS-thread scheduler layer (sealed to `std`/`compiler` via `std.rt.*`,

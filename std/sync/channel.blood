@@ -798,10 +798,11 @@ priv fn chan_spin_until_changed(seq_a: u64, seq: u32) -> bool {
 /// oversubscribed (`pool_p_held_relaxed > eff`), or Clotmon-suppressed (`POOL_SPIN_SUPPRESS_OFF != 0`)
 /// pools and WASM; does not call `pool_page` or any syscall so VM fiber purity is preserved).
 /// Treats uninitialized `ROOT_POOL_CPUS == 0` conservatively as unknown (no spin) unless a running
-/// pool page reports effective target `> 1` (mirroring `pool_target_on`).
+/// pool page reports effective target `> 1` (mirroring `pool_target_on`). A stackful task never
+/// spins: the peer it waits for may need the very worker it would hold.
 @inline
 priv fn chan_can_spin() -> bool {
-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
+    if std.perf.steps() != 0 || std.os.target_os() == 3 || std.rt.task_current() != 0 { return false }
     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
     if cpus == 1 { return false }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);

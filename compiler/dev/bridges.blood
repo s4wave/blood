@@ -101,6 +101,14 @@ priv fn storage_bridge(mut b: Bridges, sym: str, tls: bool) fails { BackendFault
     b.ir.push("}\n\n")
 }
 
+/// `current_tid()` for the native emitter, which uses this answer as the id itself: the running
+/// stackful task's id, or the word's own address when the thread runs none.
+priv fn tid_bridge(mut b: Bridges, sym: str) fails { BackendFault } {
+    let name = "${rt_bridge_name(sym)?}_address"
+    export_bridge(mut b, name)?
+    b.ir.push("define ptr @$name() nounwind {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n  %w = load ptr, ptr %p, align 8\n  %z = icmp eq ptr %w, null\n  %v = select i1 %z, ptr %p, ptr %w\n  ret ptr %v\n}\n\n")
+}
+
 /// The C hooks and storage addresses every development provider exports, in either
 /// mode. No image, startup or Darwin state: those belong to the target's publisher.
 pub fn runtime_support(mode: compiler.RtMode, target: compiler.LlvmTarget) -> Bridges fails { BackendFault } {
@@ -122,7 +130,11 @@ pub fn runtime_support(mode: compiler.RtMode, target: compiler.LlvmTarget) -> Br
     for kind in [compiler.RtSingleton.Root, compiler.RtSingleton.Tls, compiler.RtSingleton.Tid] {
         let row = compiler.rt_singleton(kind)
         b.ir.push(compiler.rt_cell_global_for(mode, target, kind))
-        storage_bridge(mut b, row.sym, row.tls)?
+        if kind is .Tid && compiler.tasks_switch_supported(mode, target) {
+            tid_bridge(mut b, row.sym)?
+        } else {
+            storage_bridge(mut b, row.sym, row.tls)?
+        }
     }
     b
 }

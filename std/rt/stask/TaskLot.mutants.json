@@ -1,0 +1,60 @@
+[
+  {
+    "name": "park the task while its stack is still in use",
+    "replace": [
+      [
+        "onStack' = onStack \\ {t}",
+        "onStack' = onStack"
+      ]
+    ],
+    "expect": "OneStack"
+  },
+  {
+    "name": "link without checking the word again under the lock",
+    "replace": [
+      [
+        "IF word # expect[t] THEN \"back\"",
+        "IF FALSE THEN \"back\""
+      ]
+    ],
+    "expect": "deadlock"
+  },
+  {
+    "name": "count the waiter after the word is checked",
+    "replace": [
+      [
+        "count' = count + 1\n",
+        "UNCHANGED count\n"
+      ],
+      [
+        "/\\ UNCHANGED count\n  /\\ heap'",
+        "/\\ count' = count + 1\n  /\\ heap'"
+      ],
+      [
+        "  /\\ count' = count - 1\n  /\\ lock'",
+        "  /\\ UNCHANGED count\n  /\\ lock'"
+      ]
+    ],
+    "expect": "deadlock"
+  },
+  {
+    "name": "wake a task the timer already took",
+    "replace": [
+      [
+        "IF firing = t THEN runs",
+        "IF FALSE THEN runs"
+      ]
+    ],
+    "expect": "WokenOnce"
+  },
+  {
+    "name": "the timer drops a task the waker unlinked",
+    "replace": [
+      [
+        "/\\ runs' = [runs EXCEPT ![firing] = @ + 1]",
+        "/\\ runs' = IF firing \\in linked THEN [runs EXCEPT ![firing] = @ + 1] ELSE runs"
+      ]
+    ],
+    "expect": "deadlock"
+  }
+]
