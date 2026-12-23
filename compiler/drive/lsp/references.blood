@@ -1,0 +1,152 @@
+/// References share the atomic K2 index with hover and definition. A local identity
+/// is a presentation slot within one definition, never the spelling or binder level.
+namespace blood.drive;
+
+@derive(Copy, Eq)
+priv struct LspSymbol {
+    priv row: u64
+    priv local: Option<u32> = .None
+}
+
+@derive(Copy)
+priv struct LspOccurrence {
+    priv symbol: LspSymbol
+    priv span: blood.lsp.ByteSpan
+    priv declaration: bool = false
+    priv expr: Option<u32> = .None
+}
+
+priv fn lsp_token_at(tokens: Vec<blood.LexToken>, offset: u64) -> u64 {
+    let lo = 0u64
+    let hi = tokens.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tokens[mid].span.lo.to_u64() < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Narrow the expression's source span to its head. A method's receiver can
+/// itself be a call, so use the last matching member before the argument list
+/// at the outer call depth.
+priv fn lsp_head_span(tokens: Vec<blood.LexToken>, base: u64, lo: u64, hi: u64, label: str, dot: bool) -> Option<blood.lsp.ByteSpan> {
+    let i = lsp_token_at(tokens, lo)
+    let found: Option<blood.lsp.ByteSpan> = .None
+    let depth = 0u64
+    while i < tokens.len() && tokens[i].span.lo.to_u64() < hi {
+        let t = tokens[i]
+        if depth == 0 && t.text == label {
+            let span = blood.lsp.ByteSpan.new(base + t.span.lo.to_u64(), base + t.span.hi.to_u64())
+            if !dot { return .Some(span) }
+            found = .Some(span)
+        }
+        if t.text == "(" || t.text == "{" || t.text == "[" {
+            if !dot { break }
+            depth += 1
+        } else if t.text == ")" || t.text == "}" || t.text == "]" {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn lsp_occurrences(
+    read: K2Read, i: u64, row: u64, row_to_out: Map<u64, u64>, kept: Vec<u64>,
+    targets: Map<u32, u64>, base: u64, selection: blood.lsp.ByteSpan,
+) -> Vec<LspOccurrence> {
+    let d = read.defs[i]
+    let out: Vec<LspOccurrence> = []
+    if selection.len() == defs_last_segment(d.name.label).len() {
+        out.push(LspOccurrence { symbol: LspSymbol { row }, span: selection, declaration: true })
+    }
+    let src = k2_def_source(read, d)
+    let skip = d.prefix.to_u64()
+    if skip > src.len() || !src.is_char_boundary(skip) { return out }
+    let item = src[skip..src.len()]
+    let tokens = blood.parse_lex(item) ?? return out
+    let locals = blood.scoped_pres_locals(d.def, 512, (d.def.exprs.len() + d.def.pats.len()) * 16 + 16384)
+    let dots = Set.new<u32>()
+    for site in d.dot_sites { let _ = dots.insert(site.expr) }
+    for e in 0..d.spans.len() {
+        if e >= d.def.exprs.len() { break }
+        let es = d.spans[e]
+        let lo = es.rel_lo.to_u64()
+        let hi = lo + es.len.to_u64()
+        if hi <= lo || hi > item.len() { continue }
+        if targets.get_cloned(e.to_u32()) is .Some(to) {
+            let label = defs_last_segment(read.defs[kept[to]].name.label)
+            if lsp_head_span(tokens, base, lo, hi, label, dots.contains(e.to_u32())) is .Some(span) {
+                out.push(LspOccurrence { symbol: LspSymbol { row: to }, span })
+            }
+        } else if locals is .Some(table) && table.expr_at(e) is .Some(slot) && slot.to_u64() < d.sidecar.locals.len() {
+            let label = d.sidecar.locals[slot.to_u64()]
+            if label == "_" || label == "" { continue }
+            let declaration = d.def.exprs[e] is .Let
+            if !declaration && !(d.def.exprs[e] is .Param || d.def.exprs[e] is .Local) { continue }
+            if lsp_head_span(tokens, base, lo, hi, label, false) is .Some(span) {
+                out.push(LspOccurrence { symbol: LspSymbol { row, local: .Some(slot) }, span, declaration, expr: .Some(e.to_u32()) })
+            }
+        }
+    }
+
+    // Parameter and type syntax has no expression id. Restrict type paths to
+    // resolved named slots of this definition, rejecting ambiguous short names.
+    let tree = blood.parse(src) ?? return out
+    for decl in tree.items {
+        if decl.kind is .Fn { params, .. } {
+            for p in 0..params.len() {
+                let param = params[p]
+                if param.span.lo.to_u64() < skip || param.name == "_" { continue }
+                if lsp_head_span(tokens, base, param.span.lo.to_u64() - skip, param.span.hi.to_u64() - skip, param.name, false) is .Some(span) {
+                    out.push(LspOccurrence { symbol: LspSymbol { row, local: .Some(p.to_u32()) }, span, declaration: true })
+                }
+            }
+        }
+    }
+    for ty in tree.types {
+        let .Path { name, .. } = ty.kind else { continue }
+        if ty.span.lo.to_u64() < skip { continue }
+        let target: Option<u64> = .None
+        for node in d.def.types {
+            let .Named { def, .. } = node else { continue }
+            let id = k2_slot_id(d, def) ?? continue
+            let ri = read.by_id.get_cloned(id) ?? continue
+            let to = row_to_out.get_cloned(ri) ?? continue
+            if read.defs[ri].display != name && read.defs[ri].name.label != name { continue }
+            if target is .Some(prev) && prev != to { target = .None; break }
+            target = .Some(to)
+        }
+        if target is .Some(to) && lsp_head_span(tokens, base, ty.span.lo.to_u64() - skip, ty.span.hi.to_u64() - skip, defs_last_segment(name), false) is .Some(span) {
+            out.push(LspOccurrence { symbol: LspSymbol { row: to }, span })
+        }
+    }
+    out
+}
+
+priv fn lsp_references(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64, include_declaration: bool) -> Vec<blood.lsp.Location> needs { std.sys.Fs } {
+    // Never mix a failed overlay refresh with ranges from an older revision.
+    if !be.current_index { return [] }
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return []
+    if snap.text != doc.text { return [] }
+    let hit = snap.lookup(off) ?? return []
+    let symbol = for occ in be.defs[hit.def_index].uses {
+        if occ.span.touches(off) { break Option<LspSymbol>.Some(occ.symbol) }
+    } else { Option<LspSymbol>.None } ?? return []
+    let out: Vec<blood.lsp.Location> = []
+    let seen = Set.new<str>()
+    let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+    for d in be.defs {
+        if symbol.local is .Some(_) && d.def_index != symbol.row { continue }
+        for occ in d.uses {
+            if occ.symbol != symbol || (occ.declaration && !include_declaration) { continue }
+            if !seen.insert("${d.path}:${occ.span.lo}") { continue }
+            let uri = lsp_uri_for_rel(be, be.uri_by_rel, d.path) ?? continue
+            let (text, idx) = lsp_read_file_text(be, be.uri_by_rel, d.path, mut cache, false) ?? continue
+            if occ.span.hi > text.len() { continue }
+            out.push(blood.lsp.Location { uri, range: occ.span.to_range(idx, text, be.encoding) })
+        }
+    }
+    out
+}
