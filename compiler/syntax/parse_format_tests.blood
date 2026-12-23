@@ -1,0 +1,82 @@
+namespace blood
+
+/// Formatting `src` gives `want`, and formatting that changes nothing.
+priv fn formats(src: str, want: str) -> bool fails { Rejected } {
+    let got = format_source(src)?
+    assert got == want
+    got == want && format_edits(got)?.is_empty()
+}
+
+test "format: spacing around tokens" {
+    assert formats("namespace a\nfn f( x :u64,y:Vec<u8> )->u64{x+y .len()*2}\n", "namespace a\nfn f(x: u64, y: Vec<u8>) -> u64 { x + y .len() * 2 }\n")?
+    assert formats("namespace a\nfn f(x: i64) -> i64 {\nlet y=-x\n y+=  1\n if !  (y==- 1) {return -1}\n [ 1,2 , 3 ][0]\n}\n",
+        "namespace a\nfn f(x: i64) -> i64 {\n    let y = -x\n    y += 1\n    if !(y == -1) { return -1 }\n    [1, 2, 3][0]\n}\n")?
+}
+
+test "format: blocks, continued lines and clauses" {
+    let src = "namespace a\npub fn run(\nx: u64,\ny: u64,\n) -> u64\nneeds { std.sys.Fs }\nfails { Bad } {\nlet z = xs\n.map({ a =>\na + 1\n})\n.len()\nif x > 1 &&\ny > 2 {\nreturn z\n} else if y > 1\n&& x > 2 {\nz\n}\nmatch z {\n.None => 1\n.Some(v)\n| .Other(v) => {\nv\n}\n}\n}\nfn g<\nT: Eq,\nU: Show,\n>(t: T) -> bool {\nt ==\nt\n}\n"
+    let want = "namespace a\npub fn run(\n    x: u64,\n    y: u64,\n) -> u64\n    needs { std.sys.Fs }\n    fails { Bad } {\n    let z = xs\n        .map({ a =>\n            a + 1\n        })\n        .len()\n    if x > 1 &&\n        y > 2 {\n        return z\n    } else if y > 1\n        && x > 2 {\n        z\n    }\n    match z {\n        .None => 1\n        .Some(v)\n        | .Other(v) => {\n            v\n        }\n    }\n}\nfn g<\n    T: Eq,\n    U: Show,\n>(t: T) -> bool {\n    t ==\n        t\n}\n"
+    assert formats(src, want)?
+}
+
+test "format: else and catch line up with their statement, or step in from a binding" {
+    let src = "namespace a\nfn f(x: u64) -> u64 {\nif x > 1 { return 1 }\n    else if x > 2 { return 2 }\nlet y = if x > 1 { 1 }\nelse if x > 2 { 2 }\nelse { 3 }\nlet z = if x > 1 {\n1\n}\n  else {\n2\n}\nfor i in 0 ..=9 { () }\ny + z\n}\n"
+    let want = "namespace a\nfn f(x: u64) -> u64 {\n    if x > 1 { return 1 }\n    else if x > 2 { return 2 }\n    let y = if x > 1 { 1 }\n        else if x > 2 { 2 }\n        else { 3 }\n    let z = if x > 1 {\n        1\n    }\n    else {\n        2\n    }\n    for i in 0 ..=9 { () }\n    y + z\n}\n"
+    assert formats(src, want)?
+    assert formats("\n\nnamespace a\n", "namespace a\n")?
+}
+
+test "format: a type parameter list that does not close on its own line is no block" {
+    assert formats("namespace a\nfn g<\nT: Eq, U: Vec<u8>>(t: T) {\n()\n}\nfn h() {\n()\n}\n", "namespace a\nfn g<\nT: Eq, U: Vec<u8>>(t: T) {\n    ()\n}\nfn h() {\n    ()\n}\n")?
+    assert formats("#!\n\n\nnamespace a\n", "#!\n\nnamespace a\n")?
+}
+
+test "format: comments, blank lines and strings stay" {
+    let src = "#!/usr/bin/env blood\n// top\n\n\n\nnamespace a\n/// Doc.\nfn f() {\n\n// own line\nlet a = 1   // gutter\nlet b = 2// close\n\n\nlet c = \"\"\"\n  kept\n      as is\n  \"\"\"\n// last\n\n}\n\n\n"
+    let want = "#!/usr/bin/env blood\n// top\n\nnamespace a\n/// Doc.\nfn f() {\n    // own line\n    let a = 1   // gutter\n    let b = 2 // close\n\n    let c = \"\"\"\n  kept\n      as is\n  \"\"\"\n    // last\n}\n"
+    assert formats(src, want)?
+    assert formats("namespace a\r\nfn f() {\r\n  ()  \r\n}", "namespace a\nfn f() {\n    ()\n}\n")?
+}
+
+test "format: a file that does not parse is refused" {
+    assert try { let _ = format_source("namespace a\nfn f( {\n")?; false } catch { Rejected { .. } => true }
+}
+
+/// Format a sixteenth of the repository and count the files the formatter refuses or lays out
+/// differently the second time.
+priv fn format_repo_misses(shard: u64) -> u64 needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let root = parse_repo_root()
+    let paths = parse_repo_files(root)?
+    let misses: u64 = 0
+    for i in 0..paths.len() {
+        if i % 16 != shard { continue }
+        let bytes = std.bytes.Bytes.new()
+        std.os.read_file(std.path.join(root, paths[i]), mut bytes)?
+        let src = parse_repo_text(bytes) ?? continue
+        let why = try {
+            let once = format_source(src)?
+            let again = format_edits(once)?
+            if again.is_empty() { continue }
+            "line ${parse_repo_line(once, again[0].lo.to_u32())} moves the second time"
+        } catch { Rejected { diags } => parse_repo_msg(diags[0]) }
+        std.os.eprint("format_repo miss: ${paths[i]}: $why\n")?
+        misses += 1
+    }
+    misses
+}
+
+test "format_repo 1/4: the formatter settles every sixteenth file of the tree" {
+    assert provide { std.os.Libc, std.sys.SystemEnv } { format_repo_misses(0)? } == 0
+}
+
+test "format_repo 2/4: the formatter settles a second sixteenth of the tree" {
+    assert provide { std.os.Libc, std.sys.SystemEnv } { format_repo_misses(1)? } == 0
+}
+
+test "format_repo 3/4: the formatter settles a third sixteenth of the tree" {
+    assert provide { std.os.Libc, std.sys.SystemEnv } { format_repo_misses(2)? } == 0
+}
+
+test "format_repo 4/4: the formatter settles a fourth sixteenth of the tree" {
+    assert provide { std.os.Libc, std.sys.SystemEnv } { format_repo_misses(3)? } == 0
+}
