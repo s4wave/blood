@@ -12,7 +12,7 @@ pub const DRIVE_DEFAULT_BRANCH: str = "main"
 /// Every subcommand verb recognized by the new driver.
 @derive(Copy)
 pub enum CommandVerb {
-    New, Load, Check, Lint, Test, Bench, Show, Build, Run, Profile, Pkg, Cache,
+    New, Load, Check, Lint, Fmt, Test, Bench, Show, Build, Run, Profile, Pkg, Cache,
     Toolchain, Update, Daemon, Lsp, Map, Guide, Rewrite,
 }
 
@@ -69,7 +69,7 @@ pub struct VerbSpec {
     accepts_frozen: bool = true
 }
 
-pub const VERB_SPECS: [VerbSpec; 19] = [
+pub const VERB_SPECS: [VerbSpec; 20] = [
     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run]", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
@@ -80,6 +80,7 @@ pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: CommandVerb.Load, verb: "load", args_help: "[--stage-only] DIR", flags: "--stage-only", store_policy: StorePolicy.ReadOnly, stage: blood.drive_core.ProfileStage.Stage, identity: true },
     VerbSpec { kind: CommandVerb.Check, verb: "check", args_help: "[PATH|SYM...]", flags: "", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Lint, verb: "lint", args_help: "[--fix [--dry-run]] [--dead [--entry NAME]...] [NAME|FILE...]", flags: "--fix --dry-run --dead --entry=+", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
+    VerbSpec { kind: CommandVerb.Fmt, verb: "fmt", args_help: "[--check] [PATH...]", flags: "--check", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace TEST|TOKEN] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] | --expanded] [--all] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
@@ -143,6 +144,8 @@ pub enum Command {
     Check { names: Vec<str> }
     /// `fix`: apply the machine-applicable findings as one checked rewrite (`blood lint --fix`).
     Lint { targets: Vec<str>, fix: Option<Apply>, dead: bool = false, entries: Vec<str> = [] }
+    /// `blood fmt`: lay out source files in place, or with `--check` list those it would change.
+    Fmt { paths: Vec<str>, check: bool = false }
     Test { req: TestRequest }
     Bench { req: BenchRequest }
     /// `mode` selects full source, one-line signature headers (`--sig`), or `@derive` expansions (`--expanded`).
@@ -500,6 +503,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
             }
             Command.Lint { targets: split.positionals.clone(), fix: fix_of(verb, split)?, dead, entries }
         }
+        CommandVerb.Fmt => Command.Fmt { paths: split.positionals.clone(), check: split.switches.contains("--check") }
         CommandVerb.Test => Command.Test { req: test_request(verb, split)? }
         CommandVerb.Bench => Command.Bench { req: bench_request(verb, split)? }
         CommandVerb.Show => {
@@ -1184,13 +1188,14 @@ pub struct EverydayVerb {
     blurb: str
 }
 
-pub const EVERYDAY_VERBS: [EverydayVerb; 12] = [
+pub const EVERYDAY_VERBS: [EverydayVerb; 13] = [
     EverydayVerb { verb: "new", blurb: "create a package, library, or workspace (--lib, --workspace)" },
     EverydayVerb { verb: "check", blurb: "typecheck & ownership" },
     EverydayVerb { verb: "test", blurb: "run tests (-k, --list, --release, --guard, --asan/--tsan/--ubsan, --seed, --fuzz, --replay)" },
     EverydayVerb { verb: "build", blurb: "compile binary, shared lib, wasm, or IR (-o, --dev, --opt, --lto, --pgo, --asan/--tsan/--ubsan)" },
     EverydayVerb { verb: "run", blurb: "build and run an entry or .blood script (--release, -- ARGS...)" },
     EverydayVerb { verb: "lint", blurb: "soundness, style & dead-code lints (--fix)" },
+    EverydayVerb { verb: "fmt", blurb: "lay out source files in place (--check)" },
     EverydayVerb { verb: "map", blurb: "workspace tree, module deps & outline (many PATH|GLOB)" },
     EverydayVerb { verb: "show", blurb: "inspect symbols in one call: source, --sig, --callers" },
     EverydayVerb { verb: "profile", blurb: "1-screen runtime + compiler performance diagnosis" },
@@ -1207,7 +1212,7 @@ pub struct HelpGroup {
 }
 
 pub const HELP_GROUPS: [HelpGroup; 3] = [
-    HelpGroup { title: "Everyday", verbs: "check test build run lint map show profile bench" },
+    HelpGroup { title: "Everyday", verbs: "check test build run lint fmt map show profile bench" },
     HelpGroup {
         title: "Project & Packages",
         verbs: "new load pkg cache toolchain update daemon lsp rewrite",
@@ -1434,7 +1439,6 @@ priv fn unknown_verb_hint(word: str) -> Option<str> {
         "add" => Option<str>.Some("did you mean 'blood pkg add'?")
         "init" => Option<str>.Some("did you mean 'blood new'?")
         "doc" => Option<str>.Some("did you mean 'blood show --docs'?")
-        "fmt" => Option<str>.Some("formatting is not implemented yet")
         "publish" => Option<str>.Some("Blood has no central registry; push a Git repo and tag it (e.g. git tag v0.1.0 && git push --tags)")
         "migrate" => .Some("did you mean 'blood rewrite (--to VERSION | --pass NAME | RULES.blood)'?")
         "upgrade" => .Some("did you mean 'blood update' (update the compiler) or 'blood rewrite --to VERSION' (migrate a workspace)?")
@@ -1893,6 +1897,7 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
         | CommandVerb.Load
         | CommandVerb.Check
         | CommandVerb.Lint
+        | CommandVerb.Fmt
         | CommandVerb.Bench
         | CommandVerb.Show
         | CommandVerb.Build

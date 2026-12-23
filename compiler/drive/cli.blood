@@ -119,7 +119,7 @@ priv fn command_store_policy(inv: CliInvocation) -> StorePolicy {
     }
 }
 
-/// Run a `StorePolicy.NoStore` verb (`new`, `run`, `rewrite`, `pkg`, `cache`, `guide`,
+/// Run a `StorePolicy.NoStore` verb (`new`, `run`, `rewrite`, `fmt`, `pkg`, `cache`, `guide`,
 /// `build --std-store`), before the CLI opens the default `--db` store.
 priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut tel: blood.diag.CallTelemetry) -> blood.diag.Rendered needs { std.os.Libc } {
     match inv.cmd {
@@ -153,6 +153,7 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
             let db = if inv.db_explicit { inv.db.clone() } else { "" }
             blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, db_from_env: inv.db_explicit && !inv.db_from_flag, slot: inv.slot.clone(), branch: inv.branch.clone(), identity: id }) }
         }
+        Command.Fmt { paths, check } => exec_fmt(paths, check || inv.frozen, inv.format)
         Command.Guide { topic } => exec_guide(topic, inv.format)
         Command.BuildStdStore { dir } => {
             // The V1 `SegStore` std build is retired: only the K2 std pack is built.

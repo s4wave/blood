@@ -1,0 +1,41 @@
+namespace blood.drive
+
+priv fn fmt_text(path: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    std.os.read_file(path, mut bytes)?
+    bytes.to_str()?
+}
+
+priv fn fmt_put(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file(path, std.bytes.of_str(text), .RenameOnly)?
+}
+
+test "blood fmt: lays out a tree, reports what does not parse, and leaves manifests alone" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood-fmt")?
+        defer { std.os.remove_all(dir) ?? () }
+        let loose = "namespace a\nfn f() {\n  1\n}\n"
+        let tidy = "namespace a\nfn f() {\n    1\n}\n"
+        let broken = "namespace a\nfn f( {\n  1\n"
+        let manifest = "Package {name: \"a\"}\n"
+        fmt_put("$dir/a.blood", loose)?
+        fmt_put("$dir/b.blood", broken)?
+        fmt_put("$dir/package.blood", manifest)?
+
+        // `--check` names the file and writes nothing.
+        let seen = exec_fmt(["$dir/a.blood"], true, .Compact)
+        assert seen.code == 1 && seen.text.contains("would format $dir/a.blood")
+        assert fmt_text("$dir/a.blood")? == loose
+
+        // One broken file fails the run and does not stop the others.
+        let run = exec_fmt([dir.clone()], false, .Compact)
+        assert run.code == 1 && run.text.contains("$dir/b.blood:")
+        assert fmt_text("$dir/a.blood")? == tidy
+        assert fmt_text("$dir/b.blood")? == broken
+        assert fmt_text("$dir/package.blood")? == manifest
+
+        let again = exec_fmt(["$dir/a.blood"], true, .Compact)
+        assert again.code == 0 && again.text.contains("1 unchanged")
+        assert exec_fmt(["$dir/none.blood"], false, .Compact).code == 1
+    }
+}

@@ -1,0 +1,320 @@
+namespace blood
+
+/// One replacement `blood fmt` makes: the bytes `lo..hi` of the source become `text`.
+pub struct FormatEdit { pub lo: u64, pub hi: u64, pub text: str }
+
+/// Columns one block level or one continued line adds.
+priv const FORMAT_STEP: u64 = 4
+
+/// An open bracket, or the `<` of type parameters written one to a line, and what the lines inside
+/// it are laid out against.
+priv struct FormatBlock {
+    /// Column of the closing bracket when it starts a line.
+    base: u64 = 0
+    /// Column of a line inside.
+    inner: u64 = 0
+    /// Line the bracket opened on, counting only breaks between tokens.
+    line: u64 = 0
+    /// Whether the statement being read inside starts with `if`, `while`, `for` or `match`, whose
+    /// body lines up with the statement even when its condition runs over several lines.
+    header: bool = false
+    /// Whether that statement starts with `if` or `try`, so an `else` or `catch` that starts a line
+    /// lines up with it.
+    chain: bool = false
+    /// Whether that statement has passed an `=` or `=>`, after which `|` is arithmetic. Before one it
+    /// separates patterns, and those line up.
+    bound: bool = false
+    /// Whether the bracket is a `<`.
+    angle: bool = false
+}
+
+/// How a line continues the one before it.
+@derive(Copy)
+priv enum FormatContinues { No, Clause, Operator }
+
+/// What stands to the left of an operator, which says whether it is binary or a prefix.
+@derive(Copy)
+priv enum FormatLeft { Operand, Prefix, Unknown }
+
+priv struct FormatLayout {
+    toks: Vec<LexToken>
+    blocks: Vec<FormatBlock> = [FormatBlock {}]
+    line: u64 = 0
+    /// Column a bracket opened on this line measures from.
+    base: u64 = 0
+    /// Whether this line starts with a closing bracket.
+    closing: bool = false
+    /// Whether the last token opened a block.
+    opened: bool = false
+}
+
+/// The edits that lay `src` out in the standard form. They cover only the space between tokens, so
+/// every token, comment, string and line break stays; runs of blank lines become one. Fails when
+/// `src` does not parse.
+///
+/// Work is one lex and parse of the source and one of the result, linear in its length.
+pub fn format_edits(src: str) -> Vec<FormatEdit> fails { Rejected } {
+    let _ = parse(src)?
+    let toks = parse_lex(src)?
+    let edits = format_gaps(src, toks)
+    if edits.is_empty() { return edits }
+    // The layout rules never join, split or reorder tokens. Refuse to write anything if one did.
+    let after = try { parse_lex(format_apply(src, edits))? } catch { Rejected { .. } => [] }
+    let same = after.len() == toks.len() && for i in 0..toks.len() {
+        if toks[i].kind is .End { break after[i].kind is .End }
+        // Only the first token may lose the break before it, with the blank lines that open a file.
+        if after[i].text != toks[i].text || (i > 0 && after[i].newline != toks[i].newline) { break false }
+    } else { true }
+    if !same { fail parse_gap(0, "formatting would change what this file says") }
+    let _ = parse(format_apply(src, edits))?
+    edits
+}
+
+/// `src` in the standard form.
+pub fn format_source(src: str) -> str fails { Rejected } { format_apply(src, format_edits(src)?) }
+
+priv fn format_apply(src: str, edits: [FormatEdit]) -> str {
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(src[at..e.lo])
+        out.push(e.text)
+        at = e.hi
+    }
+    out.push(src[at..src.len()])
+    out
+}
+
+priv fn format_gaps(src: str, toks: Vec<LexToken>) -> Vec<FormatEdit> {
+    let f = FormatLayout { toks: toks.clone() }
+    let edits: Vec<FormatEdit> = []
+    // A byte order mark and a `#!` line come before the first token and stay as they are.
+    let at = lex_script_start(src)
+    let headed = at > 0 && src.byte(at - 1) != 0xbfu8
+    for i in 0..toks.len() {
+        let lo = toks[i].span.lo.to_u64()
+        let gap = src[at..lo].clone()
+        let text = format_gap(mut f, gap, i, headed)
+        if text != gap { edits.push(FormatEdit { lo: at, hi: lo, text }) }
+        format_track(mut f, i)
+        at = toks[i].span.hi.to_u64()
+    }
+    edits
+}
+
+/// Lay out the space before token `i`, with the comments it holds.
+priv fn format_gap(mut f: FormatLayout, gap: str, i: u64, headed: bool) -> str {
+    let lines = gap.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let last = lines.len() - 1
+    let started = i > 0 || headed
+    let at_end = f.toks[i].kind is .End
+    if last == 0 && started && !at_end { return format_space(f, i, gap != "") }
+    let out = ""
+    if started {
+        // Keep the gutter in front of a comment that shares its line with code: it may line up with
+        // the comments around it.
+        let first = std.text.trim_end(lines[0])
+        if first != "" {
+            if !first.starts_with(" ") && !first.starts_with("\t") { out.push(" ") }
+            out.push(first)
+        }
+    }
+    let opens = i > 0 && f.opened
+    let closes = format_closes_block(f, i)
+    let column = if at_end { 0 } else { format_start_line(mut f, i) }
+    let beside = if closes { f.blocks[f.blocks.len() - 1].inner } else { column }
+    let blank = false
+    let wrote = started
+    let fresh = true
+    for k in (if started { 1u64 } else { 0 })..lines.len() {
+        let text = std.text.trim(lines[k])
+        let comment = text != ""
+        if !comment && k < last { blank = true; continue }
+        if !comment && at_end { break }
+        // One blank line at most, and none against a bracket.
+        if blank && wrote && !(opens && fresh) && (comment || !closes) { out.push("\n") }
+        if wrote { out.push("\n") }
+        out.push(" ".repeat(if comment { beside } else { column }))
+        out.push(text)
+        blank = false
+        wrote = true
+        fresh = false
+    }
+    if at_end && wrote { out.push("\n") }
+    out
+}
+
+/// Begin a line at token `i` and say which column it starts in.
+priv fn format_start_line(mut f: FormatLayout, i: u64) -> u64 {
+    let top = f.blocks.len() - 1
+    if format_closes_block(f, i) {
+        f.line += 1
+        f.closing = true
+        f.base = f.blocks[top].base
+        return f.base
+    }
+    let continues = format_continues(f, i)
+    let branch = format_branch(f.toks[i].kind)
+    f.line += 1
+    f.closing = false
+    if continues is .No {
+        f.blocks[top].header = format_header_at(f.toks, i)
+        f.blocks[top].bound = false
+        if !branch { f.blocks[top].chain = f.toks[i].kind is .Keyword { k: .If } | .ExprHead { k: .Try } }
+        f.base = f.blocks[top].inner
+        return f.base
+    }
+    let column = f.blocks[top].inner + FORMAT_STEP
+    // A body opened after a signature clause or a long condition belongs to the whole statement.
+    if !(continues is .Clause) && !f.blocks[top].header { f.base = column }
+    column
+}
+
+/// Read token `i` into the open brackets.
+priv fn format_track(mut f: FormatLayout, i: u64) {
+    let kind = f.toks[i].kind
+    if kind is .Punct { p: .Assign | .FatArrow } { f.blocks[f.blocks.len() - 1].bound = true }
+    f.opened = format_opens(f, i)
+    if f.opened {
+        f.blocks.push(FormatBlock { base: f.base, inner: f.base + FORMAT_STEP, line: f.line, angle: kind is .Punct { p: .Lt } })
+    } else if format_closes_block(f, i) && f.blocks.len() > 1 {
+        let closed = f.blocks.pop() ?? return
+        // What follows the last line of a long bracket belongs to the line that opened it.
+        if closed.line != f.line { f.base = closed.base }
+        let top = f.blocks.len() - 1
+        if i + 1 < f.toks.len() && kind is .Punct { p: .RBrace } && format_header_at(f.toks, i + 1) && !f.toks[i + 1].newline {
+            f.blocks[top].header = true
+        }
+    }
+}
+
+/// Whether the statement at `i` has a condition: `if`, `else if`, `while`, `for` or `match`.
+priv fn format_header_at(toks: Vec<LexToken>, i: u64) -> bool {
+    let at = if toks[i].kind is .Keyword { k: .Else } && i + 1 < toks.len() { i + 1 } else { i }
+    toks[at].kind is .Keyword { k: .If | .While | .For | .Match }
+}
+
+priv fn format_continues(f: FormatLayout, i: u64) -> FormatContinues {
+    let block = f.blocks[f.blocks.len() - 1]
+    // The first line in a bracket, and one after a line that began outside it, continue nothing.
+    if i == 0 || (f.blocks.len() > 1 && block.line == f.line) { return .No }
+    let tok = f.toks[i]
+    if tok.kind is .End { return .No }
+    if format_branch(tok.kind) { return if block.chain || f.closing { .No } else { .Operator } }
+    let next = f.toks[i + 1].kind
+    let apart = f.toks[i + 1].span.lo > tok.span.hi
+    match tok.kind {
+        .Context { k: .Needs | .Fails | .From } => if next is .Punct { p: .LBrace } { return .Clause }
+        .Context { k: .Where } | .Keyword { k: .Requires | .Ensures } => return .Clause
+        .Context { k: .Is | .As } => return .Operator
+        .Punct { p } => match p {
+            .Pipe => return if block.bound { .Operator } else { .No }
+            .Dot => {
+                // `.map(..)` continues a chain. `.None` starts a value.
+                let first = if f.toks[i + 1].text == "" { 0 } else { f.toks[i + 1].text.byte(0) }
+                if !(first >= 'A' && first <= 'Z') { return .Operator }
+            }
+            .And | .Or | .Coalesce | .Eq | .Ne | .Le | .Ge | .Arrow | .FatArrow => return .Operator
+            .Plus | .Minus | .Star | .Slash | .Percent | .Amp | .Caret | .Assign => if apart { return .Operator }
+            _ => ()
+        }
+        _ => ()
+    }
+    if f.toks[i - 1].kind is .Punct { p: .And | .Or | .Coalesce | .Eq | .Ne | .Le | .Ge | .FatArrow | .Arrow | .Plus | .Minus | .Star | .Slash | .Percent | .Amp | .Pipe | .Caret | .Assign } {
+        .Operator
+    } else {
+        .No
+    }
+}
+
+/// Whether a token carries on the `if` or `try` before it.
+priv fn format_branch(kind: Tok) -> bool { kind is .Keyword { k: .Else } | .Context { k: .Catch } }
+
+/// Whether token `i` opens a block. A `<` that ends a line of an item's header does when its `>`
+/// starts one.
+priv fn format_opens(f: FormatLayout, i: u64) -> bool {
+    match f.toks[i].kind {
+        .Punct { p: .LParen | .LBracket | .LBrace } => true
+        .Punct { p: .Lt } => {
+            if !f.toks[i + 1].newline || f.blocks.len() != 1 || f.blocks[0].bound { return false }
+            let depth: u64 = 1
+            for j in i + 1..f.toks.len() {
+                match f.toks[j].kind {
+                    .Punct { p: .Lt } => { depth += 1 }
+                    .Punct { p: .Gt } => {
+                        depth -= 1
+                        if depth == 0 { break f.toks[j].newline }
+                    }
+                    .Punct { p: .LBrace | .Shr } => break false
+                    _ => ()
+                }
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn format_closes_block(f: FormatLayout, i: u64) -> bool {
+    format_closes(f.toks[i].kind) || f.toks[i].kind is .Punct { p: .Gt } && f.toks[i].newline && f.blocks[f.blocks.len() - 1].angle
+}
+
+priv fn format_closes(kind: Tok) -> bool { kind is .Punct { p: .RParen | .RBracket | .RBrace } }
+
+/// What token `i` is to an operator after it.
+priv fn format_left(toks: Vec<LexToken>, i: u64) -> FormatLeft {
+    match toks[i].kind {
+        .Word | .Number | .Quoted | .Bytes | .CStr | .Char => .Operand
+        .Keyword { k: .SelfValue | .SelfType | .True | .False } => .Operand
+        .Keyword => .Prefix
+        .Punct { p } => match p {
+            .RParen | .RBracket => .Operand
+            // `x?` is a value, and `T: ?Discard` is a prefix.
+            .Question => if i > 0 && format_left(toks, i - 1) is .Operand { .Operand } else { .Prefix }
+            // A closing angle or block may end a value or a type.
+            .RBrace | .Gt | .Shr | .Dollar | .At => .Unknown
+            _ => .Prefix
+        }
+        _ => .Unknown
+    }
+}
+
+/// The space between token `i` and the one before it on the same line. Where the tokens alone do
+/// not say what is meant, as for `<`, `|` and `..`, keep what was written.
+priv fn format_space(f: FormatLayout, i: u64, spaced: bool) -> str {
+    let written = if spaced { " " } else { "" }
+    let prev = f.toks[i - 1].kind
+    let next = f.toks[i].kind
+    if prev is .Punct { p: .LBrace } { return if next is .Punct { p: .RBrace } { "" } else { " " } }
+    // `::<` in a quote is one mark made of three tokens.
+    if prev is .Punct { p: .Colon } && (next is .Punct { p: .Colon } || (i > 1 && f.toks[i - 2].kind is .Punct { p: .Colon })) { return written }
+    if prev is .Punct { p: .LParen | .LBracket } || next is .Punct { p: .RParen | .RBracket | .Comma | .Semi | .Colon } { return "" }
+    if next is .Punct { p: .RBrace } || prev is .Punct { p: .Comma | .Semi | .Colon } { return " " }
+    // `+=` is two tokens that must stay together.
+    if next is .Punct { p: .Assign } && !spaced && prev is .Punct { .. } && !format_closes(prev) { return "" }
+    if prev is .Punct { p } {
+        // The second half of `..=`.
+        if p is .Assign && i > 1 && f.toks[i - 2].kind is .Punct { p: .Range } { return "" }
+        if p is .Assign | .Eq | .Ne | .Arrow | .FatArrow { return " " }
+        if p is .Bang { return "" }
+        if p is .Question && format_left(f.toks, i - 1) is .Prefix { return "" }
+        // Starting a line, `- x` carries on an expression and `-x` is a value of its own.
+        if p is .Minus | .Plus | .Star | .Slash | .Percent | .Caret | .Amp | .And | .Or | .Coalesce && i > 1 && !f.toks[i - 1].newline {
+            match format_left(f.toks, i - 2) {
+                .Operand => return " "
+                .Prefix => if p is .Minus { return "" }
+                .Unknown => ()
+            }
+        }
+    }
+    let .Punct { p } = next else { return written }
+    match p {
+        .Assign | .Eq | .Ne | .Arrow | .FatArrow => " "
+        .LBrace => if prev is .Punct && !format_closes(prev) && !(prev is .Punct { p: .Gt | .Shr | .Question }) { written } else { " " }
+        .LParen | .LBracket => if prev is .Word { "" } else { written }
+        .Question => if format_left(f.toks, i - 1) is .Operand { "" } else { written }
+        .Minus | .Plus | .Star | .Slash | .Percent | .Caret | .Amp | .And | .Or | .Coalesce => {
+            if format_left(f.toks, i - 1) is .Operand { " " } else { written }
+        }
+        _ => written
+    }
+}
