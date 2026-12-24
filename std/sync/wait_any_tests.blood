@@ -94,7 +94,7 @@ priv fn wt_held(s: IoSlot, src: WaitSource) -> bool {
     let found = io_slot_find_kind(s, src, WAIT_KIND_CHAN);
     shared_check_live(found is .Some);
     let slot = if found is .Some(v) { v } else { 0u64 };
-    std.rt.atomic_load_at<u32>(s.rows[slot].cell + ARM_HELD, Ordering.Acquire) != 0u32
+    arm_state(s.rows[slot].cell) == ARM_RECV_HELD
 }
 
 priv fn wt_drop_send_err(move err: SendError<InboxSignal>) {
@@ -1403,6 +1403,213 @@ test "wait_any uses Poll.batch_capacity for retry threshold, budget, and custom 
                 }
             }
         }
+    }
+}
+
+// ---- sending through a slot ----
+
+/// [[IoSlot.remove_send]] with "nothing left" as `WT_NONE`.
+priv fn wt_unsend(mut s: IoSlot, move c: SendSource<u64>) -> u64 { s.remove_send(move c) ?? WT_NONE }
+
+test "a send source is ready for room and for a close, and never without an offer" {
+    provide { std.sys.Poll.Test } {
+        let ch = Channel.new<u64>(1);
+        let tx = ch.sink();
+        let s = IoSlot.new();
+        let out = s.chan_send(tx);
+        assert s.sent(out) == OfferState.Nothing && !s.is_offering(out);
+        assert wt_wait(mut s, [out.source()], .Some(0)) == WT_NONE;
+        // Room for one: the wait says the offer can finish, and only `sent` finishes it.
+        s.offer(out, 7);
+        assert wt_wait(mut s, [out.source()], .None) == 0 && ch.len() == 0 && s.is_offering(out);
+        assert s.sent(out) == OfferState.Sent && ch.len() == 1 && !s.is_offering(out);
+        // A full channel makes it wait, and the item can be taken back.
+        s.offer(out, 8);
+        assert wt_wait(mut s, [out.source()], .Some(0)) == WT_NONE && s.sent(out) == OfferState.Waiting;
+        assert s.withdraw(out) == Option<u64>.Some(8) && s.withdraw(out) is .None;
+        assert (try ch.recv()) == Result<u64, ChannelClosed>.Ok(7);
+        // Closing wins too, and the item stays with its owner.
+        s.offer(out, 9);
+        ch.close();
+        assert wt_wait(mut s, [out.source()], .None) == 0 && s.sent(out) == OfferState.Closed;
+        assert wt_unsend(mut s, move out) == 9;
+        assert wt_close(move s);
+        Sink.release(move tx);
+        Channel.release(move ch);
+    }
+}
+
+test "a parked send is finished by the receive that makes room, in the order the senders came" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for how in 0u64..3 {
+            let ch = Channel.new<u64>(1);
+            ch.send(1);
+            let tx = ch.sink();
+            let won = scope {
+                let t = fork {
+                    let s = IoSlot.new();
+                    let out = s.chan_send(tx);
+                    s.offer(out, 2);
+                    let i = wt_wait(mut s, [out.source()], .None);
+                    let state = s.sent(out);
+                    let left = wt_unsend(mut s, move out);
+                    assert wt_firing(s) == 0;
+                    assert wt_close(move s);
+                    (i, state, left)
+                };
+                wt_nap(20u64 * WT_MS);
+                if how == 0 { assert (try ch.recv()) == Result<u64, ChannelClosed>.Ok(1) }
+                else if how == 1 { let all: Vec<u64> = []; let _ = ch.drain(mut all); assert all[0] == 1 }
+                else { ch.close() }
+                std.tasks.Task.join_ok(move t)
+            };
+            if how == 2 { assert won == (0, OfferState.Closed, 2) } else { assert won == (0, OfferState.Sent, WT_NONE) }
+            Sink.release(move tx);
+            let rest = Channel.into_vec(move ch);
+            // A drain may already have taken the second item with the first.
+            assert if how == 0 { rest.len() == 1 && rest[0] == 2 } else if how == 1 { rest.len() <= 1 } else { rest.len() == 1 && rest[0] == 1 };
+        }
+    }
+}
+
+test "a wait beside a descriptor reports the send whose item a receiver took, whatever else is ready" {
+    provide { std.sys.Poll.Test } {
+        let ch = Channel.new<u64>(1)
+        ch.send(1)
+        let tx = ch.sink()
+        let s = IoSlot.new()
+        let fd = std.os.from_raw(41)
+        let io = wt_io(mut s, fd.borrow())
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+        let out = s.chan_send(tx)
+        s.offer(out, 2)
+        let sources: Vec<WaitSource> = [ib, io, out.source()]
+        // The receive takes the item during the round, and the signal comes before the task looks.
+        wait_reset(s.core)
+        let end = wait_register(mut s, sources, .Mixed(0))
+        assert (try ch.recv()) == Result<u64, ChannelClosed>.Ok(1)
+        assert sig.signal()
+        let firing = s.core + WAIT_CORE_FIRING
+        wait_teardown(mut s, sources, end, firing)
+        let won = wait_round_sent(s, sources)
+        assert won is .Some(o) && o is .Won { i: 2 }
+        assert s.sent(out) == OfferState.Sent
+        // Nothing is on offer now, and the signal is still there for the next wait.
+        assert wait_round_sent(s, sources) is .None
+        assert wt_wait(mut s, sources, .Some(0)) == 0
+        sig.release()
+        assert wt_unsend(mut s, move out) == WT_NONE
+        assert wt_remove(mut s, io)
+        let _ = std.os.into_raw(move fd)
+        assert wt_close(move s)
+        Sink.release(move tx)
+        Channel.release(move ch)
+    }
+}
+
+test "a send source leaves the turn backlog with its offer" {
+    provide { std.sys.Poll.Test } {
+        let ch = Channel.new<u64>(1)
+        let tx = ch.sink()
+        let s = IoSlot.new()
+        let inboxes: Vec<WaitSource> = [s.inbox() for _ in 0..std.sys.POLL_BATCH]
+        let out = s.chan_send(tx)
+        for how in 0u64..2 {
+            for src in inboxes { assert wt_fire(s, src) }
+            s.offer(out, how)
+            let ready: Vec<WaitSource> = []
+            // The inboxes fill the turn, so the send waits in the backlog.
+            assert wt_turn(mut s, mut ready) == std.sys.POLL_BATCH
+            if how == 0 { assert s.withdraw(out) == Option<u64>.Some(0) } else { assert s.sent(out) == OfferState.Sent }
+            assert wt_wait(mut s, [out.source()], .Some(0)) == WT_NONE
+            assert wt_turn(mut s, mut ready) == 0
+        }
+        assert wt_unsend(mut s, move out) == WT_NONE
+        assert wt_close(move s)
+        Sink.release(move tx)
+        Channel.release(move ch)
+    }
+}
+
+test "removing a send source frees or returns a value that owns memory" {
+    provide { std.sys.Poll.Test } {
+        let ch = Channel.new<str>(1);
+        let tx = ch.sink();
+        let s = IoSlot.new();
+        let a = s.chan_send(tx);
+        let b = s.chan_send(tx);
+        s.offer(a, "first item ${1u64}");
+        s.offer(b, "second item ${2u64}");
+        assert s.sent(a) == OfferState.Sent && s.sent(b) == OfferState.Waiting;
+        assert s.remove_send(move a) is .None;
+        assert (s.remove_send(move b) ?? "") == "second item 2";
+        assert wt_close(move s);
+        Sink.release(move tx);
+        Channel.release(move ch);
+    }
+}
+
+/// The smallest item [[wt_ring]] sends, above every answer of [[wt_recv]] that is no item.
+priv const WT_ITEM: u64 = 10_000u64;
+
+/// One task of [[wt_ring]]: sends `rounds` items to `to` while it takes as many from `from`, waiting for
+/// both at once. Checks that each item arrives once and in order. Only some of its waits have a deadline,
+/// so a lost wake stops the ring. After its last item it stops watching `from`, which its sender closes by
+/// ending: a closed channel is always ready and would win every wait.
+priv fn wt_ring_member(rounds: u64, from: Channel<u64>, to: Channel<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = IoSlot.new();
+    let r = receiver_clone_at<u64>(from.ptr);
+    let rx = s.chan(r);
+    Receiver.release(move r);
+    let tx = to.sink();
+    let out = s.chan_send(tx);
+    Sink.release(move tx);
+    let sent = 0u64;
+    let got = 0u64;
+    let waits = 0u64;
+    while sent < rounds || got < rounds {
+        if sent < rounds && !s.is_offering(out) { s.offer(out, WT_ITEM + sent) }
+        waits = waits + 1;
+        let until: Option<u64> = if waits % 8 == 0 { .Some(wait_clock_ns() + 50_000u64) } else { .None };
+        let watched = if got < rounds { rx.source() } else { WaitSource.none() };
+        let i = wt_wait(mut s, [watched, out.source()], until);
+        if i == WT_CANCELLED { break }
+        if i == 0 {
+            let item = wt_recv(mut s, rx);
+            if item >= WT_ITEM { assert item == WT_ITEM + got; got = got + 1 }
+        } else if i == 1 {
+            if s.sent(out) == OfferState.Sent { sent = sent + 1 }
+        }
+    }
+    assert s.remove_chan(move rx) is .None;
+    assert wt_unsend(mut s, move out) == WT_NONE;
+    assert wt_firing(s) == 0;
+    assert wt_close(move s);
+}
+
+/// Runs a ring of `n` tasks that each send to the next and receive from the last. Returns how many items
+/// the channels still hold.
+priv fn wt_ring(n: u64, rounds: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let chans: Vec<Channel<u64>> = Vec.new_linear();
+    for _ in 0..n { chans.push_linear(Channel.new<u64>(1)) }
+    scope {
+        let kids: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear();
+        for k in 0..n {
+            kids.push_linear(fork { wt_ring_member(rounds, chans.view_linear()[k], chans.view_linear()[(k + 1) % n]) })
+        }
+        Vec.drain_with(move kids) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let rest = 0u64;
+    Vec.drain_with(move chans) { move c => rest = rest + Channel.into_vec(move c).len() }
+    rest
+}
+
+test "stackful tasks that send and receive in one wait lose and repeat nothing" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Poll.Live, std.tasks.StackTasks } {
+        assert wt_ring(64, 200) == 0;
     }
 }
 
