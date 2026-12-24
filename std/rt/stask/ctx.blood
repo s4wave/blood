@@ -21,7 +21,8 @@ pub const TLS_TASK: u64 = 360u64
 /// This thread's stackful-task worker block (word 46), `0` on every other thread.
 pub const TLS_TASK_WORKER: u64 = 368u64
 /// How many C callbacks into Blood are open on this thread (word 47). The C frames below them belong to
-/// the thread, so a task inside one never leaves it ([[task_pinned]]).
+/// the thread, so a task inside one never leaves it ([[task_pinned]]). A page counts its exports the same
+/// way, and there the one a task was opened for does not count, as nothing lies below it.
 pub const TLS_TASK_PIN: u64 = 376u64
 
 /// The [[RtTls]] words that describe what a task is doing rather than its thread: cancellation,
@@ -82,18 +83,21 @@ priv const TASK_ACT_PARK: u64 = 1u64
 pub const TASK_ACT_DONE: u64 = 2u64
 
 /// Address space each task's stack reserves. Pages are committed as a task first touches them.
-pub const TASK_STACK_BYTES: u64 = 262144u64
+///
+/// A WebAssembly task keeps only the values whose address is taken here, and the engine the rest. All of
+/// its memory lies within 4 GiB, so 10,000 tasks must fit there.
+pub const TASK_STACK_BYTES: u64 = if std.os.target_os() == 3u8 { 65536u64 } else { 262144u64 }
 /// The unmapped bytes at the low end of each stack: one page on every supported host.
 priv const TASK_GUARD_BYTES: u64 = 16384u64
 /// Stacks are mapped this many at a time, so 100,000 tasks stay far below Linux's limit of 65,530
 /// mappings.
-priv const TASK_SLAB_STACKS: u64 = 64u64
+priv const TASK_SLAB_STACKS: u64 = if std.os.target_os() == 3u8 { 16u64 } else { 64u64 }
 /// Linux 6.13: makes pages fault without splitting the mapping, as `mprotect` would.
 priv const MADV_GUARD_INSTALL: i32 = 102
 /// Linux: drop the pages now.
 priv const MADV_DONTNEED_LINUX: i32 = 4
 
-@target(os = "linux", os = "macos")
+@target(os = "linux", os = "macos", os = "wasm")
 priv shareable extern service TaskSwitchSys {
     fn init(ctx: u64, top: u64, entry: u64, tid: u64) -> u64 = "blood_rt_task_init";
     fn resume(ctx: u64) = "blood_rt_task_resume";
@@ -103,6 +107,9 @@ priv shareable extern service TaskSwitchSys {
     @c_symbol("blood_rt_task_entry") fn entry() -> std.ffi.CFn<u64>;
     @c_symbol("blood_rt_task_worker") fn worker() -> std.ffi.CFn<u64>;
     @c_symbol("blood_rt_task_hook") fn hook() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_task_turn") fn turn() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_task_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_task_due") fn due() -> std.ffi.CFn<u64>;
 }
 
 /// Sets how many steps the caller's `@budget(max_steps)` has left (`u64.MAX` for no limit) and
@@ -118,7 +125,7 @@ priv fn task_pinned() -> bool { tls_get(TLS_TASK_PIN) != 0u64 }
 /// The record of the task running on this thread, or `0`.
 @inline
 pub fn task_current() -> u64 {
-    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if std.os.target_os() == 2u8 || std.perf.steps() != 0u64 { return 0u64 }
     tls_get(TLS_TASK)
 }
 
@@ -145,7 +152,8 @@ priv fn task_stack_release(t: u64) {
 @cold
 @overflow(wrap)
 priv fn task_slab_map() -> u64 {
-    if std.os.target_os() >= 2u8 { return 0u64 }
+    if std.os.target_os() == 2u8 { return 0u64 }
+    if std.os.target_os() == 3u8 { return rt_alloc_host(TASK_SLAB_STACKS * TASK_STACK_BYTES) }
     let bytes = TASK_SLAB_STACKS * TASK_STACK_BYTES
     provide { std.rt.RtSys } {
         let base = std.rt.RtSys.mmap(

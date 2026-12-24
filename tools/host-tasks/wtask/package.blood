@@ -1,0 +1,1 @@
+Package { name: "wtask", ffi: Ffi { symbols: ["w_consumer_first", "w_crowd", "w_hops", "w_sleep", "w_stack", "w_timed", "w_select", "w_poke", "page_poke"], common: Link { ld_flags: ["--allow-undefined"] } } }

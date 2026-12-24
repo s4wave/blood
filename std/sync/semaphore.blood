@@ -296,8 +296,8 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     if std.rt.fibers_active() {
         return sem_wait_timed_vm(s, n, timeout_ns)
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
+    // On WASM only a task can wait.
+    if std.os.target_os() == 3 && std.rt.task_current() == 0 { return false }
     sem_wait_timed_native(s, n, timeout_ns, std.rt.monotonic_ns())
 }
 
@@ -306,13 +306,13 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
 /// holds no permits. Permits that are free win over a cancelled scope and an elapsed timeout.
 ///
 /// [[Semaphore.acquire]] and [[Semaphore.with_permit]] ignore cancellation, so work that must finish,
-/// such as flushing a log, can still take its turn. On WASM, which cannot block, a wait answers
-/// `false` at once.
+/// such as flushing a log, can still take its turn. On WASM a wait answers `false` at
+/// once outside a task, where nothing can wait.
 pub fn Semaphore.acquire_cancel(s: Semaphore, n: u64, timeout_ns: Option<u64>) -> bool {
     if s.try_acquire(n) { return true }
     if timeout_ns is .Some(0u64) { return false }
     let fibers: bool = std.rt.fibers_active();
-    if !fibers && std.os.target_os() == 3u8 { return false }
+    if !fibers && std.os.target_os() == 3u8 && std.rt.task_current() == 0u64 { return false }
     sem_wait_cancel(s, n, timeout_ns, fibers)
 }
 
