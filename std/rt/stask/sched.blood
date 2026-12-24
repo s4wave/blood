@@ -1090,8 +1090,7 @@ pub fn task_sched_ready() -> bool {
 @inline
 @overflow(wrap)
 priv fn task_sched() -> u64 {
-    let lo = std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_LO), std.sync.Ordering.Relaxed).to_u64()
-    lo | (std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_HI), std.sync.Ordering.Relaxed).to_u64() << 32u64)
+    std.rt.atomic_load_at<u64>(root_at(ROOT_TASK_SCHED), std.sync.Ordering.Relaxed)
 }
 
 @cold
@@ -1107,8 +1106,7 @@ priv fn task_sched_start() -> bool {
     }
     let s = task_sched_make()
     if s != 0u64 {
-        std.rt.atomic_store_at<u32>(root_at(ROOT_TASK_SCHED_LO), (s & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed)
-        std.rt.atomic_store_at<u32>(root_at(ROOT_TASK_SCHED_HI), (s >> 32u64).to_u32(), std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_TASK_SCHED), s, std.sync.Ordering.Relaxed)
     }
     std.rt.atomic_store_at<u32>(at, if s == 0u64 { TASK_STATE_UNSUPPORTED } else { TASK_STATE_ON }, std.sync.Ordering.SeqCst)
     std.rt.wake_all_u32_raw(at)
