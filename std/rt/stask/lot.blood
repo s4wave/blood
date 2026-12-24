@@ -10,17 +10,19 @@
 /// - Exactly one party makes a parked task runnable: whoever unlinks it from its bucket, unless a
 ///   timer already took it off the heap, in which case that timer does.
 ///
+/// A bucket links the first task parked on each of its addresses, and that task heads the queue of the
+/// others there. Parking and waking pass over addresses, never over the crowd that waits on one.
+///
 /// Lock order: bucket, then timers. Both are held for a few instructions and never across a switch.
 namespace std.rt;
 
-/// Buckets in the lot (a power of two) and their 32-byte layout: lock, count, head and tail.
+/// Buckets in the lot (a power of two) and their 32-byte layout: lock, count and first address.
 priv const LOT_BUCKETS: u64 = 16384u64
 priv const LOT_SHIFT: u64 = 50u64
 priv const LOT_BUCKET_BYTES: u64 = 32u64
 priv const LOT_LOCK: u64 = 0u64
 priv const LOT_COUNT: u64 = 4u64
 priv const LOT_HEAD: u64 = 8u64
-priv const LOT_TAIL: u64 = 16u64
 
 /// [[T_TIMER]] of a task whose deadline passed and whose timer is about to look at its bucket.
 priv const TIMER_FIRING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -50,13 +52,63 @@ priv fn lot_bucket(s: u64, addr: u64) -> u64 {
     rt_load_u64(s, S_LOT) + (((addr >> 2u64) * 0x9E37_79B9_7F4A_7C15u64) >> LOT_SHIFT) * LOT_BUCKET_BYTES
 }
 
+/// The first task parked on `addr`, or `0`. The caller holds the lock of `addr`'s bucket.
+@inline
+@overflow(wrap)
+priv fn lot_first_locked(bucket: u64, addr: u64) -> u64 {
+    let t = rt_load_u64(bucket, LOT_HEAD)
+    while t != 0u64 && rt_load_u64(t, T_ADDR) != addr { t = rt_load_u64(t, T_LOT_DOWN) }
+    t
+}
+
+/// Puts `t` behind the tasks already parked on its address. The caller holds the bucket's lock.
+@overflow(wrap)
+priv fn lot_link_locked(bucket: u64, t: u64) {
+    let first = lot_first_locked(bucket, rt_load_u64(t, T_ADDR))
+    rt_store_u64(t, T_LOT_NEXT, 0u64)
+    if first != 0u64 {
+        let last = rt_load_u64(first, T_LOT_LAST)
+        rt_store_u64(t, T_LOT_PREV, last)
+        rt_store_u64(last, T_LOT_NEXT, t)
+        rt_store_u64(first, T_LOT_LAST, t)
+    } else {
+        rt_store_u64(t, T_LOT_PREV, 0u64)
+        rt_store_u64(t, T_LOT_LAST, t)
+        lot_place_locked(bucket, t, 0u64, rt_load_u64(bucket, LOT_HEAD))
+    }
+    rt_store_u64(t, T_LINKED, 1u64)
+}
+
+/// Makes `t` the first task of its address, between the first tasks `up` and `down` of others.
+@overflow(wrap)
+priv fn lot_place_locked(bucket: u64, t: u64, up: u64, down: u64) {
+    rt_store_u64(t, T_LOT_UP, up)
+    rt_store_u64(t, T_LOT_DOWN, down)
+    if up == 0u64 { rt_store_u64(bucket, LOT_HEAD, t) } else { rt_store_u64(up, T_LOT_DOWN, t) }
+    if down != 0u64 { rt_store_u64(down, T_LOT_UP, t) }
+}
+
 /// Takes `t` out of `bucket`, whose lock the caller holds.
 @overflow(wrap)
 priv fn lot_unlink_locked(bucket: u64, t: u64) {
     let prev = rt_load_u64(t, T_LOT_PREV)
     let next = rt_load_u64(t, T_LOT_NEXT)
-    if prev == 0u64 { rt_store_u64(bucket, LOT_HEAD, next) } else { rt_store_u64(prev, T_LOT_NEXT, next) }
-    if next == 0u64 { rt_store_u64(bucket, LOT_TAIL, prev) } else { rt_store_u64(next, T_LOT_PREV, prev) }
+    if prev != 0u64 {
+        rt_store_u64(prev, T_LOT_NEXT, next)
+        if next != 0u64 { rt_store_u64(next, T_LOT_PREV, prev) } else { rt_store_u64(lot_first_locked(bucket, rt_load_u64(t, T_ADDR)), T_LOT_LAST, prev) }
+    } else {
+        let up = rt_load_u64(t, T_LOT_UP)
+        let down = rt_load_u64(t, T_LOT_DOWN)
+        if next != 0u64 {
+            // The next in line takes over the address.
+            rt_store_u64(next, T_LOT_PREV, 0u64)
+            rt_store_u64(next, T_LOT_LAST, rt_load_u64(t, T_LOT_LAST))
+            lot_place_locked(bucket, next, up, down)
+        } else {
+            if up == 0u64 { rt_store_u64(bucket, LOT_HEAD, down) } else { rt_store_u64(up, T_LOT_DOWN, down) }
+            if down != 0u64 { rt_store_u64(down, T_LOT_UP, up) }
+        }
+    }
     rt_store_u64(t, T_LINKED, 0u64)
     let _ = std.rt.atomic_fetch_sub_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
 }
@@ -75,12 +127,7 @@ priv fn lot_park(s: u64, t: u64) -> bool {
         task_spin_unlock(bucket)
         return false
     }
-    let tail = rt_load_u64(bucket, LOT_TAIL)
-    rt_store_u64(t, T_LOT_PREV, tail)
-    rt_store_u64(t, T_LOT_NEXT, 0u64)
-    if tail == 0u64 { rt_store_u64(bucket, LOT_HEAD, t) } else { rt_store_u64(tail, T_LOT_NEXT, t) }
-    rt_store_u64(bucket, LOT_TAIL, t)
-    rt_store_u64(t, T_LINKED, 1u64)
+    lot_link_locked(bucket, t)
     let first = rt_load_u64(t, T_DEADLINE) != 0u64 && timer_insert(s, t)
     task_spin_unlock(bucket)
     if first { sched_retime(s) }
@@ -96,19 +143,17 @@ priv fn lot_wake(s: u64, addr: u64, limit: u64) -> u64 {
     task_spin_lock(bucket)
     let woken: u64 = 0u64
     let (head, tail): (u64, u64) = (0u64, 0u64)
-    let t = rt_load_u64(bucket, LOT_HEAD)
+    let t = lot_first_locked(bucket, addr)
     while t != 0u64 && woken < limit {
         let next = rt_load_u64(t, T_LOT_NEXT)
-        if rt_load_u64(t, T_ADDR) == addr {
-            lot_unlink_locked(bucket, t)
-            // A timer that already took `t` finds it unlinked and makes it runnable instead.
-            if timer_cancel(s, t) {
-                rt_store_u64(t, T_NEXT, 0u64)
-                if tail == 0u64 { head = t } else { rt_store_u64(tail, T_NEXT, t) }
-                tail = t
-            }
-            woken = woken + 1u64
+        lot_unlink_locked(bucket, t)
+        // A timer that already took `t` finds it unlinked and makes it runnable instead.
+        if timer_cancel(s, t) {
+            rt_store_u64(t, T_NEXT, 0u64)
+            if tail == 0u64 { head = t } else { rt_store_u64(tail, T_NEXT, t) }
+            tail = t
         }
+        woken = woken + 1u64
         t = next
     }
     task_spin_unlock(bucket)
