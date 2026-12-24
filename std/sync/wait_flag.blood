@@ -257,13 +257,13 @@ priv fn WaitFlag.wait_fiber(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
     loop {
         let seq: u32 = wait_flag_wake_seq(f);
         if (f.state.load(Ordering.SeqCst) & WAIT_FLAG_SET) != 0u32 { break true }
-        if !f.park_fiber(seq, timer, timeout_ns is .Some) { break f.is_set() }
+        if !sync_park_fiber(atomic_addr_of(f.wake), seq, timer, timeout_ns is .Some) { break f.is_set() }
     }
 }
 
-/// Arms cancellation on `f.wake` and parks a VM fiber once against `seq` (bounded by `timer` when `timed`).
-priv fn WaitFlag.park_fiber(f: WaitFlag, seq: u32, timer: u64, timed: bool) -> bool {
-    let addr: u64 = atomic_addr_of(f.wake);
+/// Arms cancellation on the counter at `addr` and parks a VM fiber once while it holds `seq` (bounded
+/// by `timer` when `timed`). `false` once the scope is cancelled or the timer has fired.
+priv fn sync_park_fiber(addr: u64, seq: u32, timer: u64, timed: bool) -> bool {
     let node = std.rt.cancel_wait_futex_node(addr);
     if !std.rt.cancel_poll_arm(node) { return false }
     defer std.rt.cancel_wait_unregister(node);
