@@ -179,7 +179,7 @@ priv fn sched_kick(s: u64) {
     if search == SEARCH_ON { return }
     if search == SEARCH_WATCH { watch_end(s); return }
     if std.rt.atomic_load_at<u64>(s + S_IDLE_COUNT, std.sync.Ordering.SeqCst) == 0u64
-        && std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst) >= rt_load_u64(s, S_WIDTH) { return }
+        && std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst) >= std.rt.atomic_load_at<u64>(s + S_WIDTH, std.sync.Ordering.Relaxed) { return }
     sched_kick_slow(s)
 }
 
@@ -462,7 +462,7 @@ priv fn worker_next(s: u64, w: u64) -> u64 {
         let queued = worker_pop(w)
         if queued != 0u64 { return queued }
     }
-    let next = if rt_load_u64(w, W_NEXT) == 0u64 { 0u64 } else { std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst) }
+    let next = if std.rt.atomic_load_at<u64>(w + W_NEXT, std.sync.Ordering.Relaxed) == 0u64 { 0u64 } else { std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst) }
     if next != 0u64 { return next }
     let own = worker_pop(w)
     if own != 0u64 { return own }
@@ -571,7 +571,7 @@ pub fn task_worker_entry(w: u64) -> u64 {
 @overflow(wrap)
 priv fn worker_start(s: u64) -> bool {
     if std.os.target_os() >= 2u8 { return false }
-    let width = rt_load_u64(s, S_WIDTH)
+    let width = std.rt.atomic_load_at<u64>(s + S_WIDTH, std.sync.Ordering.Relaxed)
     // The search flag keeps this to one starter at a time.
     let i = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
     if i >= width { return false }

@@ -10,4 +10,6 @@ test "a stackful task's thread-local list names every hot-lease word" {
     assert lease && abi
     assert TASK_CTX_SELF == TASK_CTX_SAVED + (TASK_TLS_WORDS.len() - 1u64) * 8u64
     assert TASK_TLS_WORDS[TASK_TLS_WORDS.len() - 1u64] == TLS_TASK
+    // Ten more thread-locals follow the words.
+    assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 10u64) * 8u64 <= TASK_CTX_FIBER
 }

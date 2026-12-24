@@ -253,7 +253,7 @@ pub fn unit_blob_key(domain: str, emitter: UnitEmitterId, text: str) -> DefHash 
 /// `ignore_site`: `@__blood_rt_trap` reports every trap at `@.rt_site` and never reads its `site`
 /// word, for a native comptime library whose sites are folded VM integers, not record addresses.
 @derive(bind.Pack)
-pub struct RtInput { target: str, arena_capacity_bytes: u64, unchecked_bounds: bool, apple_objc: bool = false, mode: RtMode = RtMode.Program, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}, buf_flush_sym: Option<UnitSym> = Option<UnitSym>.None, ignore_site: bool = false, arena_release_sym: Option<UnitSym> = Option<UnitSym>.None }
+pub struct RtInput { target: str, arena_capacity_bytes: u64, unchecked_bounds: bool, apple_objc: bool = false, mode: RtMode = RtMode.Program, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}, buf_flush_sym: Option<UnitSym> = Option<UnitSym>.None, ignore_site: bool = false, arena_release_sym: Option<UnitSym> = Option<UnitSym>.None, sanitizer: Sanitizer = Sanitizer.None }
 
 pub fn rt_input_target(rt: RtInput) -> LlvmTarget fails { BodyGap } {
     target_from_triple(rt.target) ?? fail BodyGap { reason: "unknown target triple in RtInput: ${rt.target}" }

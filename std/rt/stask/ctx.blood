@@ -44,10 +44,14 @@ priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 24u64 * 8u64
 /// from a table sized for threads, so lock-order checks leave stackful tasks out.
 priv const TASK_CTX_LOCKDEP: u64 = TASK_CTX_SAVED + 23u64 * 8u64
 
+/// ThreadSanitizer's fiber for the task and for the worker that runs it, used only in its builds.
+pub const TASK_CTX_FIBER: u64 = 296u64
+pub const TASK_CTX_WORKER_FIBER: u64 = 304u64
+
 /// The scheduler's words, after the switch context.
 priv const T_NEXT: u64 = 320u64
 /// What the task asked its worker to do when it left its stack: a `TASK_ACT_*`.
-priv const T_ACTION: u64 = 328u64
+pub const T_ACTION: u64 = 328u64
 /// The park in progress: its address, the value it expects there, and its deadline (`0` for none).
 priv const T_ADDR: u64 = 336u64
 priv const T_EXPECT: u64 = 344u64
@@ -69,7 +73,7 @@ priv const TASK_REC_BYTES: u64 = 512u64
 
 priv const TASK_ACT_YIELD: u64 = 0u64
 priv const TASK_ACT_PARK: u64 = 1u64
-priv const TASK_ACT_DONE: u64 = 2u64
+pub const TASK_ACT_DONE: u64 = 2u64
 
 /// Address space each task's stack reserves. Pages are committed as a task first touches them.
 pub const TASK_STACK_BYTES: u64 = 262144u64

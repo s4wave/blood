@@ -918,6 +918,8 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
     let rt_uses_arena: bool = prog.rt_mode is compiler.RtMode.HostExport || flags.arena is ArenaUse.Used
     let rt_arena_release: Option<compiler.UnitSym> = if rt_uses_arena { emit_rt_sym(prog, label_by_id, "std.rt.arena_release")? } else { Option<compiler.UnitSym>.None }
     let rt_in = emit_build_rt_input(prog, flags, apple_objc, target_attrs.clone(), move rt_buf_flush, move rt_arena_release)
+    // The runtime unit is not instrumented, but it switches stacks, which ThreadSanitizer must hear of.
+    rt_in.sanitizer = sanitizer_from_cc_flags(cc.flags)
     let rt_key = compiler.rt_input_key(rt_in, emitter)
     let is_tests = prog.entry is blood.query.BundleEntry.Tests; let is_lib = prog.entry_abi is compiler.EntryAbi.Library
     let fallible_main = !is_lib && !is_tests && if prog.entry is blood.query.BundleEntry.Main { entry_unit, .. } && entry_unit < prog.units.len() { emit_resolve_callee_with(prog, entry_unit, const_by_hash, mut cache)?.failure is Option.Some } else { false }
