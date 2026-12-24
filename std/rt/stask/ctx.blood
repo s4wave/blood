@@ -58,7 +58,8 @@ priv const T_EXPECT: u64 = 344u64
 priv const T_DEADLINE: u64 = 352u64
 /// The task's place in the timer heap plus one, `0` when it is in none, or [[TIMER_FIRING]].
 priv const T_TIMER: u64 = 360u64
-/// Neighbours in a parking bucket, and whether the task is linked there (guarded by the bucket).
+/// Neighbours among the tasks parked on the same address, and whether the task is parked at all
+/// (guarded by the bucket, as are the words from [[T_LOT_LAST]] on).
 priv const T_LOT_PREV: u64 = 368u64
 priv const T_LOT_NEXT: u64 = 376u64
 priv const T_LINKED: u64 = 384u64
@@ -67,6 +68,11 @@ priv const T_LIVE: u64 = 392u64
 priv const T_CODE: u64 = 400u64
 priv const T_ENV: u64 = 408u64
 priv const T_PAY: u64 = 416u64
+/// Only the first task parked on an address keeps these: the last one there, and the first ones of the
+/// neighbouring addresses in the bucket.
+priv const T_LOT_LAST: u64 = 424u64
+priv const T_LOT_UP: u64 = 432u64
+priv const T_LOT_DOWN: u64 = 440u64
 /// A packet of at most [[JOB_INLINE]] bytes, copied here.
 priv const T_PACKET: u64 = 448u64
 priv const TASK_REC_BYTES: u64 = 512u64
