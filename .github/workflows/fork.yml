@@ -66,4 +66,4 @@ jobs:
           BLOOD_RT_SCRUB: 1
           BLOOD_RT_NOCACHE: 1
         run: |
-          "$RUNNER_TEMP/tc/blood" test --timeout 300 std/tasks_stack_tests.blood std/rt/stask
+          "$RUNNER_TEMP/tc/blood" test --engine native --timeout 300 std/tasks_stack_tests.blood

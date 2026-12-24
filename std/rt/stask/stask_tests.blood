@@ -13,3 +13,61 @@ test "a stackful task's thread-local list names every hot-lease word" {
     // Ten more thread-locals follow the words.
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 10u64) * 8u64 <= TASK_CTX_FIBER
 }
+
+/// Checks one bucket's links against `order`, the parked tasks from first to last on every address.
+@overflow(wrap)
+priv fn lot_t_check(bucket: u64, order: Vec<u64>, addrs: u64) {
+    let heads = 0u64
+    for a in 1u64..addrs + 1 {
+        let (t, prev): (u64, u64) = (lot_first_locked(bucket, a), 0u64)
+        let first = t
+        if first != 0 { heads = heads + 1 }
+        for want in order {
+            if rt_load_u64(want, T_ADDR) != a { continue }
+            assert t == want && rt_load_u64(t, T_LOT_PREV) == prev && rt_load_u64(t, T_LINKED) == 1
+            prev = t
+            t = rt_load_u64(t, T_LOT_NEXT)
+        }
+        assert t == 0
+        if first != 0 { assert rt_load_u64(first, T_LOT_LAST) == prev }
+    }
+    let (t, up): (u64, u64) = (rt_load_u64(bucket, LOT_HEAD), 0u64)
+    for _ in 0u64..heads {
+        assert rt_load_u64(t, T_LOT_UP) == up
+        up = t
+        t = rt_load_u64(t, T_LOT_DOWN)
+    }
+    assert t == 0
+}
+
+test "a parking bucket keeps a queue for each address through random parks and wakes" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    let n = 12u64
+    let addrs = 4u64
+    let base = rt_alloc_host((n + 1) * TASK_REC_BYTES)
+    assert base != 0
+    for i in 0u64..(n + 1) * TASK_REC_BYTES / 8 { rt_store_u64(base, i * 8, 0) }
+    let order: Vec<u64> = []
+    let seed = 0x9E37_79B9_7F4A_7C15u64
+    for _ in 0u64..4000 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        // Any task can leave at any time, as when its deadline passes; one that waits elsewhere parks.
+        let t = base + (1 + seed % n) * TASK_REC_BYTES
+        if rt_load_u64(t, T_LINKED) == 0 {
+            rt_store_u64(t, T_ADDR, 1 + (seed >> 32) % addrs)
+            let _ = std.rt.atomic_fetch_add_at<u32>(base + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
+            lot_link_locked(base, t)
+            order.push(t)
+        } else {
+            lot_unlink_locked(base, t)
+            let rest: Vec<u64> = []
+            for x in order { if x != t { rest.push(x) } }
+            order = move rest
+        }
+        lot_t_check(base, order, addrs)
+        assert std.rt.atomic_load_at<u32>(base + LOT_COUNT, std.sync.Ordering.SeqCst).to_u64() == order.len()
+    }
+    rt_free_host(base)
+}
