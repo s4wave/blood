@@ -23,17 +23,12 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
-            sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
-            sha256: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
           - runner: macos-26
             platform: macos-arm64
-            sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
-      SEED: https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-${{ matrix.platform }}.tar.gz
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install Clang and LLD
@@ -46,8 +41,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/seed" "$RUNNER_TEMP/tc"
           cd "$RUNNER_TEMP/seed"
-          curl -fsSL --retry 3 -o seed.tar.gz "$SEED"
-          echo "${{ matrix.sha256 }}  seed.tar.gz" | shasum -a 256 -c -
+          pin="$GITHUB_WORKSPACE/.github/release/seed.json"
+          tag=$(jq -r .tag "$pin")
+          curl -fsSL --retry 3 -o seed.tar.gz "https://github.com/anomalyco/blood/releases/download/$tag/blood-${tag#v}-${{ matrix.platform }}.tar.gz"
+          echo "$(jq -r '.sha256["${{ matrix.platform }}"]' "$pin")  seed.tar.gz" | shasum -a 256 -c -
           tar -xzf seed.tar.gz
       - name: Build the compiler
         run: |
