@@ -3,7 +3,8 @@
 namespace idle
 
 const CONNS: u64 = 10_000
-/// How many clients connect at once, below what macOS keeps waiting for one listener.
+/// How many connections may be waiting for the server to accept them. macOS keeps at most 128 for one listener
+/// and resets the others.
 const DIALS: u64 = 64
 /// How many tasks share the listener. Each connection wakes them, and only one may go on to accept it.
 const ACCEPTORS: u64 = 200
@@ -20,11 +21,12 @@ fn echo(move fd: std.os.Fd) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-/// client connects, then sends a byte and waits for it to come back each time its channel says so.
-fn client(port: u16, dials: std.sync.Semaphore, up: std.sync.Latch, turns: std.sync.Channel<u64>, back: std.sync.Channel<u64>) needs { std.sys.Net } {
+/// client connects, then sends a byte and waits for it to come back each time its channel says so. Whoever
+/// accepts the connection gives back its place in `dials`.
+fn client(port: u16, dials: std.sync.Semaphore, up: std.sync.Latch, turns: std.sync.Channel<u64>, back: std.sync.Channel<u64>) needs { std.sys.Net, std.sys.Stdio } {
     dials.acquire(1)
     let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
-    dials.release(1)
+    if dialed is .Err(e) { std.sys.Stdio.eprintln("failed: connect: ${e}") }
     up.count_down()
     if move dialed is .Ok(fd) {
         let into = std.bytes.Bytes.new()
@@ -55,7 +57,9 @@ fn run() needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio } fa
             kids.push_linear(fork {
                 for _ in 0..CONNS / ACCEPTORS {
                     let taken = try std.sys.Net.accept(listener)
+                    if taken is .Err(e) { std.sys.Stdio.eprintln("failed: accept: ${e}") }
                     if move taken is .Ok(fd) {
+                        dials.release(1)
                         // Nobody closes the channel while tasks still wait on it.
                         let sent = taken_in.send(move fd)
                         if move sent is .Err(back) { match move back {
