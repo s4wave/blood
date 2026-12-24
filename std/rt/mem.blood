@@ -723,15 +723,16 @@ pub fn job_id_clear() {
     rt_store_u64(base, TLS_JOB_ID, 0u64)
 }
 
-/// Whether stackful tasks run in this process: a `TASK_STATE_*`, read before every hooked park and
-/// wake.
-pub const ROOT_TASK_STATE: u64 = 76u64
-/// The stackful-task scheduler's address, in two halves that fill gaps in the root block.
-pub const ROOT_TASK_SCHED_LO: u64 = 132u64
-pub const ROOT_TASK_SCHED_HI: u64 = 196u64
+/// Whether stackful tasks run in this process: a `TASK_STATE_*`, read before every hooked park and wake.
+/// They never run on Windows, so this word and the two below it take the places of words that only
+/// Windows uses, where no other word can end up.
+pub const ROOT_TASK_STATE: u64 = ROOT_WIN_NT_CREATE_FILE
+/// The stackful-task scheduler's address.
+pub const ROOT_TASK_SCHED: u64 = ROOT_WIN_NT_STATUS_FN
 /// How many threads are parked in the kernel by `park_u32` or `park_u32_timeout`. A task's wake
-/// skips the system call while it is `0`.
-pub const ROOT_THREAD_PARKS: u64 = 260u64
+/// skips the system call while it is `0`. Written at every such park, so it stays off the lines of the words
+/// above and of the slab counters.
+pub const ROOT_THREAD_PARKS: u64 = ROOT_WIN_NT_SET_INFO_FILE
 pub const TASK_STATE_OFF: u32 = 0u32
 pub const TASK_STATE_STARTING: u32 = 1u32
 pub const TASK_STATE_ON: u32 = 2u32
@@ -750,8 +751,7 @@ pub fn tasks_hooked() -> bool {
 priv fn task_dispatch(op: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     // Folds to a constant, so targets without the scheduler never name the indirect call.
     if std.os.target_os() >= 2u8 { return 0u64 }
-    let lo = std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_LO), std.sync.Ordering.Relaxed).to_u64()
-    let s = lo | (std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_SCHED_HI), std.sync.Ordering.Relaxed).to_u64() << 32u64)
+    let s = std.rt.atomic_load_at<u64>(root_at(ROOT_TASK_SCHED), std.sync.Ordering.Relaxed)
     provide { DetHookCall } { DetHookCall.call(rt_load_u64(s, 0u64), op, s, a0, a1, a2) }
 }
 
@@ -806,8 +806,7 @@ pub fn task_wake_first(addr: u64, limit: u64) -> bool {
 pub fn wake_u32_uc(addr: u64, limit: u64) {
     let root: u64 = rt_root_addr<RtRoot>()
     if std.os.target_os() < 2u8 && std.rt.atomic_load_at<u32>(root + ROOT_TASK_STATE, std.sync.Ordering.Acquire) == TASK_STATE_ON {
-        let lo = std.rt.atomic_load_at<u32>(root + ROOT_TASK_SCHED_LO, std.sync.Ordering.Relaxed).to_u64()
-        let s = lo | (std.rt.atomic_load_at<u32>(root + ROOT_TASK_SCHED_HI, std.sync.Ordering.Relaxed).to_u64() << 32u64)
+        let s = std.rt.atomic_load_at<u64>(root + ROOT_TASK_SCHED, std.sync.Ordering.Relaxed)
         if provide { DetHookCall } { DetHookCall.call(rt_load_u64(s, 0u64), TASK_OP_WAKE, s, addr, limit, 0u64) } >= limit { return }
     }
     if limit == 1u64 { std.rt.wake_one_u32_raw(addr) } else { std.rt.wake_all_u32_raw(addr) }

@@ -588,6 +588,8 @@ test "the runtime root keeps each subsystem on its own 64-byte line, and both bl
         prev = lo >> 6u64
     }
     assert (ROOT_SLAB_L1 & 63u64) == 0u64 && (ROOT_SLAB_L1 >> 6u64) > prev
+    // Stackful tasks never run on Windows, so their words may only take the places of Windows' own.
+    assert ROOT_TASK_STATE == ROOT_WIN_NT_CREATE_FILE && ROOT_TASK_SCHED == ROOT_WIN_NT_STATUS_FN && ROOT_THREAD_PARKS == ROOT_WIN_NT_SET_INFO_FILE
     assert TLS_HOST_CPU + 8u64 <= 512u64 && TLS_FLAGS == 0u64
 }
 
