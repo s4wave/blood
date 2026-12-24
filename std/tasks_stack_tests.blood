@@ -248,3 +248,29 @@ test "stackful tasks waiting in C callbacks leave the workers to other tasks" {
         }
     }
 }
+
+/// Yields inside a C callback until some other task has raised `flag`.
+priv fn stack_spin_in_c(flag: std.sync.Atomic<u64>) {
+    let _ = provide { StackCallbackSys } {
+        StackCallbackSys.bsearch(8, 64, 1, 8, |_key, _item| -> i32 { while flag.load(.SeqCst) == 0 { std.rt.task_yield() }; 0i32 })
+    }
+}
+
+test "stackful tasks yielding in C callbacks let another task run" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { StackTasks } {
+        let flag = std.sync.Atomic.new(0u64)
+        let up = std.sync.Atomic.new(0u64)
+        let n = Tasks.width()
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for _ in 0u64..n { kids.push_linear(fork { up.fetch_add(1, .SeqCst); stack_spin_in_c(flag) }) }
+            while up.load(.SeqCst) < n { std.rt.task_yield() }
+            // Every worker now runs a task that waits for this one.
+            kids.push_linear(fork { flag.store(1, .SeqCst) })
+            stack_join_all(move kids)
+        }
+        assert std.sync.Atomic.into_inner(move up) == n
+        assert std.sync.Atomic.into_inner(move flag) == 1
+    }
+}

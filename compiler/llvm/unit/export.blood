@@ -1114,6 +1114,8 @@ priv fn export_framed_wrapper(
         } else if mask_eh {
             let re_insts = embed_unwind_restore_insts(spec.rt_mode, target, "e")
             let eh_cleanup: Vec<str> = ["%eh_lp = landingpad { ptr, i32 } cleanup"]
+            // A program's frame is only the count that keeps a stackful task on its thread.
+            if tasks_switch_supported(spec.rt_mode, target) { eh_cleanup.push("call void @__blood_export_leave(ptr %xframe)") }
             for i in move re_insts { eh_cleanup.push(move i) }
             push_cont_restore_blocks(mut blocks, spec.rt_mode, target, "e", move eh_cleanup, "eh_cleanup", ["resume { ptr, i32 } %eh_lp"])
         } else {

@@ -735,11 +735,20 @@ pub fn task_wait(live: u64, cell: u64, cap: u64) {
     }
 }
 
-/// Lets other tasks run. Outside a task, or in one that is pinned, it yields the thread.
+/// Lets other tasks run. Outside a task it yields the thread. A pinned task does so too, after handing
+/// on its worker block when some task waits for a worker, so a loop that yields until another task has
+/// run cannot hold every worker.
 @overflow(wrap)
 pub fn task_yield() {
     let t = task_current()
-    if t == 0u64 || task_pinned() { pool_yield(); return }
+    if t == 0u64 { pool_yield(); return }
+    if task_pinned() {
+        let steps = task_steps_set(std.u64.MAX)
+        if sched_has_work(task_sched()) { worker_hand_off(task_sched()) }
+        let _ = task_steps_set(steps)
+        pool_yield()
+        return
+    }
     rt_store_u64(t, T_ACTION, TASK_ACT_YIELD)
     provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
 }
