@@ -1,0 +1,74 @@
+[
+  {
+    "name": "hand a sent item to a waiter beside a full queue",
+    "replace": [
+      [
+        "LET k == IF q[c] = <<>> THEN First(c) ELSE 0 IN\n  IF k # 0 THEN\n    LET y",
+        "LET k == First(c) IN\n  IF k # 0 THEN\n    LET y"
+      ],
+      [
+        "/\\ \"a\" \\notin closed /\\ q[\"a\"] = <<>>\n  /\\ \\E m",
+        "/\\ \"a\" \\notin closed /\\ (q[\"a\"] = <<>> \\/ First(\"a\") # 0)\n  /\\ \\E m"
+      ]
+    ],
+    "expect": "OneArm"
+  },
+  {
+    "name": "make room without admitting a send waiter",
+    "replace": [
+      [
+        "  LET k == First(c) IN\n  IF k # 0 THEN\n    LET y == list[c][k][1] IN\n    /\\ q' = [q EXCEPT ![c] = <<y>>]",
+        "  LET k == 0 IN\n  IF k # 0 THEN\n    LET y == list[c][k][1] IN\n    /\\ q' = [q EXCEPT ![c] = <<y>>]"
+      ],
+      [
+        "  LET k == First(c) IN\n  IF k # 0 THEN [base",
+        "  LET k == 0 IN\n  IF k # 0 THEN [base"
+      ],
+      [
+        "    /\\ list' = [list EXCEPT ![c] = <<>>]\nRecvClaim",
+        "    /\\ list' = list\nRecvClaim"
+      ]
+    ],
+    "expect": "NoLostWake"
+  },
+  {
+    "name": "settle a waiter another source already claimed",
+    "replace": [
+      [
+        "{k \\in 1..Len(list[c]) : claim[list[c][k][1]] = 0}",
+        "1..Len(list[c])"
+      ]
+    ],
+    "expect": "OneArm"
+  },
+  {
+    "name": "link an arm without looking at the queue",
+    "replace": [
+      [
+        "ELSE IF CanFinish(x, i) THEN",
+        "ELSE IF FALSE THEN"
+      ]
+    ],
+    "expect": "NoLostWake"
+  },
+  {
+    "name": "close without claiming the waiters",
+    "replace": [
+      [
+        "claim' = [x \\in Sels |-> IF claim[x] = 0 /\\",
+        "claim' = [x \\in Sels |-> IF FALSE /\\"
+      ]
+    ],
+    "expect": "NoLostWake"
+  },
+  {
+    "name": "let a mixed wait's send arm only say that something is ready",
+    "replace": [
+      [
+        "IF x \\in Mixed /\\ i = 2 THEN 4 ELSE i",
+        "IF x \\in Mixed THEN 4 ELSE i"
+      ]
+    ],
+    "expect": "Truth"
+  }
+]

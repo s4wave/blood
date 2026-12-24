@@ -497,8 +497,9 @@ priv fn wait_mixed_poll(
     wait_reset(claim_a)
     let end = wait_register(mut s, sources, .Mixed(poll_cell))
     defer {
-        // Seal the round even on a poll error. The next scan arbitrates all ready
-        // sources in list order; signals stay pending and hand-offs stay in their arms.
+        // Seal the round even on a poll error. A send arm whose item went out has won it
+        // ([[wait_round_sent]]). Otherwise the next scan arbitrates all ready sources in list
+        // order; signals stay pending and hand-offs stay in their arms.
         let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
         if end > 0 { wait_teardown(mut s, sources, end, claim_a + WAIT_CORE_FIRING) }
         wait_poll_release(poll_cell)
@@ -672,6 +673,16 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
     }
 }
 
+/// How a mixed round ended when a receiver took a send arm's item in it. That arm has won whatever
+/// else is ready by now, for its item cannot come back.
+priv fn wait_round_sent(s: IoSlot, sources: [WaitSource]) -> Option<WaitOutcome> {
+    let WaitOutcome.Won { i } = wait_decode(std.rt.atomic_load_at<u32>(s.core, Ordering.Acquire)) else { return .None }
+    let slot = io_slot_find(s, sources[i.to_u64()]) ?? return .None
+    let r = s.rows[slot];
+    if r.kind != WAIT_KIND_CHAN || arm_state(r.cell) != ARM_SEND_SENT { return .None }
+    .Some(if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { WaitOutcome.Cancelled } else { WaitOutcome.Won { i } })
+}
+
 /// Whether a descriptor in `sources` has a latched readiness.
 priv fn wait_any_hit(s: IoSlot, sources: [WaitSource]) -> bool {
     let n = sources.len();
@@ -769,7 +780,7 @@ priv fn wait_register(mut s: IoSlot, sources: [WaitSource], mode: WaitMode) -> u
                 q.armed = true;
                 s.rows[slot] = q;
                 armed_end = i + 1u64;
-                let tag = if mode is .Direct { wait_tag(i) } else { WAIT_TAG_RECHECK }
+                let tag = if mode is .Direct || (r.kind == WAIT_KIND_CHAN && arm_state(r.cell) >= ARM_SEND_IDLE) { wait_tag(i) } else { WAIT_TAG_RECHECK }
                 if r.kind == WAIT_KIND_INBOX {
                     inbox_link(r.cell, claim_a, poll_cell, tag)
                 } else {
@@ -912,7 +923,7 @@ priv fn wait_block(
 /// in `sources[0..end]`, waits until no firer holds a pin, then resets the channel nodes for the
 /// next round. A node a firer claimed is only read under its lock before the drain and rewritten
 /// after it, so a firer still reading it (its wake word, pin and close-chain link) never races a
-/// write. A channel whose claim moved an item into its slot is marked as holding it.
+/// write. An arm whose claim moved an item is marked as holding or having sent it.
 priv fn wait_teardown(mut s: IoSlot, sources: [WaitSource], end: u64, firing_a: u64) {
     for i in 0u64..end {
         if io_slot_find(s, sources[i]) is .Some(slot) {
@@ -921,7 +932,7 @@ priv fn wait_teardown(mut s: IoSlot, sources: [WaitSource], end: u64, firing_a: 
                 if r.kind == WAIT_KIND_INBOX {
                     inbox_unlink(r.cell)
                 } else if chan_arm_unlink(r.cell) == CHAN_WAIT_ITEM {
-                    std.rt.atomic_store_at<u32>(r.cell + ARM_HELD, 1u32, Ordering.Release)
+                    arm_state_set(r.cell, if arm_state(r.cell) == ARM_SEND_OFFER { ARM_SEND_SENT } else { ARM_RECV_HELD })
                 }
             }
         }
@@ -957,33 +968,57 @@ priv fn wait_decode(claim: u32) -> WaitOutcome {
 // item into the arm's slot, and only [[IoSlot.chan_recv]] / [[IoSlot.remove_chan]] (generic again)
 // take it out. The arm's [[ChanAddrs]] were computed for the real `T`.
 
-/// Arm layout (heap, owned by its slot row): the [[ChanWait]] node at `+0`, `held: u32` (the slot
-/// holds a handed-off item) at `+56`, the allocation alignment at `+60`, the channel's
+/// Arm layout (heap, owned by its slot row): the [[ChanWait]] node at `+0`, `state: u32` (an `ARM_*`
+/// state) at `+56`, the allocation alignment at `+60`, the channel's
 /// [[ChanAddrs]] at `+64`, the item slot from [[ARM_SLOT]] rounded up to `T`'s alignment.
-priv const ARM_HELD: u64 = 56u64;
+priv const ARM_STATE: u64 = 56u64;
 priv const ARM_ALIGN: u64 = 60u64;
 priv const ARM_ADDRS: u64 = 64u64;
 priv const ARM_SLOT: u64 = 128u64;
 
+/// A receive arm with an empty slot, or with an item a send handed to it.
+priv const ARM_RECV: u32 = 0u32;
+priv const ARM_RECV_HELD: u32 = 1u32;
+/// A send arm with nothing to send (never ready), with an item on offer in its slot, or whose item the
+/// channel took.
+priv const ARM_SEND_IDLE: u32 = 2u32;
+priv const ARM_SEND_OFFER: u32 = 3u32;
+priv const ARM_SEND_SENT: u32 = 4u32;
+
+@inline priv fn arm_state(arm: u64) -> u32 { std.rt.atomic_load_at<u32>(arm + ARM_STATE, Ordering.Acquire) }
+@inline priv fn arm_state_set(arm: u64, state: u32) { std.rt.atomic_store_at<u32>(arm + ARM_STATE, state, Ordering.Release) }
+
+/// Whether the locked queue would let an arm in `state` finish without waiting.
+@inline
+priv fn arm_can_finish(q: ChanQueue<u8>, state: u32) -> bool {
+    q.closed || if state == ARM_SEND_OFFER { q.max_cap == 0u64 || queue_len<u8>(q) < q.max_cap } else { queue_len<u8>(q) > 0u64 }
+}
+
 @inline priv fn arm_addrs(arm: u64) -> ChanAddrs { std.rt.cell_load_at<ChanAddrs>(arm + ARM_ADDRS) }
 
-/// Whether the arm's channel would let a receive finish now: it holds a handed-off item, or its
-/// queue has an item or is closed.
+/// Whether the arm would finish now: a receive arm when it holds a handed-off item or its queue has
+/// one, a send arm when its item went out or there is room for it, and either when the channel is
+/// closed.
 priv fn chan_arm_ready(arm: u64) -> bool {
-    if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 { return true }
+    let state = arm_state(arm);
+    if state == ARM_RECV_HELD || state == ARM_SEND_SENT { return true }
+    if state == ARM_SEND_IDLE { return false }
     chan_with_lock<u8, bool>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, bool) {
-        let ready = q.closed || queue_len<u8>(q) > 0u64;
+        let ready = arm_can_finish(q, state);
         (q, ready)
     })
 }
 
 /// Registers the arm on its channel for one round: a fresh node (claim word `claim_a`,
-/// optional poll wake cell, `tag`), then, under the channel lock, a claim if an item is queued or the
-/// channel closed (the item stays queued), else a link at the waiter tail unless the waiter is
-/// already claimed. An arm that holds an item is never linked (a second hand-off would overwrite
-/// it); it claims at once.
+/// optional poll wake cell, `tag`), then, under the channel lock, a claim if the arm could finish at
+/// once (items stay where they are), else a link at the waiter tail unless the waiter is
+/// already claimed. A receive arm that holds an item is never linked (a second hand-off would
+/// overwrite it) and neither is a send arm whose item went out; both claim at once. A send arm with
+/// nothing to send stays out of the round.
 priv fn chan_arm_link(arm: u64, claim_a: u64, poll_cell: u64, tag: u32) {
-    if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
+    let state = arm_state(arm);
+    if state == ARM_SEND_IDLE { return }
+    if state == ARM_RECV_HELD || state == ARM_SEND_SENT {
         let _ = wait_claim(claim_a, tag);
         return
     }
@@ -992,7 +1027,7 @@ priv fn chan_arm_link(arm: u64, claim_a: u64, poll_cell: u64, tag: u32) {
     chan_with_lock<u8, ()>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, ()) {
         let n = chan_wait_load(arm);
         shared_check_live(n.linked == CHAN_WAIT_IDLE && n.next == 0u64 && n.prev == 0u64);
-        if q.closed || queue_len<u8>(q) > 0u64 {
+        if arm_can_finish(q, state) {
             let _ = chan_wait_claim(n);
         } else if std.rt.atomic_load_at<u32>(n.claim_a, Ordering.Acquire) == 0u32 {
             n.prev = q.waiter_tail;
@@ -1010,7 +1045,7 @@ priv fn chan_arm_link(arm: u64, claim_a: u64, poll_cell: u64, tag: u32) {
 }
 
 /// Unlinks the arm's node if it is still linked and answers the state it ended in
-/// (`CHAN_WAIT_ITEM` when a send moved an item into the slot). A claimed node is left untouched
+/// (`CHAN_WAIT_ITEM` when a peer moved an item into or out of the slot). A claimed node is left untouched
 /// until [[chan_arm_reset]], after the drain.
 priv fn chan_arm_unlink(arm: u64) -> u32 {
     chan_with_lock<u8, u32>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, u32) {
