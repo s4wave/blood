@@ -2667,6 +2667,15 @@ test "query root keeps non-member package as its own root and checks its code" {
                 Result.Err { error } => ["<err>", error.clone()]
             }
             assert c73_chk_root_abs == []
+            // A file named through a symlinked directory, as every path below macOS's `/tmp` is.
+            let c73_alias = "$dir/c73-alias"
+            kf_make_symlink(fs_c73_slash, c73_alias)?
+            std.sys.Fs.write("$fs_c73_slash/main.blood", std.bytes.of_str("namespace slash;\n"))?
+            let c73_chk_alias: Vec<str> = match qv2_normalize_cmd_in(mut disk, fs_c73_slash, fs_c73_slash, Command.Check { names: ["$c73_alias/main.blood", "$c73_alias/none.blood"] }) {
+                Result.Ok { value } => if value is Command.Check { names } { names.clone() } else { ["<non-check>"] }
+                Result.Err { error } => ["<err>", error.clone()]
+            }
+            assert c73_chk_alias == ["$fs_c73_slash/main.blood", "$c73_alias/none.blood"]
             let c73_chk_root_bsdot: Vec<str> = match qv2_normalize_cmd_in(mut disk, fs_c73_bs, fs_c73_bs, Command.Check { names: [".\\"] }) {
                 Result.Ok { value } => if value is Command.Check { names } { names.clone() } else { ["<non-check>"] }
                 Result.Err { error } => ["<err>", error.clone()]
