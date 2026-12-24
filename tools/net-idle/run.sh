@@ -15,11 +15,15 @@ cpu_ms() {
   fi
 }
 for _ in $(seq 600); do
-  grep -q '^idle' "$out" && break
+  grep -Eq '^(idle|failed)' "$out" && break
   kill -0 "$pid"
   sleep 0.1
 done
-grep -q '^idle' "$out"
+if ! grep -q '^idle' "$out" || grep -q '^failed' "$out"; then
+  echo "the connections were not all made:"
+  sort "$out" | uniq -c | sort -rn | head
+  exit 1
+fi
 sleep 2
 before=$(cpu_ms); sleep 10; after=$(cpu_ms)
 if [ -r "/proc/$pid/status" ]; then threads=$(awk '/^Threads/ { print $2 }' "/proc/$pid/status"); else threads=$(($(ps -M -p "$pid" | wc -l) - 1)); fi
