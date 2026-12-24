@@ -80,6 +80,8 @@ priv const TASK_GUARD_BYTES: u64 = 16384u64
 priv const TASK_SLAB_STACKS: u64 = 64u64
 /// Linux 6.13: makes pages fault without splitting the mapping, as `mprotect` would.
 priv const MADV_GUARD_INSTALL: i32 = 102
+/// Linux: drop the pages now.
+priv const MADV_DONTNEED_LINUX: i32 = 4
 
 @target(os = "linux", os = "macos")
 priv shareable extern service TaskSwitchSys {
@@ -108,6 +110,24 @@ priv fn task_pinned() -> bool { tls_get(TLS_TASK_PIN) != 0u64 }
 pub fn task_current() -> u64 {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return 0u64 }
     tls_get(TLS_TASK)
+}
+
+/// Gives the pages of the free stack whose record is `t` back to the system. They read as zero when next
+/// touched.
+@overflow(wrap)
+priv fn task_stack_release(t: u64) {
+    if std.os.target_os() >= 2u8 { return }
+    let low = t + TASK_REC_BYTES - TASK_STACK_BYTES + TASK_GUARD_BYTES
+    let bytes = TASK_STACK_BYTES - TASK_GUARD_BYTES
+    provide { std.rt.RtSys } {
+        if std.os.linux() { let _ = std.rt.RtSys.madvise(low, bytes, MADV_DONTNEED_LINUX) } else {
+            // macOS keeps counting pages after `madvise`, so map fresh ones in their place.
+            let _ = std.rt.RtSys.mmap(
+                low, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_FIXED | std.rt.MAP_NORESERVE, -1, 0u64,
+            )
+        }
+    }
 }
 
 /// Maps one slab of stacks with a guard at the foot of each and returns its base, or `0` when the

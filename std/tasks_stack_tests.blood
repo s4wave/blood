@@ -274,3 +274,32 @@ test "stackful tasks yielding in C callbacks let another task run" {
         assert std.sync.Atomic.into_inner(move flag) == 1
     }
 }
+
+priv fn stack_deep(n: u64) -> u64 { if n == 0 { 0 } else { std.u64.black_box(n) + stack_deep(n - 1) } }
+
+test "stacks no task needs give their pages back, and serve again" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        for round in 0u64..3 {
+            let gate = std.sync.Channel.new<u64>(0)
+            let sum = std.sync.Atomic.new(0u64)
+            scope {
+                let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+                // Each waits with a deep stack behind it, so no two share one and each touches many pages.
+                for _ in 0u64..3000 { kids.push_linear(fork { sum.fetch_add(stack_deep(200) + stack_take(gate), .SeqCst); () }) }
+                std.sync.Channel.close(gate)
+                stack_join_all(move kids)
+            }
+            std.sync.Channel.release(move gate)
+            assert std.sync.Atomic.into_inner(move sum) == 3000 * 20100
+            if !std.rt.task_sched_ready() { return }
+            // The last workers share their stacks as they go to sleep, and 100 ms later one takes the pages.
+            let left = for _ in 0u64..100 {
+                std.sys.Clock.sleep(std.time.millis(100))
+                let warm = std.rt.task_stacks_warm()
+                if warm == 0 { break 0 }
+            } else { std.rt.task_stacks_warm() }
+            assert left == 0
+        }
+    }
+}
