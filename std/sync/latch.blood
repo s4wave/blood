@@ -191,6 +191,33 @@ pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
     }
 }
 
+/// Like [[Latch.wait]], but gives up and returns `false` after `timeout_ns` nanoseconds when given, or as
+/// soon as the calling task's scope (or an enclosing one) is cancelled. A released latch wins over
+/// both. On WASM, which cannot block, a closed latch answers `false` at once. Traps if the latch is or
+/// becomes poisoned.
+pub fn Latch.wait_cancel(l: Latch, timeout_ns: Option<u64>) -> bool {
+    if l.try_wait() { return true }
+    if timeout_ns is .Some(0u64) { return false }
+    if std.rt.fibers_active() || std.os.target_os() == 3u8 {
+        let got: bool = l.done.wait_cancel(timeout_ns);
+        latch_check_unpoisoned(l);
+        return got
+    }
+    // Cancelling bumps the word the waiter parks on, so it parks on `done.wake`, a plain counter, and
+    // never on `done.state`, where a bump would read as [[WAIT_FLAG_SET]].
+    let addr: u64 = atomic_addr_of(l.done.wake);
+    let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0u64 };
+    loop (left: Option<u64> = timeout_ns) {
+        let seq: u32 = wait_flag_wake_seq(l.done);
+        // Poisoning marks the latch before it bumps `state`, so the mark is read after it.
+        let st: u32 = l.done.state.load(Ordering.SeqCst);
+        latch_check_unpoisoned(l);
+        if (st & WAIT_FLAG_SET) != 0u32 { break true }
+        if left is .Some(0u64) || !std.rt.park_cancel(addr, seq, left) { break l.try_wait() }
+        continue(wait_flag_left(timeout_ns, start, 0u64))
+    }
+}
+
 /// Decrements the latch count by `1` (saturating at `0`) and blocks until the count reaches `0`.
 @inline
 pub fn Latch.arrive_and_wait(l: Latch) {
