@@ -463,6 +463,18 @@ priv fn th_test_count_open_fds() -> u64 needs { std.os.Libc } {
     n
 }
 
+/// The fewest descriptors open at once within 20 ms. The pool reads `/proc` and cgroup files on its own
+/// threads, so one count can include a file that is about to close. A leaked descriptor is in all of them.
+priv fn th_test_settled_open_fds() -> u64 needs { std.os.Libc, ThreadSys } {
+    let start: u64 = std.rt.monotonic_ns()
+    let least: u64 = th_test_count_open_fds()
+    while std.rt.monotonic_ns() - start < 20_000_000u64 {
+        let _ = ThreadSys.yield_now()
+        least = std.num.min<u64>(least, th_test_count_open_fds())
+    }
+    least
+}
+
 // Shared scratch offsets for the concurrent wake-pipe test (`th_test_alloc_zeroed()`).
 priv const TH_T_ARR: u64 = 0u64;
 priv const TH_T_GO: u64 = 8u64;
@@ -590,7 +602,7 @@ test "term_wake_open and term_wake_close serialize concurrent Libc callers and r
         }
         let warm: u32 = std.rt.atomic_swap_at<u32>(st, 0u32, std.sync.Ordering.AcqRel)
         let init_ok: bool = ew == 0i32 && base != 0u64 && warm == 1u32
-        let fds_before: u64 = th_test_count_open_fds()
+        let fds_before: u64 = th_test_settled_open_fds()
 
         // 1. 48 barrier rounds over raw OS pthreads (adapting to however many up to 4 could be
         //    spawned, with bounded abortable waits so low `pids.max` runners never hang).
@@ -695,7 +707,7 @@ test "term_wake_open and term_wake_close serialize concurrent Libc callers and r
                 && fin_ok == TH_WAKE_FINISHED && r2_closed && w2_closed && c2 == 0i32
         }
 
-        let fds_after: u64 = th_test_count_open_fds()
+        let fds_after: u64 = th_test_settled_open_fds()
         let clean: bool = base != 0u64
             && th_get_fd_acq(base, TH_OFF_USER_WAKE_R) == -1i32
             && th_get_fd_acq(base, TH_OFF_USER_WAKE_W) == -1i32
