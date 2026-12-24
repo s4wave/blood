@@ -39,8 +39,20 @@ priv const S_INJ_LOCK: u64 = 512u64
 priv const S_INJ_HEAD: u64 = 520u64
 priv const S_INJ_TAIL: u64 = 528u64
 priv const S_INJ_LEN: u64 = 536u64
+/// Free stacks. Warm ones still hold the pages their last task touched and are linked through
+/// [[T_NEXT]]. Cold ones hold none, so their addresses are kept in an array beside them.
+/// [[S_WARM_LOW]] is the fewest warm stacks since the last trim: so many went unneeded.
 priv const S_STACK_LOCK: u64 = 640u64
-priv const S_STACK_FREE: u64 = 648u64
+priv const S_WARM_HEAD: u64 = 648u64
+priv const S_WARM_LEN: u64 = 680u64
+priv const S_WARM_LOW: u64 = 688u64
+priv const S_COLD_AT: u64 = 696u64
+priv const S_COLD_LEN: u64 = 704u64
+priv const S_COLD_CAP: u64 = 712u64
+/// When to look at the warm stacks again (`u64.MAX` while there are none), and how many are still to
+/// be trimmed.
+priv const S_TRIM_AT: u64 = 720u64
+priv const S_TRIM_LEFT: u64 = 728u64
 /// Worker threads with no block to run, linked through their `SP_*` nodes.
 priv const S_SPARE_LOCK: u64 = 656u64
 priv const S_SPARE_HEAD: u64 = 664u64
@@ -63,6 +75,8 @@ priv const W_NEXT: u64 = 40u64
 priv const W_TICK: u64 = 48u64
 priv const W_FREE: u64 = 56u64
 priv const W_FREE_LEN: u64 = 64u64
+/// The oldest of the kept stacks.
+priv const W_FREE_TAIL: u64 = 72u64
 priv const W_WAKE: u64 = 128u64
 priv const W_IDLE_NEXT: u64 = 136u64
 /// The tick the watcher last saw here. Only the search's holder uses it.
@@ -86,6 +100,10 @@ priv const WAKE_RETIME: u32 = 2u32
 
 /// How many stacks a worker keeps for its next tasks before it shares them.
 priv const W_FREE_MAX: u64 = 64u64
+/// How long a warm stack goes unneeded before its pages go back to the system, and how many go in one
+/// slice, after which the trimming worker looks for work again.
+priv const STACK_TRIM_NS: u64 = 100000000u64
+priv const STACK_TRIM_SLICE: u64 = 32u64
 /// How often a worker takes a shared or queued task ahead of the one just woken, and looks at the
 /// timers, so a pair of tasks waking each other cannot starve the rest.
 priv const SCHED_FAIR_TICKS: u64 = 61u64
@@ -276,6 +294,7 @@ priv fn sched_retime(s: u64) {
 /// queues work does the reverse, so either it sees a worker to wake or this look sees the work.
 @overflow(wrap)
 priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
+    worker_share_stacks(s, w)
     idle_push(s, w)
     if mine { std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst) }
     std.sync.fence(std.sync.Ordering.SeqCst)
@@ -293,7 +312,9 @@ priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
             let _ = std.rt.atomic_cas_at<u32>(w + W_WAKE, WAKE_RETIME, WAKE_NONE, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
             continue
         }
-        let due = if keeper { std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
+        let timer = if keeper { std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
+        let trim = if keeper { std.rt.atomic_load_at<u64>(s + S_TRIM_AT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
+        let due = std.num.min<u64>(timer, trim)
         if due == std.u64.MAX {
             std.rt.park_u32_raw(w + W_WAKE, WAKE_NONE)
             continue
@@ -301,6 +322,10 @@ priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
         let now = std.rt.monotonic_ns()
         if due > now {
             park_u32_timeout_raw(w + W_WAKE, WAKE_NONE, due - now)
+            continue
+        }
+        if timer > now {
+            stack_trim(s, now)
             continue
         }
         if idle_leave(s, w) { break false }
@@ -606,22 +631,14 @@ priv fn task_stack_take(s: u64) -> u64 {
         }
     }
     task_spin_lock(s + S_STACK_LOCK)
-    let t = rt_load_u64(s, S_STACK_FREE)
-    if t != 0u64 { rt_store_u64(s, S_STACK_FREE, rt_load_u64(t, T_NEXT)) }
+    let t = warm_pop_locked(s)
+    let got = if t != 0u64 { t } else { cold_pop_locked(s) }
     task_spin_unlock(s + S_STACK_LOCK)
-    if t != 0u64 { return t }
+    if got != 0u64 { return got }
     let base = task_slab_map()
     if base == 0u64 { return 0u64 }
-    let (first, last): (u64, u64) = (0u64, 0u64)
-    for i in 1u64..TASK_SLAB_STACKS {
-        let rec = base + (i + 1u64) * TASK_STACK_BYTES - TASK_REC_BYTES
-        rt_store_u64(rec, T_NEXT, first)
-        if last == 0u64 { last = rec }
-        first = rec
-    }
     task_spin_lock(s + S_STACK_LOCK)
-    rt_store_u64(last, T_NEXT, rt_load_u64(s, S_STACK_FREE))
-    rt_store_u64(s, S_STACK_FREE, first)
+    for i in 1u64..TASK_SLAB_STACKS { cold_push_locked(s, base + (i + 1u64) * TASK_STACK_BYTES - TASK_REC_BYTES) }
     task_spin_unlock(s + S_STACK_LOCK)
     base + TASK_STACK_BYTES - TASK_REC_BYTES
 }
@@ -632,15 +649,127 @@ priv fn task_stack_take(s: u64) -> u64 {
 priv fn task_stack_give(s: u64, w: u64, t: u64) {
     let kept = if w == 0u64 { W_FREE_MAX } else { rt_load_u64(w, W_FREE_LEN) }
     if kept < W_FREE_MAX {
+        if kept == 0u64 { rt_store_u64(w, W_FREE_TAIL, t) }
         rt_store_u64(t, T_NEXT, rt_load_u64(w, W_FREE))
         rt_store_u64(w, W_FREE, t)
         rt_store_u64(w, W_FREE_LEN, kept + 1u64)
         return
     }
+    stack_share(s, t, t, 1u64)
+}
+
+/// Shares the stacks `w` keeps before it sleeps, so none stays warm behind an idle worker.
+@overflow(wrap)
+priv fn worker_share_stacks(s: u64, w: u64) {
+    let kept = rt_load_u64(w, W_FREE_LEN)
+    if kept == 0u64 { return }
+    let head = rt_load_u64(w, W_FREE)
+    rt_store_u64(w, W_FREE, 0u64)
+    rt_store_u64(w, W_FREE_LEN, 0u64)
+    stack_share(s, head, rt_load_u64(w, W_FREE_TAIL), kept)
+}
+
+/// Adds the `n` stacks linked from `head` to `tail` to the warm ones, and sees to it that some
+/// sleeper looks at them later.
+@overflow(wrap)
+priv fn stack_share(s: u64, head: u64, tail: u64, n: u64) {
     task_spin_lock(s + S_STACK_LOCK)
-    rt_store_u64(t, T_NEXT, rt_load_u64(s, S_STACK_FREE))
-    rt_store_u64(s, S_STACK_FREE, t)
+    rt_store_u64(tail, T_NEXT, rt_load_u64(s, S_WARM_HEAD))
+    rt_store_u64(s, S_WARM_HEAD, head)
+    rt_store_u64(s, S_WARM_LEN, rt_load_u64(s, S_WARM_LEN) + n)
+    let first = std.rt.atomic_load_at<u64>(s + S_TRIM_AT, std.sync.Ordering.SeqCst) == std.u64.MAX
+    if first { std.rt.atomic_store_at<u64>(s + S_TRIM_AT, add_sat_u64(std.rt.monotonic_ns(), STACK_TRIM_NS), std.sync.Ordering.SeqCst) }
     task_spin_unlock(s + S_STACK_LOCK)
+    if first { sched_retime(s) }
+}
+
+@overflow(wrap)
+priv fn warm_pop_locked(s: u64) -> u64 {
+    let t = rt_load_u64(s, S_WARM_HEAD)
+    if t == 0u64 { return 0u64 }
+    let len = rt_load_u64(s, S_WARM_LEN) - 1u64
+    rt_store_u64(s, S_WARM_HEAD, rt_load_u64(t, T_NEXT))
+    rt_store_u64(s, S_WARM_LEN, len)
+    if len < rt_load_u64(s, S_WARM_LOW) { rt_store_u64(s, S_WARM_LOW, len) }
+    t
+}
+
+@overflow(wrap)
+priv fn cold_pop_locked(s: u64) -> u64 {
+    let len = rt_load_u64(s, S_COLD_LEN)
+    if len == 0u64 { return 0u64 }
+    rt_store_u64(s, S_COLD_LEN, len - 1u64)
+    rt_load_u64(rt_load_u64(s, S_COLD_AT), (len - 1u64) * 8u64)
+}
+
+@overflow(wrap)
+priv fn cold_push_locked(s: u64, t: u64) {
+    let len = rt_load_u64(s, S_COLD_LEN)
+    let cap = rt_load_u64(s, S_COLD_CAP)
+    if len == cap {
+        let next = if cap == 0u64 { 512u64 } else { cap * 2u64 }
+        let grown = rt_alloc_host(next * 8u64)
+        if grown == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+        let old = rt_load_u64(s, S_COLD_AT)
+        if old != 0u64 {
+            rt_memcpy(grown, 0u64, old, 0u64, len * 8u64)
+            rt_free_host(old)
+        }
+        rt_store_u64(s, S_COLD_AT, grown)
+        rt_store_u64(s, S_COLD_CAP, next)
+    }
+    rt_store_u64(rt_load_u64(s, S_COLD_AT), len * 8u64, t)
+    rt_store_u64(s, S_COLD_LEN, len + 1u64)
+}
+
+/// One slice of trimming, for the sleeper that keeps the deadlines. Every [[STACK_TRIM_NS]] it marks
+/// the warm stacks that went unneeded since the last time and takes their pages, a few at a time. It
+/// stops asking for a turn once none is warm, so an idle program sleeps.
+@overflow(wrap)
+priv fn stack_trim(s: u64, now: u64) {
+    task_spin_lock(s + S_STACK_LOCK)
+    if rt_load_u64(s, S_TRIM_LEFT) == 0u64 {
+        let len = rt_load_u64(s, S_WARM_LEN)
+        let low = rt_load_u64(s, S_WARM_LOW)
+        rt_store_u64(s, S_WARM_LOW, len - low)
+        rt_store_u64(s, S_TRIM_LEFT, low)
+        // Until the slices are done the deadline stays in the past, which asks for the next one.
+        if low == 0u64 { std.rt.atomic_store_at<u64>(s + S_TRIM_AT, if len == 0u64 { std.u64.MAX } else { now + STACK_TRIM_NS }, std.sync.Ordering.SeqCst) }
+    }
+    let (first, n): (u64, u64) = (0u64, 0u64)
+    while n < STACK_TRIM_SLICE && rt_load_u64(s, S_TRIM_LEFT) != 0u64 {
+        let t = rt_load_u64(s, S_WARM_HEAD)
+        if t == 0u64 {
+            rt_store_u64(s, S_TRIM_LEFT, 0u64)
+            break
+        }
+        rt_store_u64(s, S_WARM_HEAD, rt_load_u64(t, T_NEXT))
+        rt_store_u64(s, S_WARM_LEN, rt_load_u64(s, S_WARM_LEN) - 1u64)
+        rt_store_u64(s, S_TRIM_LEFT, rt_load_u64(s, S_TRIM_LEFT) - 1u64)
+        rt_store_u64(t, T_NEXT, first)
+        first = t
+        n = n + 1u64
+    }
+    if n != 0u64 && rt_load_u64(s, S_TRIM_LEFT) == 0u64 { std.rt.atomic_store_at<u64>(s + S_TRIM_AT, now + STACK_TRIM_NS, std.sync.Ordering.SeqCst) }
+    task_spin_unlock(s + S_STACK_LOCK)
+    while first != 0u64 {
+        let t = first
+        first = rt_load_u64(t, T_NEXT)
+        // A stack whose pages the system would not take stays usable, and cold is only a hint then.
+        task_stack_release(t)
+        task_spin_lock(s + S_STACK_LOCK)
+        cold_push_locked(s, t)
+        task_spin_unlock(s + S_STACK_LOCK)
+    }
+}
+
+/// How many free stacks still hold pages, for tests.
+pub fn task_stacks_warm() -> u64 {
+    let s = task_sched()
+    task_spin_lock(s + S_STACK_LOCK)
+    let n = rt_load_u64(s, S_WARM_LEN)
+    task_spin_unlock(s + S_STACK_LOCK)
+    n
 }
 
 /// Runs `code` over the `pay`-byte packet at `env` as a new task counted on `live`, which the caller
@@ -857,6 +986,7 @@ priv fn task_sched_make() -> u64 {
     rt_store_u64(s, S_LOT, s + lot_at)
     rt_store_u64(s, S_WIDTH, width)
     rt_store_u64(s, S_TIMER_NEXT, std.u64.MAX)
+    rt_store_u64(s, S_TRIM_AT, std.u64.MAX)
     // Worker threads allocate, so settle how a foreign free reaches its owner first.
     rt_latch_slow_free()
     s
