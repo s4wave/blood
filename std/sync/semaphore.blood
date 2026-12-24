@@ -301,6 +301,46 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     sem_wait_timed_native(s, n, timeout_ns, std.rt.monotonic_ns())
 }
 
+/// Like [[Semaphore.acquire]], but gives up and returns `false` after `timeout_ns` nanoseconds when
+/// given, or as soon as the calling task's scope (or an enclosing one) is cancelled. A `false` caller
+/// holds no permits. Permits that are free win over a cancelled scope and an elapsed timeout.
+///
+/// [[Semaphore.acquire]] and [[Semaphore.with_permit]] ignore cancellation, so work that must finish,
+/// such as flushing a log, can still take its turn. On WASM, which cannot block, a wait answers
+/// `false` at once.
+pub fn Semaphore.acquire_cancel(s: Semaphore, n: u64, timeout_ns: Option<u64>) -> bool {
+    if s.try_acquire(n) { return true }
+    if timeout_ns is .Some(0u64) { return false }
+    let fibers: bool = std.rt.fibers_active();
+    if !fibers && std.os.target_os() == 3u8 { return false }
+    sem_wait_cancel(s, n, timeout_ns, fibers)
+}
+
+@cold
+priv fn sem_wait_cancel(s: Semaphore, n: u64, timeout_ns: Option<u64>, fibers: bool) -> bool {
+    let seq_addr: u64 = atomic_addr_of(s.seq);
+    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
+    defer {
+        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
+    }
+    // Fibers share one virtual timer for the whole wait; threads and tasks watch the clock.
+    let timer: u64 = if fibers && timeout_ns is .Some(ns) { std.rt.vm_wait_arm(seq_addr, ns) } else { 0u64 };
+    defer std.rt.vm_wait_disarm(timer);
+    let start: u64 = if !fibers && timeout_ns is .Some { std.rt.monotonic_ns() } else { 0u64 };
+    loop {
+        let seq: u32 = s.seq.load(Ordering.Acquire);
+        fence(Ordering.SeqCst);
+        if s.try_acquire(n) { break true }
+        let live: bool = if fibers {
+            sync_park_fiber(seq_addr, seq, timer, timeout_ns is .Some)
+        } else {
+            let left: u64 = wait_flag_left(timeout_ns, start, 0u64) ?? SEM_WRAP_SLICE_NS;
+            if left == 0u64 { false } else { std.rt.park_cancel(seq_addr, seq, .Some(if left < SEM_WRAP_SLICE_NS { left } else { SEM_WRAP_SLICE_NS })) }
+        };
+        if !live { break s.try_acquire(n) }
+    }
+}
+
 /// Releases `n` permits back to `s` (`n == 0` is a no-op) and wakes all waiting callers when at
 /// least one waiter is parked. Traps if the semaphore is poisoned.
 ///

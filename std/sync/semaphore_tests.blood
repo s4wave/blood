@@ -757,27 +757,23 @@ test "Semaphore: unwind repair wakes parked waiters and poisons all subsequent o
     }
 }
 
-// ---- skipped repros: a blocked `acquire` ignores cancellation ----
+// ---- cancellation ends a wait ----
 
-@skip("known concurrency gap: Semaphore.acquire ignores with_timeout cancellation")
-@tag("known-bug", "concurrency-repro")
 @timeout(ms: 2000)
-test "repro: with_timeout cancels a blocked Semaphore.acquire without hanging" {
+test "with_timeout ends a blocked Semaphore.acquire_cancel" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let sem = Semaphore.new(0u64);
     let timed_out: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
-            with_timeout(std.time.millis(50)) { sem.acquire(1u64); }
+            with_timeout(std.time.millis(50)) { let _ = sem.acquire_cancel(1u64, .None); }
             false
         } catch { std.tasks.Timeout {} => true }
     };
     assert timed_out && sem.available_permits() == 0u64;
 }
 
-@skip("known concurrency gap: Semaphore.acquire ignores scope cancellation")
-@tag("known-bug", "concurrency-repro")
 @timeout(ms: 2000)
-test "repro: scope cancellation wakes a forked Semaphore.acquire" {
+test "cancelling the scope ends a forked Semaphore.acquire_cancel" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let sem = Semaphore.new(0u64);
     let ready = WaitFlag.new();
@@ -787,12 +783,11 @@ test "repro: scope cancellation wakes a forked Semaphore.acquire" {
             let tok = std.tasks.scope_token();
             let t = fork {
                 ready.notify_all();
-                sem.acquire(1u64);
+                let _ = sem.acquire_cancel(1u64, .None);
             };
             let _ = ready.wait_timeout(1_000_000_000u64);
             sem_t_sleep_ms(10u64);
             tok.cancel();
-            // Today the waiter stays parked and this join never returns.
             let _ = std.tasks.Task.join(move t);
         }
     }
