@@ -250,6 +250,8 @@ priv const std.NET_SO_ACCEPTCONN: i32 = match std.os.target() { .Linux => 30i32,
 priv const NET_DARWIN_TCPS_LISTEN: i32 = 1
 /// `SO_TYPE` (`3` Linux, `0x1008` Darwin/Windows, `0` WASM).
 priv const std.NET_SO_TYPE: i32 = match std.os.target() { .Linux => 3i32, .MacOs | .Windows => 4104i32, .Wasm => 0i32 };
+/// `SO_RCVLOWAT`: how many bytes `poll` waits for before it calls a socket readable.
+priv const NET_SO_RCVLOWAT: i32 = match std.os.target() { .Linux => 18, .MacOs => 0x1004, .Windows | .Wasm => 0 }
 
 /// Reads the socket's timeout option `opt` (`NET_SO_SNDTIMEO` or `NET_SO_RCVTIMEO`) through `getsockopt` and
 /// answers the monotonic instant it expires at, or `Option.None` on Windows or WASM, a negative
@@ -351,11 +353,12 @@ priv shareable extern service NetSys {
 priv const std.NET_WAIT_SLICE_MIN_NS: u64 = 20_000_000
 priv const std.NET_WAIT_SLICE_MAX_NS: u64 = 250_000_000
 
-/// Whether a socket wait has to come back from the kernel now and then: the pool needs this thread's
-/// next `std.rt.pool_block_hint()` (`std.rt.pool_host_wait_slice_ns()`), or the calling task runs in
-/// a scope, which may be cancelled meanwhile.
+/// Whether a socket wait may not stay in the kernel until it is over: a stackful task leaves its thread to
+/// others instead, the pool needs this thread's next `std.rt.pool_block_hint()`
+/// (`std.rt.pool_host_wait_slice_ns()`), or the calling task runs in a scope, which may be cancelled
+/// meanwhile.
 priv fn std.net_wait_is_sliced() -> bool {
-    std.rt.pool_host_wait_slice_ns() != 0 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
+    std.rt.task_polls_here() || std.rt.pool_host_wait_slice_ns() != 0 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
 }
 
 /// How long the next kernel wait of a call that began to wait at `began_ns` may last, `0` for as long
@@ -378,13 +381,77 @@ priv fn std.net_wait_slice_ns(began_ns: u64, pool_ns: u64) -> u64 fails { std.os
     if pool_ns == 0 { scope_ns } else { std.num.min<u64>(pool_ns, scope_ns) }
 }
 
+/// Parks the caller while the counter at `at` still holds `seen`, for at most `left_ns` (`0` for no limit). A
+/// cancel of the caller's scope adds one to the counter and wakes everyone parked there, so read `seen`
+/// before looking for what the park waits for, and look again after it. `slice_ns` bounds the park where no
+/// cancel can end it: in a scope that is cancelled already, or inside an `@export` frame. It is `0` outside
+/// a scope.
+priv fn std.net_park(at: u64, seen: u32, left_ns: u64, slice_ns: u64) {
+    if slice_ns != 0 && std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_LIVE && std.rt.cancel_poll_trackable() {
+        let node = std.rt.cancel_wait_futex_node(at)
+        if !std.rt.cancel_poll_arm(node) { return }
+        defer std.rt.cancel_wait_unregister(node)
+        return net_park_for(at, seen, left_ns)
+    }
+    net_park_for(at, seen, if left_ns == 0 || (slice_ns != 0 && slice_ns < left_ns) { slice_ns } else { left_ns })
+}
+
+priv fn net_park_for(at: u64, seen: u32, left_ns: u64) {
+    if left_ns == 0 { std.rt.park_u32(at, seen) } else { std.rt.park_u32_timeout(at, seen, left_ns) }
+}
+
+/// Has a stackful task that just found `raw` without `events` wait for them in place of its thread. It may
+/// come back early. `false` when the kernel cannot watch `raw` for tasks, and the thread must wait.
+priv fn net_park_task(raw: i32, events: i16, end_ns: Option<u64>, began_ns: Option<u64>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = if events == std.os.POLLIN { std.rt.TASK_POLL_READ } else if events == std.os.POLLOUT { std.rt.TASK_POLL_WRITE } else { return false }
+    let at = std.rt.task_poll_word(raw, dir)
+    if at == 0 { return false }
+    let seen = std.rt.atomic_load_at<u32>(at, .SeqCst)
+    // From here an event counts, also one that came after the caller looked.
+    if !std.rt.task_poll_arm(raw, dir) { return false }
+    let slice_ns = match began_ns {
+        .Some(began) => std.net_wait_slice_ns(began, 0)?,
+        .None => 0,
+    }
+    let left_ns = match end_ns {
+        .Some(end) => {
+            let now = std.rt.monotonic_ns()
+            if now >= end { return true }
+            end - now
+        },
+        .None => 0,
+    }
+    // The kernel has no event for fewer bytes than the socket's `SO_RCVLOWAT`, but a call that wants fewer
+    // may take them, so it has to look now and then.
+    if events == std.os.POLLIN && (try get_option_raw(raw, std.os.SOL_SOCKET, NET_SO_RCVLOWAT)) is .Ok(low) && low > 1 {
+        left_ns = if left_ns == 0 { std.NET_WAIT_SLICE_MIN_NS } else { std.num.min<u64>(left_ns, std.NET_WAIT_SLICE_MIN_NS) }
+    }
+    std.net_park(at, seen, left_ns, slice_ns)
+    true
+}
+
+/// `poll(2)` of `raw` for at most `step` ms, or `-1` for no limit: `.Some` when it is over, `.None` when a
+/// signal ended it.
+priv fn net_poll_once(raw: i32, events: i16, step: i32) -> Option<i32> needs { std.os.Libc } fails { std.os.Errno } {
+    let got: std.os.Attempt<i32> = {
+        let pfd: std.os.PollBatch = std.os.poll_batch(raw, events)
+        try {
+            .Done(std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), step)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+    }
+    std.os.settle(got)?
+}
+
 /// One `poll(2)` of a wait for `events` on POSIX descriptor `raw`: `.Some(true)` when it is ready,
 /// `.Some(false)` without a `poll` once the monotonic instant `end_ns` has passed, `.None` when the `poll`
 /// ended empty. With `began_ns`, the instant the call began to wait, it lasts at most
 /// [[std.net_wait_slice_ns]]: it fails `ECANCELED` when the calling task's scope is cancelled, and calls `std.rt.pool_block_hint()` after an
 /// empty slice the pool asked for, so rescue-less pools never strand. Callers must only pass `began_ns`
 /// while holding an active `std.rt.enter_blocking` bracket (so `std.rt.pool_block_hint()` cannot release
-/// `P` without a matching `std.rt.exit_blocking`).
+/// `P` without a matching `std.rt.exit_blocking`). A stackful task only looks, and then parks until the
+/// descriptor has an event ([[net_park_task]]), its scope is cancelled or `end_ns` comes.
 priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns: Option<u64>) -> Option<bool> needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         fail std.os.Errno { code: std.os.ENOSYS }
@@ -399,21 +466,17 @@ priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns:
         .None => -1,
     }
     if left == 0 { return .Some(false) }
+    if std.rt.task_polls_here() {
+        if net_poll_once(raw, events, 0)? is .Some(rc) && rc > 0 { return .Some(true) }
+        if net_park_task(raw, events, end_ns, began_ns)? { return .None }
+    }
     let step = if slice_ns == 0 {
         left
     } else {
         let cap = std.sys.poll_timeout_ms(.Some(slice_ns))
         if left < 0 || left > cap { cap } else { left }
     }
-    let got: std.os.Attempt<i32> = {
-        let pfd: std.os.PollBatch = std.os.poll_batch(raw, events)
-        try {
-            .Done(std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), step)?)
-        } catch {
-            std.os.Errno { code } => std.os.interrupted(code),
-        }
-    }
-    if std.os.settle(got)? is .Some(rc) {
+    if net_poll_once(raw, events, step)? is .Some(rc) {
         if rc > 0 { return .Some(true) }
         if pool_ns != 0 { std.rt.pool_block_hint() }
     }

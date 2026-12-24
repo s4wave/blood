@@ -14,7 +14,7 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 - `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. Calls that wait for the other side of a `std.sys.Net` or `std.sys.Unix` socket normally stop too, except in a `defer` or `errdefer`: they fail with a `std.sys.IoError` whose `kind` is `.Other { code: std.os.ECANCELED }`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`).
 
 ## Many waiting tasks
-`PoolTasks` parks an OS thread for each waiting task. `std.tasks.StackTasks` gives each task its own stack instead: a wait on a channel, mutex, flag, timer or join hands the thread to another task, so 100,000 tasks can wait on a few threads. Use it for one task per connection, stream or actor.
+`PoolTasks` parks an OS thread for each waiting task. `std.tasks.StackTasks` gives each task its own stack instead: a wait on a channel, mutex, flag, timer, join or socket hands the thread to another task, so 100,000 tasks can wait on a few threads. Use it for one task per connection, stream or actor.
 
 - Each task reserves 256 KiB of address space and uses the pages it touches: about 4 KiB for a parked task on Linux, 17 KiB on macOS.
 - A task that computes, or blocks in a system or foreign call, holds its worker thread. While others wait, a guard thread adds a worker every 10 ms, up to 256.

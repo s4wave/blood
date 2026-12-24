@@ -1,0 +1,105 @@
+/// idle holds 10,000 TCP connections that say nothing for a while, then has every one of them answer.
+/// run.sh reads what the process costs meanwhile.
+namespace idle
+
+const CONNS: u64 = 10_000
+/// How many clients connect at once, below what macOS keeps waiting for one listener.
+const DIALS: u64 = 64
+/// How many tasks share the listener. Each connection wakes them, and only one may go on to accept it.
+const ACCEPTORS: u64 = 200
+
+/// echo sends back each byte it reads until the other end closes.
+fn echo(move fd: std.os.Fd) needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    loop {
+        into.clear()
+        let got = try { std.sys.Net.recv_upto(fd, mut into, 1)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+        std.sys.Net.send(fd, into.view_of()) ?? ()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// client connects, then sends a byte and waits for it to come back each time its channel says so.
+fn client(port: u16, dials: std.sync.Semaphore, up: std.sync.Latch, turns: std.sync.Channel<u64>, back: std.sync.Channel<u64>) needs { std.sys.Net } {
+    dials.acquire(1)
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    dials.release(1)
+    up.count_down()
+    if move dialed is .Ok(fd) {
+        let into = std.bytes.Bytes.new()
+        loop {
+            if (try turns.recv()) is .Err(_) { break }
+            std.sys.Net.send(fd, [7u8]) ?? ()
+            into.clear()
+            let got = try { std.sys.Net.recv_upto(fd, mut into, 1)? } catch { std.sys.IoError { .. } => 0 }
+            back.send(got)
+            continue
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn run() needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let dials = std.sync.Semaphore.new(DIALS)
+    let up = std.sync.Latch.new(2 * CONNS)
+    let back = std.sync.Channel.new<u64>(0)
+    let taken_in = std.sync.Channel.new<std.os.Fd>(0)
+    let turns: Vec<std.sync.Channel<u64>> = Vec.new_linear()
+    for _ in 0..CONNS { turns.push_linear(std.sync.Channel.new<u64>(1)) }
+    scope {
+        let kids: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..ACCEPTORS {
+            kids.push_linear(fork {
+                for _ in 0..CONNS / ACCEPTORS {
+                    let taken = try std.sys.Net.accept(listener)
+                    if move taken is .Ok(fd) {
+                        // Nobody closes the channel while tasks still wait on it.
+                        let sent = taken_in.send(move fd)
+                        if move sent is .Err(back) { match move back {
+                            .Full { item } => std.sys.Net.close_quiet(move item)
+                            .Closed { item } => std.sys.Net.close_quiet(move item)
+                        } }
+                    }
+                }
+            })
+        }
+        for _ in 0..CONNS {
+            kids.push_linear(fork {
+                let taken = try taken_in.recv()
+                up.count_down()
+                if move taken is .Ok(fd) { echo(move fd) }
+            })
+        }
+        for i in 0..CONNS { kids.push_linear(fork { client(port, dials, up, turns.view_linear()[i], back) }) }
+        up.wait()
+        std.sys.Stdio.eprintln("idle")
+        std.sys.Clock.sleep(std.time.seconds(15))
+        // One at a time from all over the table, then all at once.
+        let start = std.sys.Clock.now()
+        for i in 0u64..1000 {
+            turns.view_linear()[i * 7919 % CONNS].send(1)
+            assert (try back.recv()) == std.Result<u64, std.sync.ChannelClosed>.Ok(1)
+        }
+        let one = (std.sys.Clock.now() - start) / 1000
+        start = std.sys.Clock.now()
+        for i in 0..CONNS { turns.view_linear()[i].send(1) }
+        for _ in 0..CONNS { assert (try back.recv()) == std.Result<u64, std.sync.ChannelClosed>.Ok(1) }
+        let all = (std.sys.Clock.now() - start) / 1_000_000
+        std.sys.Stdio.eprintln("${CONNS} connections: ${one / 1000} us for one answer, ${all} ms for all")
+        for i in 0..CONNS { std.sync.Channel.close(turns.view_linear()[i]) }
+        Vec.drain_with(move kids) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    Vec.drain_with(move turns) { move c => std.sync.Channel.release(move c) }
+    std.sync.Channel.release(move back)
+    Vec.drain_with(std.sync.Channel.into_vec(move taken_in)) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.tasks.StackTasks } {
+        try { run()? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("no listener") }
+    }
+}

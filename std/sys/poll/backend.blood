@@ -845,6 +845,16 @@ priv fn system_close(fd: i32) fails { std.sys.IoError } {
     }
 }
 
+/// One wait on a live system queue. A stackful task has the poll thread watch the queue's own descriptor
+/// and parks, so the wait may come back early and empty.
+priv fn system_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+    let left: u64 = timeout_ns ?? 0u64;
+    if timeout_ns is std.Option.Some { value: 0u64 } || !std.rt.task_polls_here() { return system_wait_kernel(mut p, mut out, timeout_ns)? };
+    let n: u64 = system_wait_kernel(mut p, mut out, std.Option.Some { value: 0u64 })?;
+    if n > 0u64 || p.interrupted { return n };
+    if std.rt.task_try_poll(p.fd, std.rt.TASK_POLL_READ, left) { system_wait_kernel(mut p, mut out, std.Option.Some { value: 0u64 })? } else { system_wait_kernel(mut p, mut out, timeout_ns)? }
+}
+
 /// Credit for one finite kernel wait that returned `0` directly from the OS (or completed a Windows
 /// empty-set sleep), capped at [[std.sys.poll_timeout_ms]]'s single-call ceiling so a clamped wait
 /// (`epoll_wait` or `WSAPoll`) is never over-credited. Returns `.None` for an unbounded wait.
@@ -881,7 +891,7 @@ priv fn poll_timeout_finish(served: Option<u64>, timeout_ns: Option<u64>) -> Opt
 /// One kernel wait on a live system queue. Its kernel services come from [[std.sys.Poll.Live]]'s
 /// `wait`, whose own body must provide them: a layer is charged for the services it answers only
 /// when its body holds a `provide`, so moving that `provide` into a helper would make the layer free.
-priv fn system_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+priv fn system_wait_kernel(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
     poll_clear_wait_status(mut p)
     if std.os.linux() {
         linux_wait(mut p, mut out, timeout_ns)?
@@ -926,10 +936,12 @@ priv fn system_wait_rescued(
 ) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
     let state = std.rt.cancel_scope_state()
     if state == std.rt.CANCEL_SCOPE_NONE {
-        if p.wake_cell == 0 && std.rt.pool_host_wait_slice_ns() == 0 {
+        // A stackful task's wait may come back early and empty, so it takes the loop that waits again.
+        let again = p.wake_cell != 0 || std.rt.task_polls_here()
+        if !again && std.rt.pool_host_wait_slice_ns() == 0 {
             return system_wait(mut p, mut out, timeout_ns)?
         }
-        let mode: PollMode = if p.wake_cell == 0 { .Plain } else { .Unscoped }
+        let mode: PollMode = if again { .Unscoped } else { .Plain }
         return system_wait_loop(mut p, mut out, timeout_ns, mode, poll_budget_now(timeout_ns))?
     }
     if state == std.rt.CANCEL_SCOPE_CANCELLED {

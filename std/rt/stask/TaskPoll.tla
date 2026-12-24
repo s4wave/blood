@@ -1,0 +1,146 @@
+------------------------------ MODULE TaskPoll ------------------------------
+(* Tasks that wait for one descriptor, and the thread that waits for all of them (poll.blood).
+
+   A descriptor has one registration in the kernel for both directions, and an event disables all of
+   it. The word `armed` holds the directions somebody waits for. A waiter sets its bit, registers what
+   the word holds and does so again until the word still says the same afterwards. The poll thread
+   clears the bits of the directions that are ready, bumps their counters, wakes the tasks parked on
+   them and registers what is left in the same way.
+
+   Checked: no task stays parked while its direction is ready and nothing is on its way to wake it. *)
+EXTENDS Integers, FiniteSets, TLC
+
+CONSTANTS Waiters, Rounds   \* the tasks, and how often each waits again
+
+Dirs == {"in", "out"}
+DirOf(w) == IF w = "w1" THEN "in" ELSE IF w = "w2" THEN "out" ELSE "in"
+
+VARIABLES
+  ready,   \* directions the descriptor is ready in; once ready, it stays so
+  kernel,  \* directions the registration watches; empty when disabled
+  armed,   \* the word of wanted directions
+  pc, moved, mask,   \* each waiter's step, whether its direction's counter moved since it read it, and
+                     \* what it registers
+  again,   \* how often each waiter still waits again
+  poll, got, left   \* the poll thread's step, the directions of its event, and what it registers
+
+vars == <<ready, kernel, armed, pc, moved, mask, again, poll, got, left>>
+
+Init ==
+  /\ ready = {}
+  /\ kernel = {}
+  /\ armed = {}
+  /\ pc = [w \in Waiters |-> "count"]
+  /\ moved = [w \in Waiters |-> FALSE]
+  /\ mask = [w \in Waiters |-> {}]
+  /\ again = [w \in Waiters |-> Rounds]
+  /\ poll = "wait"
+  /\ got = {}
+  /\ left = {}
+
+BecomeReady(d) ==
+  /\ d \notin ready
+  /\ ready' = ready \cup {d}
+  /\ UNCHANGED <<again, kernel, armed, pc, moved, mask, poll, got, left>>
+
+\* A waiter reads its counter before it arms, so an event in between shows.
+ReadCount(w) ==
+  /\ pc[w] = "count"
+  /\ moved' = [moved EXCEPT ![w] = FALSE]
+  /\ pc' = [pc EXCEPT ![w] = "arm"]
+  /\ UNCHANGED <<again, ready, kernel, armed, mask, poll, got, left>>
+
+Arm(w) ==
+  /\ pc[w] = "arm"
+  /\ armed' = armed \cup {DirOf(w)}
+  /\ mask' = [mask EXCEPT ![w] = armed \cup {DirOf(w)}]
+  /\ pc' = [pc EXCEPT ![w] = "register"]
+  /\ UNCHANGED <<again, ready, kernel, moved, poll, got, left>>
+
+Register(w) ==
+  /\ pc[w] = "register"
+  /\ kernel' = mask[w]
+  /\ pc' = [pc EXCEPT ![w] = "check"]
+  /\ UNCHANGED <<again, ready, armed, moved, mask, poll, got, left>>
+
+Check(w) ==
+  /\ pc[w] = "check"
+  /\ LET over == armed = mask[w] \/ armed = {} IN
+     /\ mask' = [mask EXCEPT ![w] = IF over THEN {} ELSE armed]
+     /\ pc' = [pc EXCEPT ![w] = IF over THEN "park" ELSE "register"]
+  /\ UNCHANGED <<again, ready, kernel, armed, moved, poll, got, left>>
+
+\* The lot compares and links under one lock.
+Park(w) ==
+  /\ pc[w] = "park"
+  /\ pc' = [pc EXCEPT ![w] = IF ~moved[w] THEN "parked" ELSE "done"]
+  /\ UNCHANGED <<again, ready, kernel, armed, moved, mask, poll, got, left>>
+
+Event ==
+  /\ poll = "wait"
+  /\ kernel \cap ready # {}
+  /\ got' = kernel \cap ready
+  /\ kernel' = {}
+  /\ poll' = "clear"
+  /\ UNCHANGED <<again, ready, armed, pc, moved, mask, left>>
+
+Clear ==
+  /\ poll = "clear"
+  /\ armed' = armed \ got
+  /\ left' = armed \ got
+  /\ poll' = "bump"
+  /\ UNCHANGED <<again, ready, kernel, pc, moved, mask, got>>
+
+Bump ==
+  /\ poll = "bump"
+  /\ moved' = [w \in Waiters |-> moved[w] \/ DirOf(w) \in got]
+  /\ poll' = "wake"
+  /\ UNCHANGED <<again, ready, kernel, armed, pc, mask, got, left>>
+
+Wake ==
+  /\ poll = "wake"
+  /\ pc' = [w \in Waiters |-> IF pc[w] = "parked" /\ DirOf(w) \in got THEN "done" ELSE pc[w]]
+  /\ poll' = IF left # {} THEN "register" ELSE "wait"
+  /\ got' = {}
+  /\ UNCHANGED <<again, ready, kernel, armed, moved, mask, left>>
+
+PollRegister ==
+  /\ poll = "register"
+  /\ kernel' = left
+  /\ poll' = "check"
+  /\ UNCHANGED <<again, ready, armed, pc, moved, mask, got, left>>
+
+PollCheck ==
+  /\ poll = "check"
+  /\ LET over == armed = left \/ armed = {} IN
+     /\ left' = IF over THEN {} ELSE armed
+     /\ poll' = IF over THEN "wait" ELSE "register"
+  /\ UNCHANGED <<again, ready, kernel, armed, pc, moved, mask, got>>
+
+\* A task that came back waits again, as a reader does between messages.
+Again(w) ==
+  /\ pc[w] = "done"
+  /\ again[w] > 0
+  /\ again' = [again EXCEPT ![w] = again[w] - 1]
+  /\ pc' = [pc EXCEPT ![w] = "count"]
+  /\ UNCHANGED <<ready, kernel, armed, moved, mask, poll, got, left>>
+
+Rest == UNCHANGED vars
+
+Next ==
+  \/ \E d \in Dirs : BecomeReady(d)
+  \/ \E w \in Waiters : ReadCount(w) \/ Arm(w) \/ Register(w) \/ Check(w) \/ Park(w) \/ Again(w)
+  \/ Event \/ Clear \/ Bump \/ Wake \/ PollRegister \/ PollCheck
+  \/ Rest
+
+Spec == Init /\ [][Next]_vars
+
+Busy(w) == pc[w] \in {"arm", "register", "check"}
+
+NoneForgotten ==
+  \A w \in Waiters :
+    pc[w] = "parked" =>
+      \/ DirOf(w) \in kernel
+      \/ poll # "wait"
+      \/ \E o \in Waiters : Busy(o)
+=============================================================================

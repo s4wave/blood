@@ -739,6 +739,14 @@ pub const TASK_STATE_ON: u32 = 2u32
 pub const TASK_STATE_UNSUPPORTED: u32 = 3u32
 /// Asks the scheduler's hook for the host's monotonic clock on WebAssembly.
 pub const TASK_OP_NOW: u64 = 3u64
+/// `POLL(fd, direction, timeout_ns)` parks the running task until a descriptor may be ready. `0` when it
+/// cannot.
+pub const TASK_OP_POLL: u64 = 4u64
+/// `TURN(fd)` answers the address of the descriptor's turn word, or `0` when tasks do not wait for it.
+pub const TASK_OP_TURN: u64 = 5u64
+/// The directions of a descriptor a task waits for one of.
+pub const TASK_POLL_READ: u64 = 1u64
+pub const TASK_POLL_WRITE: u64 = 2u64
 
 /// Whether stackful tasks are running, so parks and wakes must ask their scheduler first.
 @inline
@@ -794,6 +802,53 @@ pub fn task_sleep_until(until_ns: u64) -> bool {
         continue
     }
 }
+
+/// Whether a task runs here, so waiting for a descriptor should go through [[task_try_poll]].
+@overflow(wrap)
+pub fn task_polls_here() -> bool {
+    std.os.target_os() < 2u8 && tasks_hooked() && rt_load_u64(rt_tls_addr<RtTls>(), TLS_TASK) != 0u64
+}
+
+/// Parks the running task until descriptor `fd` may be ready in `direction`, a `TASK_POLL_*`, or `timeout_ns`
+/// passed (`0` for no limit). It may come back early, so look at the descriptor again. `false` when the
+/// caller must wait in its thread: no task runs here, it cannot leave its thread, or the kernel cannot
+/// watch this kind of descriptor.
+@overflow(wrap)
+pub fn task_try_poll(fd: i32, direction: u64, timeout_ns: u64) -> bool {
+    if fd < 0i32 || !task_polls_here() { return false }
+    task_dispatch(TASK_OP_POLL, fd.to_u64(), direction, timeout_ns) != 0u64
+}
+
+/// Has the running task take its turn on descriptor `fd`, waiting until no other task has it, and answers
+/// what [[task_turn_give]] takes. One event can wake many tasks, and a call that cannot be told to return
+/// at once, such as `accept` on a blocking listener, would hold the worker of each but the first. So a task
+/// keeps its turn from the wait to the end of that call. `0`, which waits for nobody, outside a task.
+@overflow(wrap)
+pub fn task_turn_take(fd: i32) -> u64 {
+    if fd < 0i32 || !task_polls_here() { return 0u64 }
+    let at = task_dispatch(TASK_OP_TURN, fd.to_u64(), 0u64, 0u64)
+    if at == 0u64 || (std.rt.atomic_fetch_or_at<u32>(at, TURN_TAKEN, std.sync.Ordering.SeqCst) & TURN_TAKEN) == 0u32 { return at }
+    // Whoever waited keeps saying that others may, since the wake that let it go on erased that.
+    loop {
+        if (std.rt.atomic_fetch_or_at<u32>(at, TURN_TAKEN | TURN_WANTED, std.sync.Ordering.SeqCst) & TURN_TAKEN) == 0u32 { break at }
+        let _ = task_try_park(at, TURN_TAKEN | TURN_WANTED, 0u64)
+    }
+}
+
+/// Ends the turn that [[task_turn_take]] answered `at` for.
+@overflow(wrap)
+pub fn task_turn_give(at: u64) {
+    if at == 0u64 { return }
+    let was = loop {
+        let was = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst)
+        if std.rt.atomic_cas_at<u32>(at, was, 0u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 { break was }
+    }
+    if (was & TURN_WANTED) != 0u32 { let _ = task_wake_first(at, 1u64) }
+}
+
+/// The bits of a turn word: some task has the turn, and others may be parked on the word.
+priv const TURN_TAKEN: u32 = 1u32
+priv const TURN_WANTED: u32 = 2u32
 
 /// Counts a thread into ([[ROOT_THREAD_PARKS]]) or out of a kernel park. Counted before the kernel
 /// checks the word, so a waker that reads `0` changed the word first.

@@ -2215,14 +2215,15 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
 
 /// Tasks with stacks of their own, for programs with many tasks that mostly wait.
 ///
-/// A task that waits in `std` (a channel, `Mutex`, `Semaphore`, `Latch`, `sleep`, a join or a scope's
-/// exit) leaves its worker thread to other tasks, so a hundred thousand can wait at once on
+/// A task that waits in `std` (a channel, `Mutex`, `Semaphore`, `Latch`, `sleep`, a socket, a join or a
+/// scope's exit) leaves its worker thread to other tasks, so a hundred thousand can wait at once on
 /// [[Tasks.width]] threads. Each reserves [[std.rt.TASK_STACK_BYTES]] of address space and uses the
 /// pages it touches. A task may continue on a different thread after any wait; [[job_id]] and lock
 /// ownership follow the task.
 ///
-/// A C call, a file or socket call and a long computation hold their worker, as in [[PoolTasks]],
-/// which suits short CPU-bound jobs better: starting one there switches no stack.
+/// A C call, a file call and a long computation hold their worker, as in [[PoolTasks]], which suits
+/// short CPU-bound jobs better: starting one there switches no stack. So do [[std.sys.Unix.connect]] and,
+/// on macOS, [[std.sys.Unix.accept]], which the system gives no way to wait for first.
 /// A task that waits inside a callback from C keeps its thread, and another thread takes over the
 /// worker's other tasks.
 ///
