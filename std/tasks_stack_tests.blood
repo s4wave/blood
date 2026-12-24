@@ -370,3 +370,163 @@ test "stacks no task needs give their pages back, and serve again" {
         }
     }
 }
+
+/// The kinds of wait [[stack_crowd]] puts a task into.
+priv const STACK_WAIT_LOCK: u64 = 0
+priv const STACK_WAIT_JOIN: u64 = 1
+priv const STACK_WAIT_SCOPE: u64 = 2
+priv const STACK_WAIT_LATCH: u64 = 3
+priv const STACK_WAIT_PERMIT: u64 = 4
+priv const STACK_WAIT_KINDS: u64 = 5
+
+priv fn stack_bump(lock: std.sync.Mutex<u64>) { std.sync.Mutex.with(lock) { mut v => v = v + 1 } }
+
+/// Holds `lock` until `gate` opens, and says through `locked` that it does.
+priv fn stack_hold(lock: std.sync.Mutex<u64>, locked: std.sync.Latch, gate: std.sync.Latch) {
+    std.sync.Mutex.with(lock) { mut v =>
+        locked.count_down()
+        gate.wait()
+        v = v + 1
+    }
+}
+
+/// Counts down `up`, then waits as `kind` says.
+priv fn stack_wait_as(kind: u64, lock: std.sync.Mutex<u64>, gate: std.sync.Latch, permits: std.sync.Semaphore, up: std.sync.Latch) needs { Tasks } {
+    if kind == STACK_WAIT_LOCK {
+        up.count_down()
+        stack_bump(lock)
+    } else if kind == STACK_WAIT_JOIN {
+        scope { Task.join_ok(fork { up.count_down(); gate.wait() }) }
+    } else if kind == STACK_WAIT_SCOPE {
+        // Nothing joins the child, so leaving the scope waits for it. The latch ignores the cancel.
+        scope { Task.cancel(fork { up.count_down(); gate.wait() }) }
+    } else if kind == STACK_WAIT_LATCH {
+        up.count_down()
+        assert gate.wait_cancel(.None)
+    } else {
+        up.count_down()
+        assert permits.acquire_cancel(1, .None)
+        permits.release(1)
+    }
+}
+
+/// Has n tasks wait in one way at once, and returns how many came through. The lock, the latch and
+/// every permit stay taken until all of them are about to wait, so a kind of wait that held a thread
+/// would stop the rest from starting.
+priv fn stack_crowd(kind: u64, n: u64) -> u64 needs { Tasks } {
+    let lock = std.sync.Mutex.new<u64>(0)
+    let locked = std.sync.Latch.new(1)
+    let gate = std.sync.Latch.new(1)
+    let permits = std.sync.Semaphore.new(0)
+    let up = std.sync.Latch.new(n)
+    let done = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        kids.push_linear(fork { stack_hold(lock, locked, gate) })
+        locked.wait()
+        for _ in 0..n { kids.push_linear(fork { stack_wait_as(kind, lock, gate, permits, up); done.fetch_add(1, .SeqCst); () }) }
+        up.wait()
+        assert done.load(.SeqCst) == 0
+        gate.count_down()
+        permits.release(1)
+        stack_join_all(move kids)
+    }
+    let _ = std.sync.Mutex.into_inner(move lock)
+    std.sync.Atomic.into_inner(move done)
+}
+
+test "stackful tasks wait by the thousand for locks, joins, scopes, latches and permits" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        for kind in 0u64..STACK_WAIT_KINDS { assert stack_crowd(kind, 2000) == 2000 }
+    }
+}
+
+test "stackful tasks sleep by the thousand at the same time" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let (now, most) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for i in 0u64..3000 {
+                kids.push_linear(fork {
+                    let here = now.fetch_add(1, .SeqCst) + 1
+                    if here > most.load(.SeqCst) { most.store(here, .SeqCst) }
+                    if i % 2 == 0 { std.sys.Clock.sleep(std.time.millis(300)) } else { try { sleep(std.time.millis(300))? } catch { Cancelled {} => { assert false } } }
+                    now.fetch_sub(1, .SeqCst)
+                    ()
+                })
+            }
+            stack_join_all(move kids)
+        }
+        // A sleep that held a thread would stop near the pool's limit of 253.
+        assert std.sync.Atomic.into_inner(move most) > 1000
+        assert std.sync.Atomic.into_inner(move now) == 0
+    }
+}
+
+test "cancelling a scope ends stackful waits for permits and latches, and timeouts end them too" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        let permits = std.sync.Semaphore.new(0)
+        let gate = std.sync.Latch.new(1)
+        for how in 0u64..2 {
+            let up = std.sync.Latch.new(400)
+            let gave_up = std.sync.Atomic.new(0u64)
+            let limit: Option<u64> = if how == 0 { .None } else { .Some(5_000_000) }
+            scope {
+                let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+                for i in 0u64..400 {
+                    kids.push_linear(fork {
+                        up.count_down()
+                        let got = if i % 2 == 0 { permits.acquire_cancel(1, limit) } else { gate.wait_cancel(limit) }
+                        if !got { gave_up.fetch_add(1, .SeqCst); () }
+                    })
+                }
+                up.wait()
+                if how == 0 { Task.cancel(fork { () }) }
+                stack_join_all(move kids)
+            }
+            assert std.sync.Atomic.into_inner(move gave_up) == 400
+            assert permits.available_permits() == 0 && gate.count() == 1
+        }
+        // What is free still wins inside a cancelled scope.
+        permits.release(1)
+        gate.count_down()
+        scope {
+            Task.cancel(fork { () })
+            assert permits.acquire_cancel(1, .None) && gate.wait_cancel(.None)
+        }
+        assert permits.available_permits() == 0
+    }
+}
+
+test "tasks that hold every worker leave room for others and for their timers" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        // More than the CPUs have room for, and none ever waits: each computes until another task ran.
+        let n = Tasks.width() + 3
+        for round in 0u64..3 {
+            let flag = std.sync.Atomic.new(0u64)
+            let up = std.sync.Atomic.new(0u64)
+            scope {
+                let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+                kids.push_linear(fork {
+                    while up.load(.SeqCst) < n { std.sys.Clock.sleep(std.time.millis(1)) }
+                    flag.store(1, .SeqCst)
+                })
+                for _ in 0u64..n {
+                    kids.push_linear(fork {
+                        up.fetch_add(1, .SeqCst)
+                        while flag.load(.SeqCst) == 0 { let _ = std.u64.black_box(round) }
+                    })
+                }
+                stack_join_all(move kids)
+            }
+            assert std.sync.Atomic.into_inner(move up) == n
+            assert std.sync.Atomic.into_inner(move flag) == 1
+            // The room is taken back: tasks that wait run as before.
+            assert stack_pipeline(8, 8, 200, 3) == 8 * 20100
+        }
+    }
+}

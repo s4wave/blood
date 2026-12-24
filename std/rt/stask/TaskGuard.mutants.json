@@ -1,0 +1,42 @@
+[
+  {
+    "name": "sleep without looking again",
+    "replace": [
+      [
+        "  /\\ IF Work /\\ Running >= room THEN asleep' = FALSE /\\ pcG' = \"nap\" ELSE asleep' = asleep /\\ pcG' = \"sleep\"",
+        "  /\\ asleep' = asleep /\\ pcG' = \"sleep\""
+      ]
+    ],
+    "expect": "Runs"
+  },
+  {
+    "name": "kick over the room without waking the guard",
+    "replace": [
+      [
+        "THEN free' = f /\\ asleep' = FALSE /\\ UNCHANGED <<idle, lying>>",
+        "THEN free' = f /\\ UNCHANGED <<idle, lying, asleep>>"
+      ]
+    ],
+    "expect": "Runs"
+  },
+  {
+    "name": "never make room",
+    "replace": [
+      [
+        "room' = Min(Min(room + 1, Width + held), Max)",
+        "room' = Width"
+      ]
+    ],
+    "expect": "Runs"
+  },
+  {
+    "name": "lie down over the room without waking the guard",
+    "replace": [
+      [
+        "ELSE lying' = lying - 1 /\\ asleep' = FALSE /\\ UNCHANGED <<free, idle>>",
+        "ELSE lying' = lying - 1 /\\ UNCHANGED <<free, idle, asleep>>"
+      ]
+    ],
+    "expect": "Runs"
+  }
+]
