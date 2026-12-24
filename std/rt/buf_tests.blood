@@ -273,7 +273,7 @@ priv fn latch_release_worker(job: LatchReleaseJob) -> u64 {
         job.latch, SAN_LATCH_BUSY, LATCH_TEST_BITS, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
     );
     std.rt.atomic_store_at<u32>(job.latch, LATCH_TEST_BITS | SAN_LATCH_MT, std.sync.Ordering.Release)
-    std.rt.wake_all_u32(job.latch)
+    std.rt.wake_all_u32_raw(job.latch)
     std.rt.atomic_store_at<u64>(job.published, 1u64, std.sync.Ordering.Release)
     if fast { 0u64 } else { tagged.to_u64() }
 }
@@ -2183,7 +2183,7 @@ test "rt_sanitize_init sets SAN_LATCH_MT on inherit, parks on SAN_LATCH_BUSY unt
     assert got == (ext | CACHE_SAN_INIT | CACHE_NOCACHE_ON)
     assert std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) == (settled | SAN_LATCH_MT)
     // Real contention: waiter tags SAN_LATCH_MT, parks on SAN_LATCH_BUSY, and inherits the full
-    // sanitizer bits once the initializer publishes and calls wake_all_u32 (never drops scrub/nocache).
+    // sanitizer bits once the initializer publishes and calls wake_all_u32_raw (never drops scrub/nocache).
     if pool_start() > 1u64 {
         let ready = std.sync.Atomic.new<u32>(0u32)
         let armed = std.sync.Atomic.new<u32>(0u32)
@@ -2202,7 +2202,7 @@ test "rt_sanitize_init sets SAN_LATCH_MT on inherit, parks on SAN_LATCH_BUSY unt
                     let t0: u64 = std.perf.now_ns()
                     while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
                     std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), full_san | SAN_LATCH_MT, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(root_at(ROOT_SAN_ONCE))
+                    std.rt.wake_all_u32_raw(root_at(ROOT_SAN_ONCE))
                 }
                 while std.sync.Atomic.load(ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
                 std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), SAN_LATCH_BUSY, std.sync.Ordering.Release)

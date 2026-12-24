@@ -119,7 +119,7 @@ test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes
     let got_base: u64 = 0u64
     defer {
         std.rt.atomic_store_at<u32>(rv_state_at, 2u32, std.sync.Ordering.Release)
-        std.rt.wake_all_u32(rv_state_at)
+        std.rt.wake_all_u32_raw(rv_state_at)
     }
     provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
@@ -129,7 +129,7 @@ test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes
                 let t0: u64 = std.perf.now_ns()
                 while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
                 std.rt.atomic_store_at<u32>(rv_state_at, 2u32, std.sync.Ordering.Release)
-                std.rt.wake_all_u32(rv_state_at)
+                std.rt.wake_all_u32_raw(rv_state_at)
             }
             while std.sync.Atomic.load(rv_ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
             std.rt.atomic_store_at<u32>(rv_state_at, 1u32, std.sync.Ordering.Release)
@@ -152,7 +152,7 @@ test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes
     defer {
         rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, real_fp)
         std.rt.atomic_store_at<u32>(trim_state_at, 2u32, std.sync.Ordering.Release)
-        std.rt.wake_all_u32(trim_state_at)
+        std.rt.wake_all_u32_raw(trim_state_at)
     }
     provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
@@ -163,7 +163,7 @@ test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes
                 while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
                 rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, sentinel)
                 std.rt.atomic_store_at<u32>(trim_state_at, 2u32, std.sync.Ordering.Release)
-                std.rt.wake_all_u32(trim_state_at)
+                std.rt.wake_all_u32_raw(trim_state_at)
             }
             while std.sync.Atomic.load(trim_ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
             std.rt.atomic_store_at<u32>(trim_state_at, 1u32, std.sync.Ordering.Release)
