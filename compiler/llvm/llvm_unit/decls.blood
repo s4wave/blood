@@ -337,7 +337,8 @@ priv fn collect_unit_c_decls_with_own_isa(m: BirModule, target: LlvmTarget, isa:
 /// [[DeclKind.SymbolAddr]] placeholder unless one of the unit's C records already keys it (the
 /// base set, a call's own symbol, the runtime C names and OS stubs it pulls in, the ObjC block and
 /// `stret` names): one name is declared once. A typed declaration of the same key from another
-/// unit outranks the placeholder in the shard.
+/// unit outranks the placeholder in the shard. WebAssembly keeps functions apart from data, so there
+/// the placeholder is a function. Its linker checks a prototype only where the symbol is called.
 pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops: Vec<BirOp>) {
     let declared: Set<str> = Set.new()
     for i in 0..decls.len() { declared.insert(decls[i].key.clone()); () }
@@ -348,7 +349,7 @@ pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops
                 Option.None => "@${sig.symbol}",
             }
             if !declared.contains_str(key) {
-                decls.push(symbol_addr_row(key, "${key} = external global i8"))
+                decls.push(symbol_addr_row(key, if target_is_wasm(target) { "declare void ${key}()" } else { "${key} = external global i8" }))
                 let _ = declared.insert(move key)
             }
         }

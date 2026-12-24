@@ -96,5 +96,13 @@ test "an @c_symbol whose name prefixes a sibling declaration still gets its own 
     assert decls[1].kind is RowKind.Declare { kind: DeclKind.SymbolAddr }
 }
 
+/// `wasm-ld` refuses a symbol that one object defines as a function and another names as data.
+test "an @c_symbol placeholder is a function on wasm" {
+    let decls: Vec<EmitRow> = []
+    push_c_symbol_addr_decls(mut decls, LlvmTarget.Wasm32Unknown, [cfn_addr_op("open")])
+    assert decls.len() == 1 && decls[0].text == "declare void @open()\n"
+    assert decls[0].kind is RowKind.Declare { kind: DeclKind.SymbolAddr }
+}
+
 priv fn cfn_addr_op(name: str) -> BirOp { BirOp.CCall { dst: 0, errno: Option.None, sig: cfn_word(name), args: [] } }
 
