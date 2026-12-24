@@ -830,6 +830,8 @@ priv fn system_deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoErro
 
 /// Closes a system queue's kernel descriptor; a mock queue has none.
 priv fn system_close(fd: i32) fails { std.sys.IoError } {
+    // No queue opens on WASM, and a page has no `close` to import.
+    if std.os.target() is .Wasm { return }
     if fd >= 0 {
         let failed: std.Option<i32> = provide { std.os.Libc } {
             try {

@@ -15,8 +15,8 @@
 ///
 /// Blocking and native timed waits park via [[std.rt.park_point]] (cooperating with `PoolTasks`) and
 /// check the poison word around every park. Timed waits under BIR VM fibers delegate to
-/// [[WaitFlag.wait_timeout]] for its virtual-clock timer; on WASM, which cannot block, they answer at
-/// once.
+/// [[WaitFlag.wait_timeout]] for its virtual-clock timer; on WASM they answer at once outside a
+/// task, where nothing can wait.
 /// Under native `Tasks.Deterministic`, `fork` runs inline on the calling thread; fixed cooperating
 /// sets should use `PoolTasks` natively (which keeps forks off-thread and releases its runnable
 /// token on `park_point`, subject to the dynamic overflow carrier cap bounded by `POOL_MAX_SLOTS` and the shared OS-thread budget and inline fallback) or
@@ -167,7 +167,7 @@ pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
         latch_check_unpoisoned(l);
         return got
     }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() == 3u8 && std.rt.task_current() == 0u64 {
         latch_check_unpoisoned(l);
         return false
     }
@@ -193,12 +193,12 @@ pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
 
 /// Like [[Latch.wait]], but gives up and returns `false` after `timeout_ns` nanoseconds when given, or as
 /// soon as the calling task's scope (or an enclosing one) is cancelled. A released latch wins over
-/// both. On WASM, which cannot block, a closed latch answers `false` at once. Traps if the latch is or
+/// both. On WASM a closed latch answers `false` at once outside a task. Traps if the latch is or
 /// becomes poisoned.
 pub fn Latch.wait_cancel(l: Latch, timeout_ns: Option<u64>) -> bool {
     if l.try_wait() { return true }
     if timeout_ns is .Some(0u64) { return false }
-    if std.rt.fibers_active() || std.os.target_os() == 3u8 {
+    if std.rt.fibers_active() || (std.os.target_os() == 3u8 && std.rt.task_current() == 0u64) {
         let got: bool = l.done.wait_cancel(timeout_ns);
         latch_check_unpoisoned(l);
         return got

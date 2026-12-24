@@ -176,6 +176,7 @@ priv fn inject_pop(s: u64) -> u64 { queue_pop(s + S_INJ_LOCK, s + S_INJ_HEAD, s 
 /// Makes `t` runnable: next on this worker, or shared when the caller is no worker.
 @overflow(wrap)
 priv fn sched_ready(s: u64, t: u64) {
+    if std.os.target_os() == 3u8 { host_ready(s, t); return }
     let w = tls_get(TLS_TASK_WORKER)
     if w == 0u64 {
         queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
@@ -193,6 +194,7 @@ priv fn sched_ready(s: u64, t: u64) {
 @inline
 @overflow(wrap)
 priv fn sched_kick(s: u64) {
+    if std.os.target_os() == 3u8 { return }
     std.sync.fence(std.sync.Ordering.SeqCst)
     let search = std.rt.atomic_load_at<u32>(s + S_SEARCHING, std.sync.Ordering.SeqCst)
     if search == SEARCH_ON { return }
@@ -314,6 +316,7 @@ priv fn sched_has_queued(s: u64) -> bool {
 /// A new earliest deadline: the keeper must shorten its sleep, or a sleeper must become keeper.
 @overflow(wrap)
 priv fn sched_retime(s: u64) {
+    if std.os.target_os() == 3u8 { return }
     std.sync.fence(std.sync.Ordering.SeqCst)
     let k = std.rt.atomic_load_at<u64>(s + S_KEEPER, std.sync.Ordering.SeqCst)
     if k == 0u64 { sched_kick(s); return }
@@ -939,23 +942,32 @@ pub fn task_spawn(live: u64, code: u64, env: u64, pay: u64) -> bool {
     ok
 }
 
-/// [[task_spawn]] without a step limit, which could otherwise end it while it holds a lock.
+/// Prepares the record and stack of a new task that no scope counts and that has no job yet.
 @overflow(wrap)
-priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
-    let s = task_sched()
-    let t = task_stack_take(s)
-    if t == 0u64 { return false }
+priv fn task_record_init(t: u64) {
     if false { let _ = task_entry(0u64) }
     provide { TaskSwitchSys } {
         let _ = TaskSwitchSys.init(t, t, std.ffi.CFn.raw(TaskSwitchSys.entry()), t)
     }
     rt_store_u64(t, TASK_CTX_SELF, t)
     rt_store_u64(t, TASK_CTX_LOCKDEP, LOCKDEP_TLS_OFF)
+    rt_store_u64(t, T_LIVE, 0u64)
+    rt_store_u64(t, T_PAY, 0u64)
+    rt_store_u64(t, T_TIMER, 0u64)
+    rt_store_u64(t, T_LINKED, 0u64)
+    if std.os.target_os() == 3u8 { rt_store_u64(stack_foot(t), 0u64, STACK_FOOT) }
+}
+
+/// [[task_spawn]] without a step limit, which could otherwise end it while it holds a lock.
+@overflow(wrap)
+priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    let s = task_sched()
+    let t = task_stack_take(s)
+    if t == 0u64 { return false }
+    task_record_init(t)
     rt_store_u64(t, T_LIVE, live)
     rt_store_u64(t, T_CODE, code)
     rt_store_u64(t, T_PAY, pay)
-    rt_store_u64(t, T_TIMER, 0u64)
-    rt_store_u64(t, T_LINKED, 0u64)
     let at = if pay <= JOB_INLINE { t + T_PACKET } else { rt_alloc_host(pay) }
     if at == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
     if pay != 0u64 { rt_memcpy(at, 0u64, env, 0u64, pay) }
@@ -980,6 +992,8 @@ pub fn task_entry(t: u64) -> u64 {
         rt_state_set(STATE_ARENA_WM, 0u64)
         arena_block_free(base)
     }
+    // A host leaves the stack once this returns ([[task_turn]]).
+    if std.os.target_os() == 3u8 { return 0u64 }
     rt_store_u64(t, T_ACTION, TASK_ACT_DONE)
     provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
     0u64
@@ -992,9 +1006,11 @@ priv fn task_finish(s: u64, w: u64, t: u64) {
     let pay = rt_load_u64(t, T_PAY)
     let env = rt_load_u64(t, T_ENV)
     // A boxed task's first captured word is its outcome box; any other word wakes nobody.
-    let cell = if pay < 8u64 { 0u64 } else { pool_freeze_word_at(env) }
+    let cell = if pay < 8u64 || live == 0u64 { 0u64 } else { pool_freeze_word_at(env) }
     if pay > JOB_INLINE { rt_free_host(env) }
     task_stack_give(s, w, t)
+    // The host opened this one, so no scope counts it.
+    if live == 0u64 { return }
     let prev = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst)
     // From here on the scope may be gone; both wakes use addresses alone.
     if cell != 0u64 { task_wake(s, cell, std.u64.MAX) }
@@ -1028,6 +1044,10 @@ pub fn task_wait(live: u64, cell: u64, cap: u64) {
 pub fn task_yield() {
     let t = task_current()
     if t == 0u64 { pool_yield(); return }
+    if std.os.target_os() == 3u8 {
+        host_yield(task_sched(), t)
+        return
+    }
     if task_pinned() {
         let steps = task_steps_set(std.u64.MAX)
         if sched_has_work(task_sched()) { worker_hand_off(task_sched()) }
@@ -1048,6 +1068,10 @@ priv fn task_park(t: u64, addr: u64, expected: u64, timeout_ns: u64) {
     rt_store_u64(t, T_ADDR, addr)
     rt_store_u64(t, T_EXPECT, expected)
     rt_store_u64(t, T_DEADLINE, deadline)
+    if std.os.target_os() == 3u8 {
+        host_park(task_sched(), t)
+        return
+    }
     rt_store_u64(t, T_ACTION, TASK_ACT_PARK)
     provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
 }
@@ -1066,8 +1090,11 @@ priv fn task_wake(s: u64, addr: u64, limit: u64) {
 @c_fn("blood_rt_task_hook")
 @overflow(wrap)
 pub fn task_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    if std.os.target_os() == 3u8 && op == TASK_OP_NOW { return host_now_ns() }
     if op == TASK_OP_PARK {
         if task_pinned() {
+            // JavaScript is below the wait, and it holds the page until this export returns.
+            if std.os.target_os() == 3u8 { rt_trap(TRAP_DEADLOCK | TRAP_FLAG_FATAL, 0u64) }
             worker_hand_off(s)
             return 0u64
         }
@@ -1082,7 +1109,7 @@ pub fn task_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
 /// under the VM, on hosts and image kinds that cannot switch stacks, and when memory ran out.
 @overflow(wrap)
 pub fn task_sched_ready() -> bool {
-    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return false }
+    if std.os.target_os() == 2u8 || std.perf.steps() != 0u64 { return false }
     let state = std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_STATE), std.sync.Ordering.Acquire)
     if state >= TASK_STATE_ON { state == TASK_STATE_ON } else { task_sched_start() }
 }
@@ -1117,6 +1144,7 @@ priv fn task_sched_start() -> bool {
 @cold
 @overflow(wrap)
 priv fn task_sched_make() -> u64 {
+    if std.os.target_os() == 3u8 { return host_sched_make() }
     let width = std.num.max<u64>(provide { std.os.Libc } { pool_width() }, 1u64)
     let lot_at = S_BYTES + (width + GUARD_EXTRA) * W_BYTES
     let bytes = lot_at + LOT_BUCKETS * LOT_BUCKET_BYTES

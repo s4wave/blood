@@ -1,0 +1,145 @@
+/// Stackful tasks in a WebAssembly module, where one thread serves the whole page and may never wait.
+///
+/// JavaScript drives: `host.mjs` beside this file asks [[task_turn]] for a task, resumes or starts it, and
+/// does so again when it parks or ends. Between turns it lets the page run. A page hands in finished
+/// work by calling any export that wakes a task, such as one that sends on a channel. The engine keeps a parked
+/// task's stack, through WebAssembly's JavaScript Promise Integration, and the compiler's runtime
+/// (`compiler/llvm/runtime/task_switch.blood`) keeps the part of it that lives in memory.
+///
+/// Only one task runs at a time and nothing interrupts it, so a task puts itself in the lot before it
+/// leaves its stack. The lot, the deadlines, the queue of ready tasks and the free stacks are the ones
+/// the worker threads of other targets share; their locks are always free here.
+namespace std.rt;
+
+@target(os = "wasm")
+priv shareable extern service TaskHostSys {
+    /// Tells the host that a task can run.
+    fn ready() = "blood_rt_task_ready";
+    /// The host's monotonic clock, or with `wall` its time since 1970, in milliseconds.
+    fn now(wall: i32) -> f64 = "blood_rt_task_now";
+}
+
+/// Written at the foot of a task's stack, where memory of another task ends: nothing guards it, so a task
+/// that parks or ends with this word changed has run over its neighbour and traps. A frame large enough to
+/// step over the word goes unseen.
+priv const STACK_FOOT: u64 = 0xB100_D57A_CC00_F007u64
+
+@inline
+@overflow(wrap)
+priv fn stack_foot(t: u64) -> u64 { t + TASK_REC_BYTES - TASK_STACK_BYTES }
+
+@overflow(wrap)
+priv fn stack_foot_check(t: u64) {
+    if rt_load_u64(stack_foot(t), 0u64) != STACK_FOOT { rt_trap(TRAP_HOST_DEPTH_LIMIT | TRAP_FLAG_FATAL, 0u64) }
+}
+
+/// Nanoseconds on the host's monotonic clock.
+@overflow(wrap)
+priv fn host_now_ns() -> u64 {
+    if std.os.target_os() != 3u8 { return 0u64 }
+    (provide { TaskHostSys } { TaskHostSys.now(0i32) } * 1_000_000.0).to_u64()
+}
+
+/// Nanoseconds since 1970 by the host's clock, or `0` where no host runs tasks.
+@overflow(wrap)
+pub fn task_host_wall_ns() -> i64 {
+    if std.os.target_os() != 3u8 || !task_sched_ready() { return 0i64 }
+    (provide { TaskHostSys } { TaskHostSys.now(1i32) } * 1_000_000.0).to_i64()
+}
+
+/// Queues `t` behind every ready task. While one runs, its host asks for the next when it stops.
+@overflow(wrap)
+priv fn host_ready(s: u64, t: u64) {
+    if std.os.target_os() != 3u8 { return }
+    queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
+    if tls_get(TLS_TASK) == 0u64 { provide { TaskHostSys } { TaskHostSys.ready() } }
+}
+
+@overflow(wrap)
+priv fn host_leave(t: u64) {
+    stack_foot_check(t)
+    provide { TaskSwitchSys } { TaskSwitchSys.suspend(t) }
+}
+
+/// Parks the running task as its record describes, unless the value it waits on has changed.
+@overflow(wrap)
+priv fn host_park(s: u64, t: u64) {
+    if std.os.target_os() != 3u8 { return }
+    if lot_park(s, t) { host_leave(t) }
+}
+
+/// Lets every ready task, and in time the page, run before `t` does again.
+@overflow(wrap)
+priv fn host_yield(s: u64, t: u64) {
+    // JavaScript is below a pinned task, so nothing else can run until it returns.
+    if std.os.target_os() != 3u8 || task_pinned() { return }
+    host_ready(s, t)
+    host_leave(t)
+}
+
+/// Retires the task `done`, if one ended, and answers the record of the task to run now, or `0` when all
+/// of them wait. The host calls it on its own stack.
+@c_fn("blood_rt_task_turn")
+@overflow(wrap)
+pub fn task_turn(done: u32) -> u32 {
+    if std.os.target_os() != 3u8 || !tasks_hooked() { return 0u32 }
+    let s = task_sched()
+    let t = done.to_u64()
+    if t != 0u64 {
+        stack_foot_check(t)
+        task_finish(s, 0u64, t)
+    }
+    let _ = timer_fire_due(s)
+    inject_pop(s).to_u32()
+}
+
+/// Milliseconds until the earliest deadline, or `-1.0` without one.
+@c_fn("blood_rt_task_due")
+@overflow(wrap)
+pub fn task_due(_unused: u32) -> f64 {
+    if std.os.target_os() != 3u8 || !tasks_hooked() { return -1.0 }
+    let next = std.rt.atomic_load_at<u64>(task_sched() + S_TIMER_NEXT, std.sync.Ordering.SeqCst)
+    if next == std.u64.MAX { return -1.0 }
+    let now = std.rt.monotonic_ns()
+    if next <= now { 0.0 } else { (next - now).to_f64() / 1_000_000.0 }
+}
+
+/// Makes a task of a call from the host and queues it. When its turn comes the host enters its stack and
+/// calls the module's own export there. `0` when stacks cannot be switched or memory ran out.
+@c_fn("blood_rt_task_open")
+@overflow(wrap)
+pub fn task_open(_unused: u32) -> u32 {
+    if std.os.target_os() != 3u8 || !task_sched_ready() { return 0u32 }
+    let s = task_sched()
+    let t = task_stack_take(s)
+    if t == 0u64 { return 0u32 }
+    task_record_init(t)
+    sched_ready(s, t)
+    t.to_u32()
+}
+
+@cold
+@overflow(wrap)
+priv fn host_sched_make() -> u64 {
+    if std.os.target_os() != 3u8 { return 0u64 }
+    let bytes = S_BYTES + LOT_BUCKETS * LOT_BUCKET_BYTES
+    let s = rt_alloc_host(bytes)
+    if s == 0u64 { return 0u64 }
+    task_zero_words(s, bytes / 8u64)
+    // WASI modules link stubs for the switch, and those answer 0.
+    if provide { TaskSwitchSys } { TaskSwitchSys.init(s, s, 0u64, 0u64) } == 0u64 {
+        rt_free_host(s)
+        return 0u64
+    }
+    task_zero_words(s, TASK_CTX_BYTES / 8u64)
+    // The page's exports call these by name. Taking their addresses brings them into the link.
+    let _ = provide { TaskSwitchSys } { TaskSwitchSys.turn() }
+    let _ = provide { TaskSwitchSys } { TaskSwitchSys.open() }
+    let _ = provide { TaskSwitchSys } { TaskSwitchSys.due() }
+    rt_store_u64(s, S_CALL, std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.call() }))
+    rt_store_u64(s, S_HOOK, std.ffi.CFn.raw(provide { TaskSwitchSys } { TaskSwitchSys.hook() }))
+    rt_store_u64(s, S_LOT, s + S_BYTES)
+    rt_store_u64(s, S_TIMER_NEXT, std.u64.MAX)
+    rt_store_u64(s, S_TRIM_AT, std.u64.MAX)
+    s
+}

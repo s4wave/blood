@@ -1240,6 +1240,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         }
         let header: str = "define ${vis}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) $attrs"
         let out = export_bare_wrapper(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
+        if syms.c_name == "blood_rt_task_hook" && tasks_host_supported(ctx.rt_mode, target) { out.push(task_host_exports(mut e.traps, ctx.rt_mode)) }
         record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")
         return out
     }

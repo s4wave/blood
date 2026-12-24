@@ -18,6 +18,7 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 
 - Each task reserves 256 KiB of address space and uses the pages it touches: about 4 KiB for a parked task on Linux, 17 KiB on macOS.
 - A task that computes, or blocks in a system or foreign call, holds its worker thread. While others wait, a guard thread adds a worker every 10 ms, up to 256.
+- In a page (`wasm32-unknown-unknown`), `std/rt/stask/host.mjs` runs the tasks on the page's thread. Call an export that waits through its `call`. Outside a task a wait with a deadline answers at once and any other traps. A wait of an export that JavaScript calls while a task is on the stack traps too. A page's task has 64 KiB for arrays and other values whose address it takes.
 - Works on macOS arm64 and Linux programs. Other targets, `--dylib` and `--export-rt` images run the same code on `PoolTasks`.
 
 ## Parallel CPU work

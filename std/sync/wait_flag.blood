@@ -105,8 +105,8 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
             if !std.rt.vm_wait_park(timer, addr, st) { break f.is_set() }
         }
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
+    // On WASM only a task can wait.
+    if std.os.target_os() == 3u8 && std.rt.task_current() == 0u64 { return false }
     let start: u64 = std.rt.monotonic_ns();
     loop (left: Option<u64> = .Some(timeout_ns)) {
         let st: u32 = f.state.load(Ordering.Acquire);
@@ -129,13 +129,13 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
 ///
 /// A set flag wins over a cancelled scope and an elapsed timeout. Outside a scope, or natively
 /// inside a `defer` (which masks cancellation), only the flag or the timeout ends the wait. Uses
-/// zero file descriptors and zero heap bytes natively. On WASM, which cannot block, an unset flag
-/// answers `false` at once.
+/// zero file descriptors and zero heap bytes natively. On WASM an unset flag answers
+/// `false` at once outside a task, where nothing can wait.
 pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
     if f.is_set() { return true }
     if timeout_ns is .Some(0u64) { return false }
     if std.rt.fibers_active() { return f.wait_fiber(timeout_ns) }
-    if std.os.target_os() == 3u8 { return false }
+    if std.os.target_os() == 3u8 && std.rt.task_current() == 0u64 { return false }
     let scope_state: u8 = std.rt.cancel_scope_state();
     if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return f.is_set() }
     if scope_state == std.rt.CANCEL_SCOPE_NONE {

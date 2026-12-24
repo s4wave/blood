@@ -2237,7 +2237,8 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
     // Check `std.perf.steps() == 0` (matching `Channel.new`) instead of `std.rt.fibers_active()`:
     // under the BIR VM `fibers_active()` spawns and joins a probe fiber, which would yield and
     // consume a fiber slot before delivering an already-ready or closed channel.
-    let native_timed = timeout_ns != 0 && std.perf.steps() == 0 && std.os.target_os() != 3
+    let native_timed = timeout_ns != 0 && std.perf.steps() == 0
+        && (std.os.target_os() != 3 || std.rt.task_current() != 0)
     let init_wait: RingWait = if native_timed { .Unstarted(timeout_ns) } else { .Immediate }
     let (first_probe, after_first) = chan_recv_probe_until<T>(a, rp, init_wait)
     match first_probe {
@@ -2290,8 +2291,8 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
             if move step is std.Option.Some { value } { break value }
         }
     }
-    // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 {
+    // On WASM only a task can wait.
+    if std.os.target_os() == 3u8 && std.rt.task_current() == 0u64 {
         return std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
     }
     let init_budget = match ring_wait_start(after_first) {

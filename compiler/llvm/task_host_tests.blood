@@ -1,0 +1,16 @@
+/// Tests for what a WebAssembly module offers the page that runs its tasks.
+namespace compiler;
+
+/// `std/rt/stask/host.mjs` finds these by name, so each needs an export name, and a used row to keep it.
+test "a page finds every task function it calls among the exports" {
+    let traps = trap_table()
+    let ir = task_host_exports(mut traps, RtMode.Library)
+    for name in ["enter", "leave", "run", "turn", "open", "due"] {
+        assert ir.contains("@blood_task_$name(i32 %t) \"wasm-export-name\"=\"blood_task_$name\"")
+        let kept = false
+        for row in traps.allocs { if row.kind is RowKind.Used && row.key == "@blood_task_$name" { kept = true } }
+        assert kept
+    }
+    // A call from here is all that brings the scheduler's side into the link.
+    for name in ["turn", "open", "due"] { assert ir.contains("@blood_rt_task_$name(i32 %t)") }
+}

@@ -32,8 +32,9 @@ pub fn std.rt.wall_ns() -> i64 {
 
 /// Nanoseconds from an arbitrary fixed point, for measuring elapsed time. Pauses while the system
 /// is asleep on Linux (`CLOCK_MONOTONIC`) and macOS (`CLOCK_UPTIME_RAW` via
-/// `clock_gettime_nsec_np`), uses `QueryPerformanceCounter` on Windows, and returns `0` on WASM so
-/// the runtime links without a clock; `std.sys.Clock.Live` calls WASI there instead.
+/// `clock_gettime_nsec_np`), and uses `QueryPerformanceCounter` on Windows. On WASM it asks the host
+/// that runs stackful tasks, and returns `0` while there is none so the runtime links without a clock;
+/// `std.sys.Clock.Live` calls WASI there instead.
 @overflow(trap)
 pub fn std.rt.monotonic_ns() -> u64 {
     if std.os.target_os() == 2u8 {
@@ -52,6 +53,8 @@ pub fn std.rt.monotonic_ns() -> u64 {
         (ticks / freq).wrapping_mul(1_000_000_000u64).wrapping_add(((ticks % freq).wrapping_mul(1_000_000_000u64)) / freq)
     } else if std.os.target_os() == 1u8 {
         provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime_nsec_np(std.os.CLOCK_UPTIME_RAW) }
+    } else if std.os.target_os() == 3u8 {
+        if tasks_hooked() { task_dispatch(TASK_OP_NOW, 0u64, 0u64, 0u64) } else { 0u64 }
     } else {
         rt_clock_ns(std.rt.CLOCK_MONOTONIC).to_u64()
     }
