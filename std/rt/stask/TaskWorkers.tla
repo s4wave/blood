@@ -6,7 +6,8 @@
 (* Producers queue tasks, either on the shared queue or as the task a busy *)
 (* worker runs next. Each then kicks: it wakes the watcher or a sleeper    *)
 (* unless a search is on. Workers take work, search, keep watch while      *)
-(* others are busy, and sleep.                                             *)
+(* others are busy, and sleep. A producer that finds nobody asleep starts  *)
+(* one more worker, which begins with the search in its hands.             *)
 (*                                                                         *)
 (* Checked: one worker at most holds the search, a wake-up word reaches    *)
 (* the worker it was meant for, and no task waits forever.                 *)
@@ -27,10 +28,12 @@ VARIABLES queue,     \* tasks on the shared queue
 
 vars == <<queue, search, watcher, idle, wake, pcW, mine, pcP, got>>
 None == "nobody"
+Unborn == {w \in Workers : pcW[w] = "unborn"}
 
 Init ==
   /\ queue = 0 /\ search = "none" /\ watcher = None /\ idle = {} /\ wake = {}
-  /\ pcW = [w \in Workers |-> "claim"] /\ mine = {}
+  /\ \E first \in (SUBSET Workers) \ {{}} : pcW = [w \in Workers |-> IF w \in first THEN "claim" ELSE "unborn"]
+  /\ mine = {}
   /\ pcP = [p \in Producers |-> "push"] /\ got = [p \in Producers |-> None]
 
 (* ---- A producer, or a worker passing a found search on. ---- *)
@@ -43,7 +46,7 @@ Kick(p) ==
   /\ pcP[p] = "kick"
   /\ pcP' = [pcP EXCEPT ![p] = IF search = "on" THEN "done"
                                ELSE IF search = "watch" THEN "endwatch"
-                               ELSE IF idle = {} THEN "done" ELSE "claim"]
+                               ELSE IF idle = {} /\ Unborn = {} THEN "done" ELSE "claim"]
   /\ UNCHANGED <<queue, search, watcher, idle, wake, pcW, mine, got>>
 
 EndWatch(p) ==
@@ -65,7 +68,7 @@ ClaimP(p) ==
 
 Pop(p) ==
   /\ pcP[p] = "pop"
-  /\ IF idle = {} THEN UNCHANGED <<idle, got>> /\ pcP' = [pcP EXCEPT ![p] = "giveup"]
+  /\ IF idle = {} THEN UNCHANGED <<idle, got>> /\ pcP' = [pcP EXCEPT ![p] = IF Unborn = {} THEN "giveup" ELSE "start"]
      ELSE \E w \in idle : /\ idle' = idle \ {w} /\ got' = [got EXCEPT ![p] = w]
                           /\ pcP' = [pcP EXCEPT ![p] = "wakeidle"]
   /\ UNCHANGED <<queue, search, watcher, wake, pcW, mine>>
@@ -75,7 +78,14 @@ WakeIdle(p) ==
   /\ pcP' = [pcP EXCEPT ![p] = "done"]
   /\ UNCHANGED <<queue, search, watcher, idle, pcW, mine, got>>
 
-(* Nobody was asleep: give the search back, then look once more. *)
+(* Nobody was asleep: start one more, which owns the search from its first step. *)
+Start(p) ==
+  /\ pcP[p] = "start"
+  /\ \E w \in Unborn : pcW' = [pcW EXCEPT ![w] = "look"] /\ mine' = mine \cup {w}
+  /\ pcP' = [pcP EXCEPT ![p] = "done"]
+  /\ UNCHANGED <<queue, search, watcher, idle, wake, got>>
+
+(* No more may start: give the search back, then look once more. *)
 GiveUp(p) ==
   /\ pcP[p] = "giveup" /\ search' = "none"
   /\ pcP' = [pcP EXCEPT ![p] = "again"]
@@ -86,7 +96,8 @@ Again(p) ==
   /\ pcP' = [pcP EXCEPT ![p] = IF queue > 0 THEN "kick" ELSE "done"]
   /\ UNCHANGED <<queue, search, watcher, idle, wake, pcW, mine, got>>
 
-(* ---- A worker without a task. ---- *)
+(* ---- A worker without a task. Only the search looks into the queue of another worker, so *)
+(* without it a worker may miss a task. ---- *)
 Claim(w) ==
   /\ pcW[w] = "claim"
   /\ IF search = "none" THEN search' = "on" /\ mine' = mine \cup {w} ELSE UNCHANGED <<search, mine>>
@@ -95,7 +106,8 @@ Claim(w) ==
 
 Look(w) ==
   /\ pcW[w] = "look"
-  /\ IF queue > 0
+  /\ \E sees \in IF w \in mine THEN {TRUE} ELSE BOOLEAN :
+     IF queue > 0 /\ sees
        THEN /\ queue' = queue - 1
             /\ pcW' = [pcW EXCEPT ![w] = IF w \in mine THEN "release" ELSE "run"]
        ELSE /\ UNCHANGED queue
@@ -104,11 +116,16 @@ Look(w) ==
 
 (* A found search is passed on when there is more: the worker kicks, folded into one step. *)
 Release(w) ==
-  /\ pcW[w] = "release" /\ mine' = mine \ {w}
+  /\ pcW[w] = "release"
   /\ IF queue > 0 /\ idle # {}
-       THEN \E v \in idle : idle' = idle \ {v} /\ wake' = wake \cup {v} /\ search' = "on"
-       ELSE search' = "none" /\ UNCHANGED <<idle, wake>>
-  /\ pcW' = [pcW EXCEPT ![w] = "run"]
+       THEN /\ \E v \in idle : idle' = idle \ {v} /\ wake' = wake \cup {v}
+            /\ search' = "on" /\ mine' = mine \ {w} /\ pcW' = [pcW EXCEPT ![w] = "run"]
+     ELSE IF queue > 0 /\ Unborn # {}
+       THEN /\ \E v \in Unborn : /\ pcW' = [pcW EXCEPT ![w] = "run", ![v] = "look"]
+                                /\ mine' = (mine \ {w}) \cup {v}
+            /\ search' = "on" /\ UNCHANGED <<idle, wake>>
+       ELSE /\ search' = "none" /\ mine' = mine \ {w} /\ pcW' = [pcW EXCEPT ![w] = "run"]
+            /\ UNCHANGED <<idle, wake>>
   /\ UNCHANGED <<queue, watcher, pcP, got>>
 
 Run(w) ==
@@ -160,11 +177,12 @@ WakeUp(w) ==
   /\ UNCHANGED <<queue, search, watcher, idle, pcP, got>>
 
 ProducerStep(p) == Push(p) \/ Kick(p) \/ EndWatch(p) \/ WatcherWord(p) \/ ClaimP(p)
-                   \/ Pop(p) \/ WakeIdle(p) \/ GiveUp(p) \/ Again(p)
+                   \/ Pop(p) \/ WakeIdle(p) \/ Start(p) \/ GiveUp(p) \/ Again(p)
 WorkerStep(w) == Claim(w) \/ Look(w) \/ Release(w) \/ Watch(w) \/ NapEnds(w)
                  \/ Word(w) \/ LieDown(w) \/ LetGo(w) \/ Recheck(w) \/ WakeUp(w)
-Settled == /\ queue = 0 /\ \A p \in Producers : pcP[p] = "done"
-           /\ \A w \in Workers : pcW[w] = "asleep" /\ w \notin wake
+(* Nothing is left to do. AllRun then says whether that was too early. *)
+Settled == /\ \A p \in Producers : pcP[p] = "done"
+           /\ \A w \in Workers : pcW[w] \in {"asleep", "unborn"} /\ w \notin wake
            /\ UNCHANGED vars
 
 Next == (\E p \in Producers : ProducerStep(p)) \/ (\E w \in Workers : WorkerStep(w) \/ Run(w)) \/ Settled

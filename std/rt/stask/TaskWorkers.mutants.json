@@ -38,5 +38,19 @@
       ]
     ],
     "expect": "AllRun"
+  },
+  {
+    "name": "start a worker without the search and give it back unseen",
+    "replace": [
+      [
+        "pcW' = [pcW EXCEPT ![w] = \"look\"] /\\ mine' = mine \\cup {w}\n  /\\ pcP' = [pcP EXCEPT ![p] = \"done\"]",
+        "pcW' = [pcW EXCEPT ![w] = \"look\"] /\\ mine' = mine\n  /\\ pcP' = [pcP EXCEPT ![p] = \"giveup\"]"
+      ],
+      [
+        "IF queue > 0 THEN \"kick\" ELSE \"done\"",
+        "\"done\""
+      ]
+    ],
+    "expect": "AllRun"
   }
 ]

@@ -764,6 +764,23 @@ pub fn task_try_park(addr: u64, expected: u32, timeout_ns: u64) -> bool {
     task_dispatch(TASK_OP_PARK, addr, expected.to_u64(), timeout_ns) != 0u64
 }
 
+/// Has the running task sleep until the monotonic clock reads `until_ns`, leaving its thread to others.
+/// `false` when no task runs here or the one that does cannot leave its thread, which must sleep then.
+@overflow(wrap)
+pub fn task_sleep_until(until_ns: u64) -> bool {
+    if !tasks_hooked() { return false }
+    let t = rt_load_u64(rt_tls_addr<RtTls>(), TLS_TASK)
+    if t == 0u64 { return false }
+    // The word that names the task never changes, and nobody wakes it.
+    loop {
+        let now = std.rt.monotonic_ns()
+        if now == 0u64 { return false }
+        if now >= until_ns { break true }
+        if !task_try_park(t + TASK_CTX_SELF, (t & 0xFFFF_FFFFu64).to_u32(), until_ns - now) { return false }
+        continue
+    }
+}
+
 /// Counts a thread into ([[ROOT_THREAD_PARKS]]) or out of a kernel park. Counted before the kernel
 /// checks the word, so a waker that reads `0` changed the word first.
 @inline
