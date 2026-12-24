@@ -479,6 +479,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         let drops_addr = rt_tls_addr_call(mode, target, "@__blood_arena_drops")
         out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp0 = $wm_addr\n  %wm = load i64, ptr %wmp0, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %wmp = $wm_addr\n  %dp = $drops_addr\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
+    push_task_switch_runtime(mut out, link, mode, target, rt.sanitizer is Sanitizer.Thread)
     push_crash_unwind_runtime(mut out, link, target, firewall, mode, image)
     if target is LlvmTarget.Wasm32Wasi {
         push_wasi_weak_libc_fallbacks(mut out)
