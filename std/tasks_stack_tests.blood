@@ -118,6 +118,53 @@ priv fn stack_timeouts(n: u64) -> u64 needs { Tasks } {
     std.sync.Atomic.into_inner(move late)
 }
 
+/// One group of tasks over a channel of two places, ended while its tasks send, receive and time out:
+/// by closing the channel, by cancelling the scope, or by receiving all of a fixed number of values.
+/// Returns the values that sends accepted, those received, and those still in the channel.
+priv fn stack_churn(how: u64) -> (u64, u64, u64) needs { Tasks } {
+    let ch = std.sync.Channel.new<u64>(2)
+    let never = std.sync.Channel.new<u64>(2)
+    let sent = std.sync.Atomic.new(0u64)
+    let got = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for k in 0u64..6 {
+            kids.push_linear(fork {
+                for i in 0u64..if how == 2 { 20 } else { 1_000_000_000 } {
+                    if ch.send(k + i) is .Err(_) { break }
+                    sent.fetch_add(1, .SeqCst)
+                    // A send that finds room goes through even in a cancelled scope.
+                    if scope_cancelled() { break }
+                }
+            })
+        }
+        for k in 0u64..6 {
+            kids.push_linear(fork {
+                loop {
+                    let more = if how == 2 || k % 2 == 0 {
+                        ch.recv_timeout(20_000) is .Ok(_)
+                    } else {
+                        (try ch.recv()) is .Ok(_)
+                    }
+                    if more { got.fetch_add(1, .SeqCst); () }
+                    else if how == 2 { if got.load(.SeqCst) == 120 { break } }
+                    else if k % 2 == 1 || ch.is_closed() || scope_cancelled() { break }
+                }
+            })
+        }
+        // These wait for the end itself, which must find each of them parked or about to park.
+        for _ in 0u64..6 { kids.push_linear(fork { assert (try never.recv()) is .Err(_) }) }
+        while got.load(.SeqCst) < 100 { std.rt.task_yield() }
+        if how != 1 { std.sync.Channel.close(never) }
+        if how == 0 { std.sync.Channel.close(ch) }
+        if how == 1 { Task.cancel(fork { () }) }
+        stack_join_all(move kids)
+    }
+    std.sync.Channel.release(move never)
+    let left = std.sync.Channel.into_vec(move ch).len()
+    (std.sync.Atomic.into_inner(move sent), std.sync.Atomic.into_inner(move got), left)
+}
+
 /// Tasks that all wait on one flag, far past the pool's limit of waiting threads.
 priv fn stack_parked(n: u64) -> (u64, u64) needs { Tasks } {
     let gate = std.sync.WaitFlag.new()
@@ -158,7 +205,7 @@ test "stackful scopes nest and join their children" {
     provide { StackTasks } { assert stack_nested4(6) == 1296 }
 }
 
-test "stackful tasks pass every value through rendezvous and buffered channels" {
+test "stackful tasks pass every value through unbounded and bounded channels" {
     if std.rt.fibers_active() { return }
     provide { StackTasks } {
         assert stack_pipeline(16, 16, 500, 0) == 16 * 125250
@@ -169,6 +216,26 @@ test "stackful tasks pass every value through rendezvous and buffered channels" 
 test "stackful tasks each time out on an empty channel" {
     if std.rt.fibers_active() { return }
     provide { StackTasks } { assert stack_timeouts(2000) == 2000 }
+}
+
+test "stackful tasks lose no value when a channel closes, a scope is cancelled or a wait times out" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        let groups = std.sync.Atomic.new(0u64)
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for g in 0u64..120 {
+                kids.push_linear(fork {
+                    let (sent, got, left) = stack_churn(g % 3)
+                    assert sent == got + left
+                    groups.fetch_add(1, .SeqCst)
+                    ()
+                })
+            }
+            stack_join_all(move kids)
+        }
+        assert std.sync.Atomic.into_inner(move groups) == 120
+    }
 }
 
 /// Waits for its turn inside a step and an allocation budget, while other tasks spend far more.
