@@ -128,7 +128,7 @@ pub fn emit_current_tid(mut out: str, mut fe: FnEmitter, c: FnCtx, dst: u32) {
     fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tid))
     let n = fresh_tmp(mut fe)
     let addr = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_tls_tid")
-    if tasks_switch_supported(c.rt_mode, c.target) {
+    if tasks_switch_supported(c.rt_mode, c.target) || tasks_host_supported(c.rt_mode, c.target) {
         emit_ir2(mut out, fe, "  %tidp_~n = ~0\n  %tidw_~n = load i64, ptr %tidp_~n, align 8\n  %tida_~n = ptrtoint ptr %tidp_~n to i64\n  %tidz_~n = icmp eq i64 %tidw_~n, 0\n  ~1 = select i1 %tidz_~n, i64 %tida_~n, i64 %tidw_~n\n", n, addr, reg_ssa(fe, dst))
     } else {
         emit_ir2(mut out, fe, "  %tidp_~n = ~0\n  ~1 = ptrtoint ptr %tidp_~n to i64\n", n, addr, reg_ssa(fe, dst))

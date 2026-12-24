@@ -51,6 +51,22 @@ jobs:
           "$RUNNER_TEMP/seed/blood" build --dev blood.drive.main -o "$RUNNER_TEMP/tc/blood"
           "$RUNNER_TEMP/tc/blood" build --std-store "$RUNNER_TEMP/tc/std-store"
           "$RUNNER_TEMP/tc/blood" --version
+      - name: Keep the compiler for this commit
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/tc
+          retention-days: 3
+      - name: Run tasks in Node and Chromium
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          cd tools/host-tasks
+          "$RUNNER_TEMP/tc/blood" build wtask --target wasm32-unknown-unknown --emit cdylib --release -o "$RUNNER_TEMP/wtask.wasm"
+          npm install --no-save --no-package-lock node@26 playwright@1.66
+          npx node node.mjs "$RUNNER_TEMP/wtask.wasm"
+          npx playwright install --with-deps chromium
+          npx node browsers.mjs "$RUNNER_TEMP/wtask.wasm" chromium
       - name: Test tasks, waits and the runtime
         run: |
           "$RUNNER_TEMP/tc/blood" test --timeout 300 std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood

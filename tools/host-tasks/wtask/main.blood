@@ -1,0 +1,172 @@
+/// wtask runs actor code in a page: the calls below wait, so the page makes each a task.
+namespace wtask
+
+/// run forks a consumer that waits before anything is sent, as an actor loop does.
+fn run(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let inbox = std.sync.Channel.new<u64>(0)
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let actor = fork {
+            loop {
+                let got = try inbox.recv()
+                let .Ok(v) = got else { break }
+                sum.fetch_add(v, .SeqCst)
+                ()
+            }
+        }
+        for i in 1..n + 1 { inbox.send(i) }
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move actor)
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Atomic.into_inner(move sum)
+}
+
+@export("w_consumer_first") pub fn consumer_first(n: u64) -> u64 { provide { std.tasks.StackTasks } { run(n) } }
+
+/// w_crowd parks n tasks on one flag, sleeps for ms, then wakes them, and returns how many came through.
+@export("w_crowd") pub fn crowd(n: u64, ms: u64) -> u64 {
+    provide { std.tasks.HostClock, std.tasks.StackTasks } {
+        let gate = std.sync.WaitFlag.new()
+        let down = std.sync.Atomic.new(0u64)
+        scope {
+            let kids: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..n { kids.push_linear(fork { if gate.wait_timeout(600_000_000_000) { down.fetch_add(1, .SeqCst); () } }) }
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            assert down.load(.SeqCst) == 0
+            gate.notify_all()
+            Vec.drain_with(move kids) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        gate.close()
+        std.sync.Atomic.into_inner(move down)
+    }
+}
+
+/// w_hops passes a value n times between two tasks and returns the nanoseconds for each hop.
+@export("w_hops") pub fn hops(n: u64) -> u64 {
+    provide { std.tasks.HostClock, std.tasks.StackTasks } {
+        let (a, b) = (std.sync.Channel.new<u64>(1), std.sync.Channel.new<u64>(1))
+        let start = std.sys.Clock.now()
+        scope {
+            let echo = fork { for _ in 0..n { let _ = try a.recv(); b.send(1) } }
+            for _ in 0..n { a.send(1); let _ = try b.recv() }
+            std.tasks.Task.join_ok(move echo)
+        }
+        let took = std.sys.Clock.now() - start
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        took / (2 * n)
+    }
+}
+
+/// w_sleep sleeps in two tasks at once and returns the milliseconds both took.
+@export("w_sleep") pub fn sleep(ms: u64) -> u64 {
+    provide { std.tasks.HostClock, std.tasks.StackTasks } {
+        let start = std.sys.Clock.now()
+        scope {
+            let other = fork { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            std.tasks.Task.join_ok(move other)
+        }
+        (std.sys.Clock.now() - start) / 1_000_000
+    }
+}
+
+/// w_stack keeps an array on the task's stack across a wait, so tasks that shared memory would show.
+fn keep(seed: u64, gate: std.sync.WaitFlag) -> u64 {
+    let a: [u64; 64] = [seed; 64]
+    a[seed % 64] = seed + 1
+    assert gate.wait_timeout(600_000_000_000)
+    let sum = 0u64
+    for i in 0u64..64 { sum = sum + a[i] }
+    sum
+}
+@export("w_stack") pub fn stack(n: u64) -> u64 {
+    provide { std.tasks.StackTasks } {
+        let gate = std.sync.WaitFlag.new()
+        let up = std.sync.Latch.new(n)
+        let good = std.sync.Atomic.new(0u64)
+        scope {
+            let kids: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..n { kids.push_linear(fork { up.count_down(); if keep(i, gate) == i * 64 + 1 { good.fetch_add(1, .SeqCst); () } }) }
+            up.wait()
+            gate.notify_all()
+            Vec.drain_with(move kids) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        gate.close()
+        std.sync.Atomic.into_inner(move good)
+    }
+}
+
+/// w_timed checks that each wait with a deadline lasts until something ends it, and returns how many did.
+@export("w_timed") pub fn timed(ms: u64) -> u64 {
+    provide { std.tasks.HostClock, std.tasks.StackTasks } {
+        let ns = ms * 1_000_000
+        let box = std.sync.Channel.new<u64>(1)
+        let sem = std.sync.Semaphore.new(1)
+        let latch = std.sync.Latch.new(1)
+        let good = 0u64
+        // Nothing ends these, so each takes its full time.
+        let start = std.sys.Clock.now()
+        if box.recv_timeout(ns) is .Err(.Timeout) { good = good + 1 }
+        assert sem.try_acquire(1)
+        if !sem.acquire_cancel(1, .Some(ns)) { good = good + 1 }
+        if !latch.wait_cancel(.Some(ns)) { good = good + 1 }
+        if std.sys.Clock.now() - start >= 3 * ns { good = good + 1 }
+        // Another task ends these long before their time is up.
+        scope {
+            let other = fork {
+                std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+                box.send(7)
+                sem.release(1)
+                latch.count_down()
+            }
+            if box.recv_timeout(600_000_000_000) is .Ok(7) { good = good + 1 }
+            if sem.acquire_cancel(1, .Some(600_000_000_000)) { good = good + 1 }
+            if latch.wait_cancel(.Some(600_000_000_000)) { good = good + 1 }
+            std.tasks.Task.join_ok(move other)
+        }
+        std.sync.Channel.release(move box)
+        good
+    }
+}
+
+/// w_select waits for either of two channels with a deadline and returns the sum of n values from both.
+@export("w_select") pub fn select(n: u64) -> u64 {
+    provide { std.sys.Poll.Live, std.tasks.HostClock, std.tasks.StackTasks } {
+        let (a, b) = (std.sync.Channel.new<u64>(1), std.sync.Channel.new<u64>(1))
+        let sum = 0u64
+        scope {
+            let odd = fork { for i in 0..n { if i % 2 == 1 { a.send(i) } } }
+            let even = fork { for i in 0..n { if i % 2 == 0 { b.send(i) } } }
+            let slot = std.sync.IoSlot.new()
+            let from_a = std.sync.Channel.with_receiver(a) { rx => slot.chan(rx) }
+            let from_b = std.sync.Channel.with_receiver(b) { rx => slot.chan(rx) }
+            for _ in 0..n {
+                let ready: Option<u32> = try { std.sync.wait_any(mut slot, [from_a.source(), from_b.source()], .Some(std.sys.Clock.now() + 600_000_000_000))? } catch {
+                    std.tasks.Cancelled {} => .None
+                    std.sys.IoError { .. } => .None
+                }
+                let got = if ready is .Some(0) { slot.chan_recv(from_a) } else { slot.chan_recv(from_b) }
+                sum = sum + if got is .Ok(v) { v } else { 1_000_000 }
+            }
+            let _ = slot.remove_chan(move from_a)
+            let _ = slot.remove_chan(move from_b)
+            try { std.sync.IoSlot.close(move slot)? } catch { std.sys.IoError { .. } => { assert false } }
+            std.tasks.Task.join_ok(move odd)
+            std.tasks.Task.join_ok(move even)
+        }
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        sum
+    }
+}
+
+extern service Page { fn poke() = "page_poke"; }
+
+/// w_poke calls the page, which calls an export of its own while this task is current.
+@export("w_poke") pub fn poke() -> u64 {
+    provide { std.tasks.StackTasks } { let _ = run(1) }
+    provide { Page } { Page.poke() }
+    1
+}

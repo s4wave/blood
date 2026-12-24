@@ -16,6 +16,12 @@ pub fn tasks_switch_supported(mode: RtMode, target: LlvmTarget) -> bool {
     mode is .Program && (target is .Aarch64MacOs || target is .X86_64Linux || target is .Aarch64Linux)
 }
 
+/// Whether an image at `mode` on `target` runs tasks on stacks its host switches: a page or process
+/// that offers WebAssembly's JavaScript Promise Integration ([[push_task_host_runtime]]).
+pub fn tasks_host_supported(mode: RtMode, target: LlvmTarget) -> bool {
+    !(mode is .Shared) && target is .Wasm32Unknown
+}
+
 /// Runtime thread-locals outside `RtTls` that hold a task's own state, with their LLVM types.
 /// Budgets compare a counter with a limit, so both go with the task. Allocator caches stay with the
 /// thread. The last three start with no limit ([[TASK_TLS_UNLIMITED]]).
@@ -92,7 +98,13 @@ priv fn push_task_exchange_all(mut out: str, tag: str) {
 /// The `blood_rt_task_*` symbols of an image that cannot switch stacks: `blood_rt_task_init` answers
 /// `0`, so `std` never reaches the rest.
 pub fn push_task_switch_stubs(mut out: str, link: str) {
+    push_host_stubs(mut out, link)
     out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  ret i64 0\n}\n\ndefine ${link}void @blood_rt_task_resume(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_suspend(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}i64 @blood_rt_task_steps(i64 %left) #0 {\nentry:\n  ret i64 %left\n}\n\ndefine ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  ret i64 0\n}\n\n")
+}
+
+/// Defines the symbols that only a WebAssembly host gives a meaning, which every runtime image exports.
+priv fn push_host_stubs(mut out: str, link: str) {
+    out.push("define ${link}void @blood_rt_task_leave(i64 %ctx) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @blood_rt_task_ready() #0 {\nentry:\n  ret void\n}\n\ndefine ${link}double @blood_rt_task_now(i32 %wall) #0 {\nentry:\n  ret double 0.0\n}\n\n")
 }
 
 /// Tells ThreadSanitizer that the thread is about to run on the fiber stored at byte `off` of the record.
@@ -107,6 +119,7 @@ pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: L
         push_task_switch_stubs(mut out, link)
         return
     }
+    push_host_stubs(mut out, link)
     push_task_switch_asm(mut out, target)
     if tsan { out.push("declare ptr @__tsan_get_current_fiber() nounwind\ndeclare ptr @__tsan_create_fiber(i32) nounwind\ndeclare void @__tsan_destroy_fiber(ptr) nounwind\ndeclare void @__tsan_switch_to_fiber(ptr, i32) nounwind\n\n") }
     // The boot frame is what `blood_rt_task_switch` pops: every register zero but the two that
@@ -144,4 +157,87 @@ pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: L
         push_tsan_switch(mut out, std.rt.TASK_CTX_WORKER_FIBER)
     }
     out.push("  %back = add i64 %ctx_i, ${std.rt.TASK_CTX_WORKER_SP}\n  call void @blood_rt_task_switch(i64 %ctx_i, i64 %back)\n  ret void\n}\n\n")
+}
+
+// ---- WebAssembly ----
+
+/// Runtime globals a library module keeps besides [[TASK_TLS_SYMS]], each the head of a chain through
+/// the stack of whatever entered it.
+priv const TASK_HOST_SYMS: [str; 3] = ["@__blood_export_frame", "@__blood_ctx_restore_head", "@__blood_stack_cap_head"]
+
+/// What [[std.rt.TLS_TASK_PIN]] holds once the export a page opened a task for has returned. The page
+/// learns of that a moment later, and an export it calls directly until then must not wait either.
+priv const TASK_PIN_OVER: u64 = 4294967296u64
+
+/// The instructions that count an export of a module with tasks in or out of [[std.rt.TLS_TASK_PIN]].
+/// The one a task was opened for starts at -1 (`blood_task_enter`), so only it runs at `0` and may wait:
+/// any other export that runs while a task is current has JavaScript below it on the stack.
+pub fn task_pin_ir(entering: bool) -> str {
+    let next = if entering { "%pm = add i64 %pn, 1" } else {
+        "%pk = sub i64 %pn, 1\n  %po = icmp eq i64 %pk, -1\n  %pm = select i1 %po, i64 $TASK_PIN_OVER, i64 %pk"
+    }
+    "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n  %pn = load i64, ptr %pp, align 8\n  $next\n  store i64 %pm, ptr %pp, align 8\n  "
+}
+
+/// Defines the `blood_rt_task_*` symbols for a module whose host switches stacks.
+///
+/// The engine keeps a task's real stack while it waits for the import `blood.suspend`. Blood keeps the
+/// rest of the stack in memory below `__stack_pointer`, one region for each task, so entering a task
+/// points it at the task's region and leaving puts the host's value back. These functions use no
+/// memory below `__stack_pointer` themselves, or they would restore the wrong value on return.
+///
+/// The linker drops the imports from a module that never starts tasks.
+pub fn push_task_host_runtime(mut out: str, link: str, tracked: bool) {
+    let words = std.rt.TASK_TLS_WORDS.len()
+    let sig = "\"wasm-import-module\"=\"blood\" \"wasm-import-name\""
+    out.push("declare void @blood_host_suspend(i32) $sig=\"suspend\"\ndeclare void @blood_host_ready() nounwind $sig=\"ready\"\ndeclare double @blood_host_now(i32) nounwind $sig=\"now\"\n\n")
+    out.push("define private i32 @blood_rt_task_sp() noinline #0 {\nentry:\n  %sp = call i32 asm sideeffect \".globaltype __stack_pointer, i32\\0Aglobal.get __stack_pointer\\0Alocal.set $$0\", \"=r\"() nounwind\n  ret i32 %sp\n}\n\n")
+    out.push("define private void @blood_rt_task_sp_set(i32 %sp) noinline #0 {\nentry:\n  call void asm sideeffect \".globaltype __stack_pointer, i32\\0Alocal.get $$0\\0Aglobal.set __stack_pointer\", \"r\"(i32 %sp) nounwind\n  ret void\n}\n\n")
+    // Everything a task owns changes places with its copy in the record. Twice restores both.
+    out.push("define private void @blood_rt_task_exchange(ptr %ctx) noinline #0 {\nentry:\n  %tls = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n")
+    for j in 0u64..TASK_TLS_SYMS.len() { out.push("  %s$j = call ptr @llvm.threadlocal.address.p0(ptr ${TASK_TLS_SYMS[j].0})\n") }
+    push_task_exchange_all(mut out, "x")
+    if tracked {
+        let off = std.rt.TASK_CTX_SAVED + (words + TASK_TLS_SYMS.len()) * 8u64
+        for j in 0u64..TASK_HOST_SYMS.len() {
+            out.push("  %h$j = call ptr @llvm.threadlocal.address.p0(ptr ${TASK_HOST_SYMS[j]})\n")
+            push_task_exchange(mut out, "h", j, "ptr", "%h$j", off + j * 8u64)
+        }
+    }
+    out.push("  ret void\n}\n\n")
+    // A record's second word holds the task's body until its first run and the host's stack pointer after.
+    out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  %cp = inttoptr i64 %ctx to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %cp, i8 0, i64 ${std.rt.TASK_CTX_BYTES}, i1 false)\n  store i64 %top, ptr %cp, align 8\n  %bp = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  store i64 %body, ptr %bp, align 8\n  %tc = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_SAVED + (words + TASK_TLS_TID) * 8u64}\n  store i64 %tid, ptr %tc, align 8\n")
+    for j in TASK_TLS_UNLIMITED..TASK_TLS_SYMS.len() {
+        out.push("  %u$j = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_SAVED + (words + j) * 8u64}\n  store i64 -1, ptr %u$j, align 8\n")
+    }
+    out.push("  ret i64 1\n}\n\n")
+    out.push("define ${link}i64 @blood_rt_task_steps(i64 %left) noinline #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_steps_left)\n  %was = load i64, ptr %p, align 8\n  store i64 %left, ptr %p, align 8\n  ret i64 %was\n}\n\n")
+    out.push("define ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  %was = call i64 @blood_rt_task_steps(i64 -1)\n  %sp = inttoptr i64 %s to ptr\n  %hp = getelementptr inbounds i8, ptr %sp, i64 ${std.rt.TASK_SCHED_HOOK}\n  %hw = load i64, ptr %hp, align 8\n  %h = inttoptr i64 %hw to ptr\n  %r = call i64 %h(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2)\n  %now = call i64 @blood_rt_task_steps(i64 %was)\n  ret i64 %r\n}\n\n")
+    out.push("define ${link}void @blood_rt_task_resume(i64 %ctx_i) noinline #0 {\nentry:\n  %ctx = inttoptr i64 %ctx_i to ptr\n  call void @blood_rt_task_exchange(ptr %ctx)\n  %host = call i32 @blood_rt_task_sp()\n  %hp = getelementptr inbounds i8, ptr %ctx, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  store i32 %host, ptr %hp, align 8\n  %own = load i32, ptr %ctx, align 8\n  call void @blood_rt_task_sp_set(i32 %own)\n  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n  store i64 0, ptr %pp, align 8\n  ret void\n}\n\n")
+    out.push("define ${link}void @blood_rt_task_leave(i64 %ctx_i) noinline #0 {\nentry:\n  %ctx = inttoptr i64 %ctx_i to ptr\n  %own = call i32 @blood_rt_task_sp()\n  store i32 %own, ptr %ctx, align 8\n  %hp = getelementptr inbounds i8, ptr %ctx, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  %host = load i32, ptr %hp, align 8\n  call void @blood_rt_task_sp_set(i32 %host)\n  call void @blood_rt_task_exchange(ptr %ctx)\n  ret void\n}\n\n")
+    out.push("define ${link}void @blood_rt_task_suspend(i64 %ctx_i) noinline #0 {\nentry:\n  call void @blood_rt_task_leave(i64 %ctx_i)\n  %t = trunc i64 %ctx_i to i32\n  call void @blood_host_suspend(i32 %t)\n  call void @blood_rt_task_resume(i64 %ctx_i)\n  ret void\n}\n\n")
+    out.push("define ${link}void @blood_rt_task_ready() #0 {\nentry:\n  call void @blood_host_ready()\n  ret void\n}\n\ndefine ${link}double @blood_rt_task_now(i32 %wall) #0 {\nentry:\n  %ms = call double @blood_host_now(i32 %wall)\n  ret double %ms\n}\n\n")
+}
+
+/// The functions `std/rt/stask/host.mjs` calls: to move into a task's stack, out of it, and through a
+/// task's whole life, then the scheduler's own `turn`, `open` and `due`. The unit that defines the
+/// scheduler's hook defines them, so only a module with tasks exports them, and they bring the
+/// scheduler's functions into the link. `define`s for its body, after their declarations. The linker
+/// would drop each as unused without its `@llvm.used` row.
+pub fn task_host_exports(mut traps: TrapSiteTable, mode: RtMode) -> str {
+    let link = rt_visibility(mode)
+    traps.sites.push(decl_row("@blood_rt_task_resume", "declare ${link}void @blood_rt_task_resume(i64) noinline nounwind"))
+    traps.sites.push(decl_row("@blood_rt_task_leave", "declare ${link}void @blood_rt_task_leave(i64) noinline nounwind"))
+    for name in ["enter", "leave", "run", "turn", "open", "due"] { traps.allocs.push(used_row("@blood_task_$name")) }
+    let out: str = ""
+    let pin = "  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n"
+    out.push("define void @blood_task_enter(i32 %t) \"wasm-export-name\"=\"blood_task_enter\" #0 {\nentry:\n  %w = zext i32 %t to i64\n  call void @blood_rt_task_resume(i64 %w)\n$pin  store i64 -1, ptr %pp, align 8\n  ret void\n}\n\n")
+    // Answers whether the export the task was opened for never began, as when its arguments do not fit.
+    out.push("define i32 @blood_task_leave(i32 %t) \"wasm-export-name\"=\"blood_task_leave\" #0 {\nentry:\n$pin  %n = load i64, ptr %pp, align 8\n  %w = zext i32 %t to i64\n  call void @blood_rt_task_leave(i64 %w)\n  %new = icmp eq i64 %n, -1\n  %r = zext i1 %new to i32\n  ret i32 %r\n}\n\n")
+    out.push("define void @blood_task_run(i32 %t) \"wasm-export-name\"=\"blood_task_run\" #0 {\nentry:\n  %w = zext i32 %t to i64\n  %p = inttoptr i32 %t to ptr\n  %bp = getelementptr inbounds i8, ptr %p, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  %bw = load i64, ptr %bp, align 8\n  %body = inttoptr i64 %bw to ptr\n  call void @blood_rt_task_resume(i64 %w)\n  %r = call i64 %body(i64 %w)\n  call void @blood_rt_task_leave(i64 %w)\n  ret void\n}\n\n")
+    for (name, ret) in [("turn", "i32"), ("open", "i32"), ("due", "double")] {
+        traps.sites.push(decl_row("@blood_rt_task_$name", "declare ${link}$ret @blood_rt_task_$name(i32)"))
+        out.push("define $ret @blood_task_$name(i32 %t) \"wasm-export-name\"=\"blood_task_$name\" #0 {\nentry:\n  %r = call $ret @blood_rt_task_$name(i32 %t)\n  ret $ret %r\n}\n\n")
+    }
+    out
 }

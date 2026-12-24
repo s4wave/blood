@@ -100,6 +100,7 @@ pub fn std.rt.wake_all_u32_raw(addr: u64) = @intrinsic("wake_all_u32");
 /// Waits for a wake on `addr` unless its `u32` already differs from `expected`. A stackful task
 /// parks and leaves its thread to other tasks; any other caller parks the thread. May return early.
 pub fn std.rt.park_u32(addr: u64, expected: u32) {
+    if std.os.target_os() == 3u8 && std.rt.task_park_hosted(addr, expected) { return }
     if std.rt.task_try_park(addr, expected, 0u64) { return }
     std.rt.thread_park_count(1u32)
     std.rt.park_u32_raw(addr, expected)

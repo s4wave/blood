@@ -1,0 +1,36 @@
+[
+  {
+    "name": "sleep on the saved word that names the task",
+    "replace": [
+      [
+        "SleepWord(t) == link[t]",
+        "SleepWord(t) == saved[t]"
+      ],
+      [
+        "SleepValue(t) == 0",
+        "SleepValue(t) == t"
+      ]
+    ],
+    "expect": "SleepersLeave"
+  },
+  {
+    "name": "wait at any count",
+    "replace": [
+      [
+        "  /\\ tls \\in Tasks /\\ pin = 0\n",
+        "  /\\ tls \\in Tasks\n"
+      ]
+    ],
+    "expect": "OnlyTopWaits"
+  },
+  {
+    "name": "an opened export starts over at -1 when it returns",
+    "replace": [
+      [
+        "AfterReturn(n) == IF n = -1 THEN Over ELSE n",
+        "AfterReturn(n) == n"
+      ]
+    ],
+    "expect": "OnlyTopWaits"
+  }
+]
