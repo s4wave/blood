@@ -78,6 +78,14 @@ jobs:
           cd tools/net-idle
           "$RUNNER_TEMP/tc/blood" build idle.main --release -o "$RUNNER_TEMP/net-idle"
           ./run.sh "$RUNNER_TEMP/net-idle"
+      - name: Test the language server
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          "$RUNNER_TEMP/tc/blood" test --timeout 300 compiler/drive/lsp/lsp_tests.blood
+      - name: Test the ownership rules we merged
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          "$RUNNER_TEMP/tc/blood" test --timeout 300 compiler/own/plan_verify_gate_tests.blood compiler/own/plan_tests.blood compiler/own/cleanup_tests.blood compiler/own/loops_linear_tests.blood
       - name: Test tasks with the race detector
         if: runner.os == 'Linux'
         run: |
