@@ -75,6 +75,10 @@ jobs:
           "$RUNNER_TEMP/tc/blood" test --timeout 300 std/tasks_stack_net_tests.blood std/sys/net_tests.blood std/sys/poll_tests.blood std/sys/unix_tests.blood std/os
       - name: Hold 10,000 idle connections
         run: |
+          # Both ends of each connection are files of one process, and the macOS runner allows fewer than 20,000.
+          if [ "$RUNNER_OS" = macOS ]; then
+            sudo sysctl kern.maxfiles=122880 kern.maxfilesperproc=61440
+          fi
           cd tools/net-idle
           "$RUNNER_TEMP/tc/blood" build idle.main --release -o "$RUNNER_TEMP/net-idle"
           ./run.sh "$RUNNER_TEMP/net-idle"
