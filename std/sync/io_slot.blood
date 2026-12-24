@@ -1,5 +1,5 @@
-/// `IoSlot`: one owner's table of wait sources (descriptors, deadlines, inboxes and channel
-/// receivers) for [[wait_any]] and for an event loop's bounded [[IoSlot.turn]].
+/// `IoSlot`: one owner's table of wait sources (descriptors, deadlines, inboxes, and channels to
+/// receive from or send to) for [[wait_any]] and for an event loop's bounded [[IoSlot.turn]].
 ///
 /// Each source is a row in a slab with a generation, handed out as a `Copy` [[WaitSource]]; a row
 /// freed by [[IoSlot.remove]] bumps its generation before it is reused, so a stale handle never
@@ -76,6 +76,27 @@ pub linear struct IoSlot {
 pub linear struct ChanSource<T> {
     priv src: WaitSource,
     priv rx: Receiver<T>,
+}
+
+/// A channel to send to: the [[WaitSource]] to pass to [[wait_any]] plus this slot's own sink
+/// reference and the item on offer. `linear`: spend it with [[IoSlot.remove_send]] on the slot that
+/// minted it, which hands back an item that was not sent.
+pub linear struct SendSource<T> {
+    priv src: WaitSource,
+    priv tx: Sink<T>,
+}
+
+/// How an item put on offer with [[IoSlot.offer]] stands.
+@derive(std.Eq, std.Show, Copy)
+pub enum OfferState {
+    /// The channel took the item. The source is free for the next one.
+    Sent,
+    /// The channel is still full, as when another sender was faster. The item stays on offer.
+    Waiting,
+    /// The channel is closed. The item stays with the source until [[IoSlot.withdraw]] takes it.
+    Closed,
+    /// Nothing is on offer.
+    Nothing,
 }
 
 /// A cross-thread handle that fires one inbox source: `Portable` and `Shareable` through its sealed
@@ -290,22 +311,35 @@ priv fn inbox_close(c: u64) {
 /// registration even if the caller releases `rx`. A wait that wins on it may move the next item
 /// into the source's slot; take items with [[IoSlot.chan_recv]].
 pub fn IoSlot.chan<T: ?Discard + std.Portable>(mut s: IoSlot, rx: Receiver<T>) -> ChanSource<T> {
+    let own = rx.share();
+    let src = io_slot_arm<T>(mut s, own.ptr, ARM_RECV);
+    chan_source_make<T>(src, move own)
+}
+
+/// Adds a row whose arm watches the channel block `ptr`, starting in `state`.
+priv fn io_slot_arm<T: ?Discard + std.Portable>(mut s: IoSlot, ptr: u64, state: u32) -> WaitSource {
     // `wait_any` drives the queue as `ChanQueue<u8>` (it never moves an item): same layout required.
     shared_check_live(std.mem.size_of<ChanQueue<T>>() == std.mem.size_of<ChanQueue<u8>>() && std.mem.align_of<ChanQueue<T>>() == std.mem.align_of<ChanQueue<u8>>());
-    shared_check_live(std.mem.size_of<ChanWait>() <= ARM_HELD && std.mem.size_of<ChanAddrs>() <= ARM_SLOT - ARM_ADDRS);
-    let own = rx.share();
+    shared_check_live(std.mem.size_of<ChanWait>() <= ARM_STATE && std.mem.size_of<ChanAddrs>() <= ARM_SLOT - ARM_ADDRS);
     let t_align = std.mem.align_of<T>();
     let slot_off = (ARM_SLOT + t_align - 1u64) & ~(t_align - 1u64);
     let align = if t_align > 16u64 { t_align } else { 16u64 };
     let arm = std.rt.cell_alloc_aligned(slot_off + std.mem.size_of<T>(), align);
     shared_check_live(arm != 0u64);
-    std.rt.atomic_store_at<u32>(arm + ARM_HELD, 0u32, Ordering.Relaxed);
+    arm_state_set(arm, state);
     std.rt.atomic_store_at<u32>(arm + ARM_ALIGN, align.to_u32(), Ordering.Relaxed);
-    std.rt.cell_store_at<ChanAddrs>(arm + ARM_ADDRS, chan_addrs<T>(own.ptr));
+    std.rt.cell_store_at<ChanAddrs>(arm + ARM_ADDRS, chan_addrs<T>(ptr));
     std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(s.core, s.core + WAIT_CORE_FIRING, arm + slot_off, 0, 1))
-    let src = io_slot_alloc(mut s, WAIT_KIND_CHAN, -1, 0u64, arm);
     s.chan_n = s.chan_n + 1u64;
-    chan_source_make<T>(src, move own)
+    io_slot_alloc(mut s, WAIT_KIND_CHAN, -1, 0u64, arm)
+}
+
+/// Frees the arm of row `slot` and the row.
+priv fn io_slot_disarm(mut s: IoSlot, slot: u64) {
+    let arm = s.rows[slot].cell;
+    std.rt.cell_free_aligned(arm, std.rt.atomic_load_at<u32>(arm + ARM_ALIGN, Ordering.Relaxed).to_u64());
+    io_slot_free(mut s, slot);
+    s.chan_n = s.chan_n - 1u64;
 }
 
 priv fn chan_source_make<T: ?Discard + std.Portable>(src: WaitSource, move rx: Receiver<T>) -> ChanSource<T> { ChanSource<T> { src, rx } }
@@ -320,9 +354,9 @@ pub fn ChanSource.source<T: ?Discard + std.Portable>(c: ChanSource<T>) -> WaitSo
 /// Takes the next item: the one a wait moved into the source, else `try_recv` on the channel.
 /// `c` must come from `s` (traps otherwise).
 pub fn IoSlot.chan_recv<T: ?Discard + std.Portable>(mut s: IoSlot, c: ChanSource<T>) -> Result<T, TryRecvError> {
-    let arm = s.rows[chan_source_row<T>(s, c.src, c.rx)].cell;
-    if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
-        std.rt.atomic_store_at<u32>(arm + ARM_HELD, 0u32, Ordering.Relaxed);
+    let arm = s.rows[chan_source_row<T>(s, c.src, c.rx.ptr)].cell;
+    if arm_state(arm) == ARM_RECV_HELD {
+        arm_state_set(arm, ARM_RECV);
         return Result<T, TryRecvError>.Ok(std.rt.cell_load_at<T>(chan_wait_load(arm).slot_a))
     }
     c.rx.try_recv()
@@ -332,30 +366,122 @@ pub fn IoSlot.chan_recv<T: ?Discard + std.Portable>(mut s: IoSlot, c: ChanSource
 /// wait had moved into it, if any. `c` must come from `s` (traps otherwise).
 pub fn IoSlot.remove_chan<T: ?Discard + std.Portable>(mut s: IoSlot, move c: ChanSource<T>) -> Option<T> {
     let (src, rx) = chan_source_parts<T>(move c);
-    let slot = chan_source_row<T>(s, src, rx);
+    let slot = chan_source_row<T>(s, src, rx.ptr);
     let arm = s.rows[slot].cell;
-    let out: Option<T> = if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
+    let out: Option<T> = if arm_state(arm) == ARM_RECV_HELD {
         Option<T>.Some(std.rt.cell_load_at<T>(chan_wait_load(arm).slot_a))
     } else { Option<T>.None };
-    std.rt.cell_free_aligned(arm, std.rt.atomic_load_at<u32>(arm + ARM_ALIGN, Ordering.Relaxed).to_u64());
-    io_slot_free(mut s, slot);
-    s.chan_n = s.chan_n - 1u64;
+    io_slot_disarm(mut s, slot);
     Receiver.release<T>(move rx);
     out
 }
 
-/// The row of chan source `src`, checked against the receiver it was minted with.
-priv fn chan_source_row<T: ?Discard + std.Portable>(s: IoSlot, src: WaitSource, rx: Receiver<T>) -> u64 {
+/// Watches `tx`'s channel for room to send: ready while an offered item could go out or has gone out,
+/// or once the channel is closed. The source holds its own sink reference, so the channel stays open
+/// for it. It is never ready while it has nothing on offer, so a list can name it all the time.
+///
+/// [[IoSlot.offer]] puts an item on offer, a [[wait_any]] that picks the source says it can finish,
+/// and [[IoSlot.sent]] finishes it. While the item waits it belongs to the source: if another source
+/// wins, nothing was sent. A wait that fails may have sent it, which [[IoSlot.sent]] then says.
+pub fn IoSlot.chan_send<T: ?Discard + std.Portable>(mut s: IoSlot, tx: Sink<T>) -> SendSource<T> {
+    let own = tx.share();
+    let rp = chan_ring_ptr<T>(own.ptr);
+    let a = chan_addrs<T>(own.ptr);
+    // Waiting for room needs every receive to go through the lock, as [[IoSlot.chan]] does for sends.
+    ring_prepare_demote(a, rp);
+    chan_with_lock<T, ()>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, ()) { ring_demote_locked<T>(rp, mut q); (q, ()) });
+    let src = io_slot_arm<T>(mut s, own.ptr, ARM_SEND_IDLE);
+    send_source_make<T>(src, move own)
+}
+
+priv fn send_source_make<T: ?Discard + std.Portable>(src: WaitSource, move tx: Sink<T>) -> SendSource<T> { SendSource<T> { src, tx } }
+priv fn send_source_parts<T: ?Discard + std.Portable>(move c: SendSource<T>) -> (WaitSource, Sink<T>) {
+    let SendSource { src, tx } = move c;
+    (src, tx)
+}
+
+/// The handle to pass to [[wait_any]] for this channel.
+pub fn SendSource.source<T: ?Discard + std.Portable>(c: SendSource<T>) -> WaitSource { c.src }
+
+/// Whether the source has an item on offer that [[IoSlot.sent]] has not yet reported as sent.
+pub fn IoSlot.is_offering<T: ?Discard + std.Portable>(s: IoSlot, c: SendSource<T>) -> bool {
+    arm_state(s.rows[chan_source_row<T>(s, c.src, c.tx.ptr)].cell) != ARM_SEND_IDLE
+}
+
+/// Puts `item` on offer. The source must be from `s` and have nothing on offer (traps otherwise).
+pub fn IoSlot.offer<T: ?Discard + std.Portable>(mut s: IoSlot, c: SendSource<T>, move item: T) {
+    let arm = s.rows[chan_source_row<T>(s, c.src, c.tx.ptr)].cell;
+    shared_check_live(arm_state(arm) == ARM_SEND_IDLE);
+    std.rt.cell_store_at<T>(chan_wait_load(arm).slot_a, move item);
+    arm_state_set(arm, ARM_SEND_OFFER);
+}
+
+/// Finishes the send if it can without waiting, and says how the offer stands. `c` must come from `s`
+/// (traps otherwise).
+pub fn IoSlot.sent<T: ?Discard + std.Portable>(mut s: IoSlot, c: SendSource<T>) -> OfferState {
+    let slot = chan_source_row<T>(s, c.src, c.tx.ptr);
+    let arm = s.rows[slot].cell;
+    let state = arm_state(arm);
+    if state == ARM_SEND_IDLE { return .Nothing }
+    if state == ARM_SEND_SENT {
+        io_slot_offer_ends(mut s, slot);
+        return .Sent
+    }
+    let slot_a = chan_wait_load(arm).slot_a;
+    let res = c.tx.try_send(std.rt.cell_load_at<T>(slot_a));
+    match move res {
+        .Ok(_) => { io_slot_offer_ends(mut s, slot); .Sent },
+        .Err(back) => match move back {
+            .Full { item } => { std.rt.cell_store_at<T>(slot_a, move item); .Waiting },
+            .Closed { item } => { std.rt.cell_store_at<T>(slot_a, move item); .Closed },
+        },
+    }
+}
+
+/// Leaves the send arm of row `slot` with nothing on offer, and so out of the `turn` backlog.
+priv fn io_slot_offer_ends(mut s: IoSlot, slot: u64) {
+    let r = s.rows[slot];
+    arm_state_set(r.cell, ARM_SEND_IDLE);
+    if r.queued {
+        r.queued = false;
+        s.rows[slot] = r;
+        io_slot_settle(mut s);
+    }
+}
+
+/// Takes back an item on offer that was not sent. `.None` when there is none or the channel has it.
+pub fn IoSlot.withdraw<T: ?Discard + std.Portable>(mut s: IoSlot, c: SendSource<T>) -> Option<T> {
+    let slot = chan_source_row<T>(s, c.src, c.tx.ptr);
+    let arm = s.rows[slot].cell;
+    if arm_state(arm) == ARM_SEND_OFFER {
+        io_slot_offer_ends(mut s, slot);
+        Option<T>.Some(std.rt.cell_load_at<T>(chan_wait_load(arm).slot_a))
+    } else { Option<T>.None }
+}
+
+/// Stops watching the channel and spends `c` (and its sink reference), handing back an item that was
+/// not sent. `c` must come from `s` (traps otherwise).
+pub fn IoSlot.remove_send<T: ?Discard + std.Portable>(mut s: IoSlot, move c: SendSource<T>) -> Option<T> {
+    let out = s.withdraw(c);
+    let (src, tx) = send_source_parts<T>(move c);
+    io_slot_disarm(mut s, chan_source_row<T>(s, src, tx.ptr));
+    Sink.release<T>(move tx);
+    move out
+}
+
+/// The row of channel source `src`, checked against the channel it was minted for.
+priv fn chan_source_row<T: ?Discard + std.Portable>(s: IoSlot, src: WaitSource, ptr: u64) -> u64 {
     let found = io_slot_find_kind(s, src, WAIT_KIND_CHAN);
     shared_check_live(found is .Some);
     let slot = if found is .Some(v) { v } else { 0u64 };
-    shared_check_live(arm_addrs(s.rows[slot].cell).sa == chan_addrs<T>(rx.ptr).sa);
+    shared_check_live(arm_addrs(s.rows[slot].cell).sa == chan_addrs<T>(ptr).sa);
     slot
 }
 
 /// Stops watching `src` and frees its row (bumping its generation): deregisters a descriptor,
 /// cancels a timer, and closes an inbox (its [[InboxSignal]]s become no-ops). `false` for a handle
-/// `s` does not hold and for a channel source, which [[IoSlot.remove_chan]] spends instead.
+/// `s` does not hold and for a channel source, which [[IoSlot.remove_chan]] or [[IoSlot.remove_send]]
+/// spends instead.
 pub fn IoSlot.remove(mut s: IoSlot, src: WaitSource) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let slot = match io_slot_find(s, src) { .Some(v) => v, .None => return false };
     let r = s.rows[slot];
@@ -374,8 +500,8 @@ pub fn IoSlot.remove(mut s: IoSlot, src: WaitSource) -> bool needs { std.sys.Pol
 }
 
 /// Unbinds the slot, closes every inbox (their signals become no-ops) and the readiness queue, and
-/// frees the slot. Every [[ChanSource]] must be spent with [[IoSlot.remove_chan]] first (traps
-/// otherwise, since only it can hand back an item a wait moved into the source).
+/// frees the slot. Every [[ChanSource]] and [[SendSource]] must be spent first (traps otherwise, since
+/// only that can hand back the item it holds).
 pub fn IoSlot.close(move s: IoSlot) needs { std.sys.Poll } fails { std.sys.IoError } {
     shared_check_live(s.chan_n == 0u64);
     s.unbind();

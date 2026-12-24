@@ -41,7 +41,9 @@ priv fn chan_buf_drop_from<T: ?Discard>(move b: buf<T>, start: u64) = @intrinsic
 /// Two-stack FIFO queue over `buf<T>` (`push`/`pop` move items without a `T: Copy` or `T: Discard` bound).
 /// `senders` / `receivers` count live open-epoch `Sink<T>` / `Receiver<T>` handles, serialized with
 /// `closed` by `ChanCell.buf`. `waiter_head` / `waiter_tail` hold the FIFO list of linked
-/// [[ChanWait]] receive waiters; a node is only ever linked while the queue is empty and open.
+/// [[ChanWait]] waiters. A receive waiter is only linked while the queue is empty and a send waiter
+/// while it is full, so one list serves both: whoever adds the first item or makes the first room
+/// settles the waiters under the same lock ([[chan_try_send_locked]], [[chan_admit_locked]]).
 priv struct ChanQueue<T> {
     in_buf: buf<T>,
     out_buf: buf<T>,
@@ -53,15 +55,16 @@ priv struct ChanQueue<T> {
     waiter_tail: u64,
 }
 
-/// One receive waiter's intrusive node (`@repr(C)`, owned by the waiter's frame). Every field is
+/// One waiter's intrusive node (`@repr(C)`, owned by the waiter's frame). Every field is
 /// read and written only under the channel lock while the node may be linked; `slot_a` points at
-/// uninitialised storage for one `T`, and `claim_a` / `firing_a` at the waiter's `u32`
+/// storage for one `T` (uninitialised for a receive waiter, the offered item for a send waiter), and `claim_a` / `firing_a` at the waiter's `u32`
 /// words (`claim_a` is shared by all of one waiter's sources, so at most one source wins it).
 ///
 /// Hand-off protocol (claim-before-move): under the lock a send or close CASes `*claim_a` `0 -> tag`.
 /// Only the winner unlinks the node as `CHAN_WAIT_ITEM` / `CHAN_WAIT_CLOSED`, bumps `*firing_a`
 /// (pinning the frame) and, for a send, moves the item into `slot_a`; a loser's stale node is
-/// unlinked as `CHAN_WAIT_IDLE` and the item stays with the sender. After unlocking, the winner
+/// unlinked as `CHAN_WAIT_IDLE` and the item stays with the sender. A receive that makes room claims a
+/// send waiter the same way and moves the item out of `slot_a` into the queue. After unlocking, the winner
 /// wakes the poller (`poll_cell`) or the claim word and only then drops its pin. Once
 /// [[chan_wait_unregister]] sees `firing == 0` no firer can touch the node, slot or wake target.
 @repr(C)
@@ -81,7 +84,8 @@ priv struct ChanWait {
 priv const CHAN_WAIT_IDLE: u32 = 0u32;
 /// `ChanWait.linked`: on the channel's waiter list.
 priv const CHAN_WAIT_LINKED: u32 = 1u32;
-/// `ChanWait.linked`: claimed by this channel with one `T` moved into `slot_a`.
+/// `ChanWait.linked`: claimed by this channel with one `T` moved into `slot_a`, or out of it for a
+/// send waiter.
 priv const CHAN_WAIT_ITEM: u32 = 2u32;
 /// `ChanWait.linked`: claimed by this channel's close; `slot_a` is untouched.
 priv const CHAN_WAIT_CLOSED: u32 = 3u32;
@@ -304,7 +308,7 @@ pub fn std.rt.sink_from_raw<T: ?Discard + std.Portable>(raw: SinkRaw) -> Sink<T>
 /// the queue is open, counts it in `senders` / `receivers`. Returns the block address.
 /// Every `Receiver<T>` (including `IoSlot.chan` / `wait_any`, which drives `ChanQueue<u8>`
 /// directly under `chan_with_lock`) is created through this helper with `rx == true`, so demoting
-/// here ensures `wait_any` never observes an active Vyukov ring.
+/// here ensures `wait_any` never observes an active Vyukov ring. [[IoSlot.chan_send]] demotes too.
 priv fn chan_handle_inc<T: ?Discard + std.Portable>(ptr: u64, rx: bool) -> u64 {
     let p = shared_inc(ptr);
     let a = chan_addrs<T>(p);
@@ -1544,7 +1548,8 @@ priv fn chan_try_send_locked<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, 
     ring_prepare_demote(a, rp);
     let (res, ok, hand, hand_room) = chan_with_lock<T, (std.Result<(), SendError<T>>, bool, u64, bool)>(a, { move q =>
         ring_demote_locked<T>(rp, mut q);
-        let w: u64 = if !q.closed && q.waiter_head != 0u64 { chan_wait_claim_locked<T>(mut q, CHAN_WAIT_ITEM) } else { 0u64 };
+        // The waiters beside a full queue are senders, which an item cannot help.
+        let w: u64 = if !q.closed && q.waiter_head != 0u64 && queue_len<T>(q) == 0u64 { chan_wait_claim_locked<T>(mut q, CHAN_WAIT_ITEM) } else { 0u64 };
         if q.closed { (q, (.Err { error: .Closed { item: val } }, false, 0u64, false)) }
         else if w != 0u64 {
             std.rt.cell_store_at<T>(chan_wait_load(w).slot_a, move val);
@@ -1810,6 +1815,34 @@ priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> 
     }
 }
 
+/// Moves the items of linked send waiters into the room the caller just made in `q`, oldest waiter
+/// first (caller holds the lock and has taken at least one item out). Returns the claimed nodes
+/// chained through `next` for [[chan_admit_fire]] once the lock is released.
+priv fn chan_admit_locked<T: ?Discard>(mut q: ChanQueue<T>) -> u64 {
+    loop (chain: u64 = 0u64) {
+        if q.waiter_head == 0u64 || queue_len<T>(q) >= q.max_cap { break chain }
+        let w = chan_wait_claim_locked<T>(mut q, CHAN_WAIT_ITEM);
+        if w == 0u64 { break chain }
+        let n = chan_wait_load(w);
+        chan_buf_push<T>(mut q.in_buf, move std.rt.cell_load_at<T>(n.slot_a));
+        n.next = chain;
+        std.rt.cell_store_at<ChanWait>(w, n);
+        continue(w)
+    }
+}
+
+/// Fires a [[chan_admit_locked]] chain. Each admitted item is a send, so each also signals receivers:
+/// some may have parked before the queue filled up.
+priv fn chan_admit_fire(a: ChanAddrs, head: u64) {
+    loop (node_a: u64 = head) {
+        if node_a == 0u64 { break () }
+        let next = chan_wait_load(node_a).next;
+        chan_wait_fire(node_a);
+        chan_signal_not_empty(a);
+        continue(next)
+    }
+}
+
 /// Wakes a waiter whose claim this channel won (after the lock is released), then drops the
 /// `firing` pin [[chan_wait_claim_locked]] took. The node is read before either step and never
 /// after the pin drops: from then on the waiter may free or reuse it.
@@ -1856,15 +1889,17 @@ priv fn chan_wait_register<T: ?Discard + std.Portable>(ptr: u64, node_a: u64) ->
     let a = chan_addrs<T>(ptr);
     let rp = chan_ring_ptr<T>(ptr);
     ring_prepare_demote(a, rp);
-    let (st, room) = chan_with_lock<T, (u32, bool)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (u32, bool)) {
+    let (st, room, admitted) = chan_with_lock<T, (u32, bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (u32, bool, u64)) {
         ring_demote_locked<T>(rp, mut q);
+        let fire = 0u64;
         let n = chan_wait_load(node_a);
         shared_check_live(n.linked == CHAN_WAIT_IDLE && n.next == 0u64 && n.prev == 0u64);
         let out = if queue_len<T>(q) > 0u64 {
             if chan_wait_claim(n) {
                 std.rt.cell_store_at<T>(n.slot_a, move queue_pop<T>(mut q));
                 n.linked = CHAN_WAIT_ITEM;
-                (CHAN_WAIT_ITEM, q.max_cap > 0u64)
+                fire = chan_admit_locked<T>(mut q);
+                (CHAN_WAIT_ITEM, q.max_cap > 0u64 && fire == 0u64)
             } else { (CHAN_WAIT_IDLE, false) }
         } else if q.closed {
             if chan_wait_claim(n) { n.linked = CHAN_WAIT_CLOSED; (CHAN_WAIT_CLOSED, false) } else { (CHAN_WAIT_IDLE, false) }
@@ -1883,8 +1918,9 @@ priv fn chan_wait_register<T: ?Discard + std.Portable>(ptr: u64, node_a: u64) ->
             (CHAN_WAIT_LINKED, false)
         };
         std.rt.cell_store_at<ChanWait>(node_a, n);
-        (q, out)
+        (q, (out.0, out.1, fire))
     });
+    chan_admit_fire(a, admitted);
     if room { chan_signal_room(a) }
     st
 }
@@ -2015,32 +2051,36 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
         }
     }
     if !partial_demote { ring_prepare_demote(a, rp) }
-    let (res, signal_nf, sseq, armed, in_flight, head_pos) = chan_with_lock<T, (std.Result<T, TryRecvError>, bool, u32, bool, bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (std.Result<T, TryRecvError>, bool, u32, bool, bool, u64)) {
+    let (res, signal_nf, sseq, armed, in_flight, head_pos, fire) = chan_with_lock<T, (std.Result<T, TryRecvError>, bool, u32, bool, bool, u64, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (std.Result<T, TryRecvError>, bool, u32, bool, bool, u64, u64)) {
         let (rem_inflight, pos_after) = ring_demote_some_locked<T>(rp, mut q, partial_demote);
         let b = q.max_cap > 0;
         if chan_buf_len<T>(q.out_buf) == 0 && chan_buf_len<T>(q.in_buf) == 0 {
-            if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after)) }
+            if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after, 0)) }
             else if maybe_spin && chan_can_spin() {
                 let s = std.rt.atomic_load_at<u32>(a.ne, Ordering.Relaxed);
                 let _ = std.rt.atomic_cas_at<u32>(a.wp, CHAN_WAKE_IDLE, CHAN_WAKE_SPIN, Ordering.Relaxed, Ordering.Relaxed);
-                (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, s, true, rem_inflight, pos_after))
+                (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, s, true, rem_inflight, pos_after, 0))
             } else {
-                (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, 0, false, rem_inflight, pos_after))
+                (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, 0, false, rem_inflight, pos_after, 0))
             }
         } else if chan_buf_len<T>(q.out_buf) == 0 {
             if b && chan_buf_len<T>(q.in_buf) == 1 {
                 let value = chan_buf_pop<T>(mut q.in_buf);
-                (q, (std.Result<T, TryRecvError>.Ok { value }, true, 0, false, rem_inflight, pos_after))
+                let fire = chan_admit_locked<T>(mut q);
+                (q, (std.Result<T, TryRecvError>.Ok { value }, fire == 0, 0, false, rem_inflight, pos_after, fire))
             } else {
                 queue_flip<T>(mut q);
                 let value = chan_buf_pop<T>(mut q.out_buf);
-                (q, (std.Result<T, TryRecvError>.Ok { value }, b, 0, false, rem_inflight, pos_after))
+                let fire = chan_admit_locked<T>(mut q);
+                (q, (std.Result<T, TryRecvError>.Ok { value }, b && fire == 0, 0, false, rem_inflight, pos_after, fire))
             }
         } else {
             let value = chan_buf_pop<T>(mut q.out_buf);
-            (q, (std.Result<T, TryRecvError>.Ok { value }, b, 0, false, rem_inflight, pos_after))
+            let fire = chan_admit_locked<T>(mut q);
+            (q, (std.Result<T, TryRecvError>.Ok { value }, b && fire == 0, 0, false, rem_inflight, pos_after, fire))
         }
     });
+    if fire != 0 { chan_admit_fire(a, fire) }
     if signal_nf { chan_signal_room(a) }
     (res, sseq, armed, in_flight, head_pos)
 }
@@ -2374,12 +2414,14 @@ priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut o
         rm
     } else { 0 };
     ring_prepare_demote(a, rp);
-    let (moved, bounded) = chan_with_lock<T, (u64, bool)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (u64, bool)) {
+    let (moved, bounded, fire) = chan_with_lock<T, (u64, bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (u64, bool, u64)) {
         ring_demote_locked<T>(rp, mut q);
         let b = q.max_cap > 0u64;
         let m = queue_drain<T>(mut q, mut out);
-        (q, (m, b))
+        let fire = if m > 0u64 { chan_admit_locked<T>(mut q) } else { 0u64 };
+        (q, (m, b, fire))
     });
+    chan_admit_fire(a, fire);
     (pre + moved, moved, bounded, rp != 0)
 }
 
