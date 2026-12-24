@@ -1,0 +1,42 @@
+[
+  {
+    "name": "look and accept without the turn",
+    "replace": [
+      [
+        "![t] = IF taken THEN \"want\" ELSE \"look\"]",
+        "![t] = \"look\"]"
+      ]
+    ],
+    "expect": "NoneBlocked"
+  },
+  {
+    "name": "give the turn back before accept",
+    "replace": [
+      [
+        "  /\\ pc' = [pc EXCEPT ![t] = IF waiting > 0 THEN \"accept\" ELSE \"asleep\"]\n  /\\ UNCHANGED <<coming, waiting, taken, wanted>>",
+        "  /\\ pc' = [pc EXCEPT ![t] = IF waiting > 0 THEN \"accept\" ELSE \"asleep\"]\n  /\\ taken' = (waiting = 0)\n  /\\ UNCHANGED <<coming, waiting, wanted>>"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "a task that waited claims without saying others may wait",
+    "replace": [
+      [
+        "  /\\ wanted' = TRUE\n",
+        "  /\\ wanted' = (IF taken THEN TRUE ELSE wanted)\n"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "give without waking",
+    "replace": [
+      [
+        "     IF wanted /\\ parked # {}",
+        "     IF FALSE /\\ parked # {}"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  }
+]

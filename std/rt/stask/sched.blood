@@ -63,6 +63,12 @@ priv const S_SPARE_HEAD: u64 = 664u64
 priv const S_ROOM: u64 = 768u64
 priv const S_LIMIT: u64 = 776u64
 priv const S_GUARD: u64 = 784u64
+/// The poll thread's state, a `POLL_*`, its kernel queue, its table of descriptors, and the word of an
+/// `epoll_event` that carries the descriptor.
+priv const S_POLL: u64 = 792u64
+priv const S_POLL_FD: u64 = 800u64
+priv const S_POLL_TABLE: u64 = 808u64
+priv const S_POLL_DATA: u64 = 816u64
 priv const S_BYTES: u64 = 832u64
 
 /// A spare thread's node: the next one, the word it sleeps on, and the block it was given.
@@ -131,7 +137,7 @@ priv const GUARD_NAP_NS: u64 = 10000000u64
 priv const GUARD_EXTRA: u64 = 256u64
 
 /// Operations [[task_hook]] serves: `PARK(addr, expected, timeout_ns)` with `0` for no timeout,
-/// and `WAKE(addr, limit)`, which answers how many tasks it woke.
+/// `WAKE(addr, limit)`, which answers how many tasks it woke, [[TASK_OP_POLL]] and [[TASK_OP_TURN]].
 pub const TASK_OP_PARK: u64 = 1u64
 pub const TASK_OP_WAKE: u64 = 2u64
 
@@ -717,11 +723,13 @@ priv fn guard_count_moved(s: u64) -> u64 {
     moved
 }
 
-/// Thread body of a worker, starting with the block at `w`, or of the guard ([[GUARD_ARG]]). Both live
-/// as long as the process.
+/// Thread body of a worker, starting with the block at `w`, of the guard ([[GUARD_ARG]]), or of the thread
+/// that waits for descriptors ([[POLL_ARG]]). All live as long as the process.
 @c_fn("blood_rt_task_worker")
 pub fn task_worker_entry(w: u64) -> u64 {
-    if (w & GUARD_ARG) != 0u64 { guard_run(w - GUARD_ARG) } else { worker_run(w) }
+    if (w & GUARD_ARG) != 0u64 { guard_run(w - GUARD_ARG) }
+    else if (w & POLL_ARG) != 0u64 { poll_run(w - POLL_ARG) }
+    else { worker_run(w) }
     0u64
 }
 
@@ -1085,19 +1093,21 @@ priv fn task_wake(s: u64, addr: u64, limit: u64) {
     }
 }
 
-/// Serves [[TASK_OP_PARK]] and [[TASK_OP_WAKE]] for `std` code that never names the scheduler. A park
+/// Serves the `TASK_OP_*` for `std` code that never names the scheduler. A park or a wait for a descriptor
 /// answers `0` when the task is pinned and the caller must park the thread.
 @c_fn("blood_rt_task_hook")
 @overflow(wrap)
 pub fn task_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     if std.os.target_os() == 3u8 && op == TASK_OP_NOW { return host_now_ns() }
-    if op == TASK_OP_PARK {
+    if op == TASK_OP_TURN { return if task_pinned() { 0u64 } else { poll_turn(s, a0) } }
+    if op == TASK_OP_POLL || op == TASK_OP_PARK {
         if task_pinned() {
             // JavaScript is below the wait, and it holds the page until this export returns.
             if std.os.target_os() == 3u8 { rt_trap(TRAP_DEADLOCK | TRAP_FLAG_FATAL, 0u64) }
             worker_hand_off(s)
             return 0u64
         }
+        if op == TASK_OP_POLL { return poll_wait(s, tls_get(TLS_TASK), a0, a1, a2) }
         task_park(tls_get(TLS_TASK), a0, a1, a2)
         1u64
     } else { lot_wake(s, a0, a1) }

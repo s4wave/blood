@@ -1,0 +1,235 @@
+/// Tests for stackful tasks that wait for sockets: one thread waits for all of them.
+namespace std.tasks
+
+priv fn net_join_all(move tasks: Vec<Task<(), NoError>>) needs { Tasks } {
+    Vec.drain_with(move tasks) { move t => Task.join_ok(move t) }
+}
+
+/// `n` connected pairs of sockets.
+priv fn net_pairs(n: u64) -> Vec<(std.os.Fd, std.os.Fd)> needs { std.sys.Unix } {
+    let ends: Vec<(std.os.Fd, std.os.Fd)> = Vec.new_linear()
+    for _ in 0..n {
+        let made = try std.sys.Unix.pair()
+        if move made is .Ok(pair) { ends.push_linear(move pair) }
+    }
+    assert ends.len() == n
+    ends
+}
+
+/// Reads until `n` bytes came or the other end closed, and returns their sum.
+priv fn net_read(fd: std.os.Fd, n: u64) -> u64 needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    while into.len() < n {
+        let more = try { std.sys.Net.recv_upto(fd, mut into, n - into.len())? } catch { std.sys.IoError { .. } => 0 }
+        if more == 0 { break }
+    }
+    let sum: u64 = 0
+    for b in into.view_of() { sum = sum + b.to_u64() }
+    sum
+}
+
+/// Has `n` tasks wait for one byte each on `pairs` sockets, all at once, and returns how many got theirs.
+/// The bytes come only once every task is about to wait.
+priv fn net_crowd(pairs: u64, n: u64) -> u64 needs { Tasks, std.sys.Net, std.sys.Unix } {
+    let ends = net_pairs(pairs)
+    let up = std.sync.Latch.new(n)
+    let got = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for i in 0..n {
+            kids.push_linear(fork {
+                up.count_down()
+                got.fetch_add(net_read(ends.view_linear()[i % pairs].1, 1), .SeqCst)
+                ()
+            })
+        }
+        up.wait()
+        assert got.load(.SeqCst) == 0
+        for i in 0..n { std.sys.Net.send(ends.view_linear()[i % pairs].0, [1u8]) ?? () }
+        net_join_all(move kids)
+    }
+    Vec.drain_with(move ends) { move e => {
+        let (a, b) = move e
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    } }
+    std.sync.Atomic.into_inner(move got)
+}
+
+test "stackful tasks wait for sockets by the thousand" {
+    if std.rt.fibers_active() || std.os.target() is .Windows { return }
+    provide { std.sys.Net.Live, std.sys.Unix.Live, StackTasks } { assert net_crowd(40, 2000) == 2000 }
+}
+
+/// Fills a socket until its writer waits for room while another task waits to read from the same end,
+/// then serves the reader before the writer. Each must get through.
+priv fn net_both_ways(rounds: u64, bytes: u64) -> (u64, u64) needs { Tasks, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let block = Vec.filled(bytes, 1u8)
+    let sums = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        kids.push_linear(fork { for _ in 0..rounds { std.sys.Net.send(a, block) ?? () } })
+        kids.push_linear(fork { for _ in 0..rounds { sums.0.fetch_add(net_read(a, 1), .SeqCst); () } })
+        kids.push_linear(fork {
+            for _ in 0..rounds {
+                std.sys.Net.send(b, [1u8]) ?? ()
+                sums.1.fetch_add(net_read(b, bytes), .SeqCst)
+                ()
+            }
+        })
+        net_join_all(move kids)
+    }
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    (std.sync.Atomic.into_inner(move sums.0), std.sync.Atomic.into_inner(move sums.1))
+}
+
+test "stackful tasks read and write one socket at the same time" {
+    if std.rt.fibers_active() || std.os.target() is .Windows { return }
+    provide { std.sys.Net.Live, std.sys.Unix.Live, StackTasks } {
+        assert net_both_ways(50, 1_000_000)? == (50, 50_000_000)
+    }
+}
+
+/// Echoes one byte for each of `n` clients over TCP, every client and handler a task of its own.
+priv fn net_echo(n: u64) -> u64 needs { Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..n {
+            kids.push_linear(fork {
+                let served = try std.sys.Net.accept(listener)
+                if move served is .Ok(fd) {
+                    if net_read(fd, 1) == 7 { std.sys.Net.send(fd, [7u8]) ?? () }
+                    std.sys.Net.close_quiet(move fd)
+                }
+            })
+            kids.push_linear(fork {
+                let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+                if move dialed is .Ok(fd) {
+                    std.sys.Net.send(fd, [7u8]) ?? ()
+                    sum.fetch_add(net_read(fd, 1), .SeqCst)
+                    std.sys.Net.close_quiet(move fd)
+                }
+            })
+        }
+        net_join_all(move kids)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Atomic.into_inner(move sum)
+}
+
+test "stackful tasks accept, connect and echo over TCP" {
+    if std.rt.fibers_active() || std.os.target() is .Windows { return }
+    provide { std.sys.Net.Live, StackTasks } { assert net_echo(100)? == 700 }
+}
+
+/// Lets `n` tasks take one connection each from one listener, while clients come one after another, and
+/// returns how many clients were served.
+priv fn net_share_listener(path: str, n: u64) -> u64 needs { Tasks, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen(path, 128)?
+    let up = std.sync.Latch.new(n)
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..n {
+            kids.push_linear(fork {
+                up.count_down()
+                let served = try std.sys.Unix.accept(listener)
+                if move served is .Ok(fd) {
+                    std.sys.Net.send(fd, [1u8]) ?? ()
+                    std.sys.Net.close_quiet(move fd)
+                }
+            })
+        }
+        up.wait()
+        for _ in 0..n {
+            let dialed = try std.sys.Unix.connect(path)
+            if move dialed is .Ok(fd) {
+                sum.fetch_add(net_read(fd, 1), .SeqCst)
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        net_join_all(move kids)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Atomic.into_inner(move sum)
+}
+
+test "stackful tasks share one listener" {
+    if std.rt.fibers_active() || std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "b2_tasks_accept")?
+        defer { let _ = try std.os.remove_all(root) }
+        provide { std.sys.Net.Live, std.sys.Unix.Live, StackTasks } {
+            assert net_share_listener("$root/s", 300)? == 300
+        }
+    }
+}
+
+/// What ended each task of [[net_select]]: its socket, its channel or the end of its scope.
+priv struct NetWins { socket: u64, channel: u64, cancel: u64 }
+
+/// Counts down `up`, then waits for a byte on `fd` (0), an item on `inbox` (1) and the end of the
+/// scope (2) at once, and says which came.
+priv fn net_wait_first(fd: std.os.Fd, inbox: std.sync.Channel<u64>, up: std.sync.Latch) -> Option<u32> needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let socket = try { slot.io(fd.borrow(), std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => std.sync.WaitSource.none() }
+    let items = std.sync.Channel.with_receiver(inbox) { rx => slot.chan(rx) }
+    up.count_down()
+    let first: Option<u32> = try { std.sync.wait_any(mut slot, [socket, items.source()], .None)? } catch {
+        Cancelled {} => .Some(2)
+        std.sys.IoError { .. } => .None
+    }
+    if first is .Some(1) { assert slot.chan_recv(items) is .Ok(5) }
+    assert slot.remove_chan(move items) is .None
+    try { std.sync.IoSlot.close(move slot)? } catch { std.sys.IoError { .. } => { assert false } }
+    first
+}
+
+/// Has `n` tasks each wait for a socket, a channel and the end of their scope at once, then gives a
+/// third of them a byte, a third an item and the rest nothing until it cancels the scope.
+priv fn net_select(n: u64) -> NetWins needs { Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let ends = net_pairs(n)
+    let chans: Vec<std.sync.Channel<u64>> = Vec.new_linear()
+    for _ in 0..n { chans.push_linear(std.sync.Channel.new<u64>(1)) }
+    let up = std.sync.Latch.new(n)
+    let served = std.sync.Latch.new(n - n / 3)
+    let wins = [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)]
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for i in 0..n {
+            kids.push_linear(fork {
+                let first = net_wait_first(ends.view_linear()[i].1, chans.view_linear()[i], up)
+                if first is .Some(k) { wins[k.to_u64()].fetch_add(1, .SeqCst); () }
+                served.count_down()
+            })
+        }
+        up.wait()
+        for i in 0..n {
+            if i % 3 == 0 { std.sys.Net.send(ends.view_linear()[i].0, [1u8]) ?? () }
+            else if i % 3 == 1 { chans.view_linear()[i].send(5) }
+        }
+        served.wait()
+        Task.cancel(fork { () })
+        net_join_all(move kids)
+    }
+    Vec.drain_with(move chans) { move c => std.sync.Channel.release(move c) }
+    Vec.drain_with(move ends) { move e => {
+        let (a, b) = move e
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    } }
+    NetWins { socket: wins[0].load(.SeqCst), channel: wins[1].load(.SeqCst), cancel: wins[2].load(.SeqCst) }
+}
+
+test "one wait of a stackful task ends with a socket, a channel or its scope" {
+    if std.rt.fibers_active() || std.os.target() is .Windows { return }
+    provide { std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, StackTasks } {
+        let wins = net_select(45)
+        assert wins.socket == 15 && wins.channel == 15 && wins.cancel == 15
+    }
+}

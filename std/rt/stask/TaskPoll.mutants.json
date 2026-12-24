@@ -1,0 +1,56 @@
+[
+  {
+    "name": "park without reading the word again",
+    "replace": [
+      [
+        "  /\\ pc' = [pc EXCEPT ![w] = \"check\"]",
+        "  /\\ pc' = [pc EXCEPT ![w] = \"park\"]"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "leave the other direction disabled after an event",
+    "replace": [
+      [
+        "IF left # {} THEN \"register\" ELSE \"wait\"",
+        "\"wait\""
+      ]
+    ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "the poll thread registers once",
+    "replace": [
+      [
+        "  /\\ poll' = \"check\"\n",
+        "  /\\ poll' = \"wait\"\n"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "wake without counting",
+    "replace": [
+      [
+        "moved' = [w \\in Waiters |-> moved[w] \\/ DirOf(w) \\in got]",
+        "moved' = moved"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "register only the waiter's own direction",
+    "replace": [
+      [
+        "![w] = armed \\cup {DirOf(w)}]",
+        "![w] = {DirOf(w)}]"
+      ],
+      [
+        "LET over == armed = mask[w] \\/ armed = {}",
+        "LET over == DirOf(w) \\in mask[w] \\/ armed = {}"
+      ]
+    ],
+    "expect": "NoneForgotten"
+  }
+]

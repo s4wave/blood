@@ -1,0 +1,263 @@
+/// Descriptors that stackful tasks wait for, with one thread for all of them.
+///
+/// A task that finds a socket unready asks the kernel for one event on it and parks in the lot, on the
+/// counter of that descriptor and direction. The poll thread waits for the events of every task, counts
+/// each and wakes the tasks parked on its counter. An event may be an old one or for another task, so
+/// whoever waited looks at the descriptor again.
+///
+/// On Linux both directions of a descriptor share one registration, and an event disables all of it.
+/// `TaskPoll.tla` beside this file checks that arming one direction never loses the other, and `TaskTurn.tla`
+/// that tasks sharing a listener never block in `accept`.
+namespace std.rt;
+
+/// Descriptors that can be waited for here. A larger number waits in its thread.
+priv const POLL_FDS: u64 = 1048576u64
+
+/// A descriptor's words: how many events each direction had, on Linux the directions wanted, and whether a
+/// task has its turn ([[task_turn_take]]). The table stays blank, without memory behind it, where nobody
+/// waited.
+priv const P_READ: u64 = 0u64
+priv const P_WRITE: u64 = 4u64
+priv const P_ARMED: u64 = 8u64
+priv const P_TURN: u64 = 12u64
+priv const P_BYTES: u64 = 16u64
+
+/// Values of [[S_POLL]]: no poll thread runs, a task that waits for a descriptor starts it, or it runs. When
+/// the host refuses what it needs, the next such task tries again, as the process may have been short of
+/// descriptors or threads for a moment.
+priv const POLL_OFF: u32 = 0u32
+priv const POLL_STARTING: u32 = 1u32
+priv const POLL_ON: u32 = 2u32
+
+/// Marks the argument of [[task_worker_entry]] as the scheduler whose descriptors to wait for.
+priv const POLL_ARG: u64 = 2u64
+
+/// Parks the running task `t` until descriptor `fd` has an event in direction `dir`, a `TASK_POLL_*`, or for
+/// `timeout_ns` (`0` for no limit). `0` when the kernel or the host cannot do that for `fd`.
+@overflow(wrap)
+priv fn poll_wait(s: u64, t: u64, fd: u64, dir: u64, timeout_ns: u64) -> u64 {
+    if std.os.target_os() >= 2u8 || fd >= POLL_FDS || !poll_ready(s) { return 0u64 }
+    let at = rt_load_u64(s, S_POLL_TABLE) + fd * P_BYTES
+    let count = at + if dir == TASK_POLL_WRITE { P_WRITE } else { P_READ }
+    // Read before arming, so an event that comes before the task is parked shows.
+    let seen = std.rt.atomic_load_at<u32>(count, std.sync.Ordering.SeqCst)
+    let bit = dir.to_u32()
+    let want = if std.os.linux() { std.rt.atomic_fetch_or_at<u32>(at + P_ARMED, bit, std.sync.Ordering.SeqCst) | bit } else { bit }
+    if !poll_register(s, at, fd, want) { return 0u64 }
+    task_park(t, count, seen.to_u64(), timeout_ns)
+    1u64
+}
+
+/// Asks the kernel for one event on `fd` in the directions `first`, and on Linux again until the
+/// registration holds what is wanted. `false` when the kernel cannot poll `fd`; nobody waits for it then.
+@overflow(wrap)
+priv fn poll_register(s: u64, at: u64, fd: u64, first: u32) -> bool {
+    let ep = rt_load_u64(s, S_POLL_FD).to_i32()
+    if !std.os.linux() { return poll_arm_kqueue(ep, fd, first) }
+    loop (want: u32 = first) {
+        if !poll_arm_epoll(s, ep, fd, want) {
+            std.rt.atomic_store_at<u32>(at + P_ARMED, 0u32, std.sync.Ordering.SeqCst)
+            // Whoever armed the other direction tries again and learns the same.
+            poll_count(s, at, (TASK_POLL_READ | TASK_POLL_WRITE).to_u32())
+            break false
+        }
+        let now = std.rt.atomic_load_at<u32>(at + P_ARMED, std.sync.Ordering.SeqCst)
+        if now == want || now == 0u32 { break true }
+        continue(now)
+    }
+}
+
+@overflow(wrap)
+priv fn poll_arm_epoll(s: u64, ep: i32, fd: u64, want: u32) -> bool {
+    if !std.os.linux() { return false }
+    let flags = std.os.EPOLLONESHOT
+        | (if (want & TASK_POLL_READ.to_u32()) != 0u32 { std.os.EPOLLIN | std.os.EPOLLRDHUP } else { 0u32 })
+        | (if (want & TASK_POLL_WRITE.to_u32()) != 0u32 { std.os.EPOLLOUT } else { 0u32 })
+    let words: [u32; 4] = [0u32; 4]
+    words[0] = flags
+    words[rt_load_u64(s, S_POLL_DATA)] = fd.to_u32()
+    let entry = std.os.EpollEntry { words }
+    // A descriptor stays registered until it is closed, so only its first wait adds it. Two tasks may
+    // both find it missing, and a close in between makes it go missing again.
+    loop (op: i32 = std.os.EPOLL_CTL_MOD, tries: u32 = 0u32) {
+        let code: i32 = provide { std.os.EpollSys } {
+            try { std.os.EpollSys.epoll_ctl(ep, op, fd.to_i32(), entry)?; 0i32 } catch { std.os.Errno { code } => code }
+        }
+        if code == 0i32 { break true }
+        if tries == 8u32 { break false }
+        if op == std.os.EPOLL_CTL_MOD && code == std.os.ENOENT { continue(std.os.EPOLL_CTL_ADD, tries + 1u32) }
+        if op == std.os.EPOLL_CTL_ADD && code == std.os.EEXIST { continue(std.os.EPOLL_CTL_MOD, tries + 1u32) }
+        break false
+    }
+}
+
+@overflow(wrap)
+priv fn poll_arm_kqueue(kq: i32, fd: u64, dir: u32) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    let filter = if dir == TASK_POLL_WRITE.to_u32() { std.os.EVFILT_WRITE } else { std.os.EVFILT_READ }
+    let change = std.os.Kevent64.change(fd, filter, std.os.EV_ADD | std.os.EV_ONESHOT, fd)
+    let refused = std.os.Kevent64.zero()
+    loop {
+        let got: i32 = provide { std.os.KqueueSys } {
+            try {
+                std.os.KqueueSys.kevent64_one(kq, change, 1i32, mut refused, 1i32, std.os.KEVENT_FLAG_ERROR_EVENTS, std.Option.None)?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -1i32 } else { 1i32 },
+            }
+        }
+        if got >= 0i32 { break got == 0i32 }
+    }
+}
+
+/// Counts an event in each of the directions `dirs` of the descriptor at `at`, and wakes its tasks.
+@overflow(wrap)
+priv fn poll_count(s: u64, at: u64, dirs: u32) {
+    if (dirs & TASK_POLL_READ.to_u32()) != 0u32 { poll_count_one(s, at + P_READ) }
+    if (dirs & TASK_POLL_WRITE.to_u32()) != 0u32 { poll_count_one(s, at + P_WRITE) }
+}
+
+@overflow(wrap)
+priv fn poll_count_one(s: u64, count: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u32>(count, 1u32, std.sync.Ordering.SeqCst)
+    let _ = lot_wake(s, count, std.u64.MAX)
+}
+
+/// Serves one event of `fd` that says the directions `dirs` are ready.
+@overflow(wrap)
+priv fn poll_event(s: u64, fd: u64, dirs: u32) {
+    if fd >= POLL_FDS || dirs == 0u32 { return }
+    let at = rt_load_u64(s, S_POLL_TABLE) + fd * P_BYTES
+    if !std.os.linux() { poll_count(s, at, dirs); return }
+    let left = loop {
+        let was = std.rt.atomic_load_at<u32>(at + P_ARMED, std.sync.Ordering.SeqCst)
+        let rest = was & (dirs ^ 0xFFFF_FFFFu32)
+        if std.rt.atomic_cas_at<u32>(at + P_ARMED, was, rest, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 { break rest }
+    }
+    poll_count(s, at, dirs)
+    if left != 0u32 { let _ = poll_register(s, at, fd, left) }
+}
+
+/// The body of the poll thread.
+@overflow(wrap)
+priv fn poll_run(s: u64) {
+    if std.os.target_os() >= 2u8 { return }
+    provide { ThreadSys } { ThreadSys.thread_init() }
+    let ep = rt_load_u64(s, S_POLL_FD).to_i32()
+    while true {
+        if std.os.linux() { poll_take_epoll(s, ep) } else { poll_take_kqueue(s, ep) }
+    }
+}
+
+/// Only a program that closed a descriptor it does not own gets an error other than `EINTR` here, and its
+/// tasks would wait for ever.
+@cold
+priv fn poll_broken(code: i32) {
+    if code != std.os.EINTR { rt_trap(TRAP_DEADLOCK | TRAP_FLAG_FATAL, 0u64) }
+}
+
+@overflow(wrap)
+priv fn poll_take_epoll(s: u64, ep: i32) {
+    if !std.os.linux() { return }
+    let batch = std.os.EpollEvents { words: [0u32; 256] }
+    let n: i32 = provide { std.os.EpollSys } {
+        try { std.os.EpollSys.epoll_wait(ep, mut batch, 64i32, -1i32)? } catch { std.os.Errno { code } => { poll_broken(code); 0i32 } }
+    }
+    let data_at = rt_load_u64(s, S_POLL_DATA)
+    let layout = std.os.EpollLayout { stride: data_at + 2u64, data_at }
+    for i in 0u64..std.num.max<i32>(n, 0i32).to_u64() {
+        let flags = std.os.ep_event_flags(batch, layout, i)
+        let ended = (flags & (std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32
+        let read = ended || (flags & (std.os.EPOLLIN | std.os.EPOLLRDHUP)) != 0u32
+        let write = ended || (flags & std.os.EPOLLOUT) != 0u32
+        let dirs = (if read { TASK_POLL_READ } else { 0u64 }) | (if write { TASK_POLL_WRITE } else { 0u64 })
+        poll_event(s, std.os.ep_event_data_in(batch.words, layout, i), dirs.to_u32())
+    }
+}
+
+@overflow(wrap)
+priv fn poll_take_kqueue(s: u64, kq: i32) {
+    if !(std.os.target() is .MacOs) { return }
+    let batch = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+    let n: i32 = provide { std.os.KqueueSys } {
+        try {
+            std.os.KqueueSys.kevent64_64(kq, std.Option.None, 0i32, mut batch, 64i32, 0u32, std.Option.None)?
+        } catch { std.os.Errno { code } => { poll_broken(code); 0i32 } }
+    }
+    for i in 0u64..std.num.max<i32>(n, 0i32).to_u64() {
+        let event = batch.items[i]
+        poll_event(s, event.udata, (if event.filter == std.os.EVFILT_WRITE { TASK_POLL_WRITE } else { TASK_POLL_READ }).to_u32())
+    }
+}
+
+// ---- Startup ----
+
+/// Whether the poll thread runs, starting it on the first ask.
+@overflow(wrap)
+priv fn poll_ready(s: u64) -> bool {
+    let state = std.rt.atomic_load_at<u32>(s + S_POLL, std.sync.Ordering.Acquire)
+    state == POLL_ON || poll_start(s)
+}
+
+/// The address of descriptor `fd`'s turn word, or `0` where tasks do not wait for descriptors.
+@overflow(wrap)
+priv fn poll_turn(s: u64, fd: u64) -> u64 {
+    if std.os.target_os() >= 2u8 || fd >= POLL_FDS || !poll_ready(s) { return 0u64 }
+    rt_load_u64(s, S_POLL_TABLE) + fd * P_BYTES + P_TURN
+}
+
+@cold
+@overflow(wrap)
+priv fn poll_start(s: u64) -> bool {
+    let at = s + S_POLL
+    if !std.rt.atomic_cas_at<u32>(at, POLL_OFF, POLL_STARTING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1 {
+        loop {
+            let state = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.Acquire)
+            if state != POLL_STARTING { return state == POLL_ON }
+            std.rt.park_u32_raw(at, POLL_STARTING)
+        }
+    }
+    let made = poll_make(s)
+    std.rt.atomic_store_at<u32>(at, if made { POLL_ON } else { POLL_OFF }, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32_raw(at)
+    made
+}
+
+/// A new kernel queue that child processes do not inherit, or `-1`.
+priv fn poll_queue() -> i32 {
+    if std.os.linux() {
+        return provide { std.os.EpollSys } {
+            try { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } catch { std.os.Errno { .. } => -1i32 }
+        }
+    }
+    if !(std.os.target() is .MacOs) { return -1i32 }
+    let kq: i32 = provide { std.os.KqueueSys } { try { std.os.KqueueSys.kqueue()? } catch { std.os.Errno { .. } => -1i32 } }
+    if kq >= 0i32 {
+        provide { std.os.Libc } {
+            let _ = try std.os.Libc.fcntl(kq, std.os.F_SETFD, std.os.FD_CLOEXEC)
+        }
+    }
+    kq
+}
+
+@cold
+@overflow(wrap)
+priv fn poll_make(s: u64) -> bool {
+    if std.os.target_os() >= 2u8 { return false }
+    let ep = poll_queue()
+    if ep < 0i32 { return false }
+    let table = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0u64, POLL_FDS * P_BYTES, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE, -1, 0u64,
+        )
+    }
+    if table != std.rt.MAP_FAILED && table != 0u64 {
+        rt_store_u64(s, S_POLL_FD, ep.to_u64())
+        rt_store_u64(s, S_POLL_TABLE, table)
+        if std.os.linux() { rt_store_u64(s, S_POLL_DATA, std.os.epoll_layout(std.os.host_cpu()).data_at) }
+        if worker_thread(s | POLL_ARG) { return true }
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(table, POLL_FDS * P_BYTES) }
+    }
+    provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(ep)) }
+    false
+}
