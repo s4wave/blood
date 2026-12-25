@@ -69,7 +69,7 @@ jobs:
           npx node browsers.mjs "$RUNNER_TEMP/wtask.wasm" chromium
       - name: Test tasks, waits and the runtime
         run: |
-          "$RUNNER_TEMP/tc/blood" test --timeout 300 std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood
+          "$RUNNER_TEMP/tc/blood" test --timeout 300 std/option_tests.blood std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood
       - name: Test sockets
         run: |
           "$RUNNER_TEMP/tc/blood" test --timeout 300 std/tasks_stack_net_tests.blood std/sys/net_tests.blood std/sys/poll_tests.blood std/sys/unix_tests.blood std/os
