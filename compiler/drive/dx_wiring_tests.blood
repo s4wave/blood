@@ -422,6 +422,12 @@ test "dx wiring: another namespace cannot resolve a private item, and the refusa
     }
 }
 
+priv fn dx_borrow_errors(all: Vec<blood.lsp.Diagnostic>) -> Vec<blood.lsp.Diagnostic> {
+    let out: Vec<blood.lsp.Diagnostic> = []
+    for d in all { if d.message.contains("borrowed here") { out.push(d.clone()) } }
+    out
+}
+
 test "dx wiring: each escaping loop element gets its own error, borrow and hint" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "dx-view-escapes")?
@@ -461,14 +467,17 @@ test "dx wiring: each escaping loop element gets its own error, borrow and hint"
         defer lsp_backend_close(mut be)
         let uri = blood.lsp.path_to_uri("$root/src/demo.blood")?
         let opened = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
-        let (_, diags) = lt_diags_for(opened, uri) ?? fail NotFound {}
+        let (_, published) = lt_diags_for(opened, uri) ?? fail NotFound {}
+        // The editor also gets a lint for each unused `n`.
+        let diags = dx_borrow_errors(published)
         assert diags.len() == 2
         assert diags[0].range.start.line == 3 && diags[0].message.contains("flag.clone()")
         assert diags[1].range.start.line == 4 && diags[1].message.contains("other.clone()")
         for d in diags { assert d.message.split("borrowed here").len() == 2 }
         let fixed = src.replace("count([flag])", "count([\"-a\"])")
         let changed = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, fixed) })
-        let (_, remaining) = lt_diags_for(changed, uri) ?? fail NotFound {}
+        let (_, republished) = lt_diags_for(changed, uri) ?? fail NotFound {}
+        let remaining = dx_borrow_errors(republished)
         assert remaining.len() == 1 && remaining[0].message.contains("other.clone()")
     }
 }

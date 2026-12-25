@@ -576,7 +576,8 @@ test "freestanding wasm32 runtime satisfies every RT_SIGS row and rejects invali
     assert !host_ir.contains("alloca ptr, align 8")
     for line in std.text.lines(host_ir) {
         if line.starts_with("declare ") {
-            assert line.contains("@llvm.")
+            // Tasks wait through three calls to the page.
+            assert line.contains("@llvm.") || line.contains("@blood_host_suspend(") || line.contains("@blood_host_ready(") || line.contains("@blood_host_now(")
         }
         if line.contains("load ptr,") || line.contains("store ptr ") || line.contains("alloca ptr,") {
             assert !line.ends_with("align 8")
@@ -1028,7 +1029,6 @@ test "freestanding f16 libcalls survive wasm32 ThinLTO and strip cleanly when un
         }
     }
 }
-
 
 priv fn wasm_math_harness_ir() -> str {
     let out = "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n"
