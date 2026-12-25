@@ -630,10 +630,12 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
             let limit = WaitParkLimit.Backoff { max_ns: slice, outer: next_budget }
             let parked = wait_parked(mut s, sources, until, limit, scan)
             if parked.outcome is .Cancelled { break .Cancelled }
+            if wait_round_sent(s, sources) is .Some(out) { break out }
             next_budget = parked.outer
             (io_slot_poll(mut s, .Some(0))?.events, parked.pending_ns)
         } else if poll_cell != 0 {
             let mp = wait_mixed_poll(mut s, sources, poll_cell, until, span, cap)?
+            if wait_round_sent(s, sources) is .Some(out) { break out }
             if mp.observed_now != 0 && until is .Some(u) {
                 next_budget = wait_deadline_observe(next_budget, u, mp.observed_now)
             }
@@ -811,7 +813,8 @@ priv fn wait_block(
         .Backoff { max_ns, .. } => .Some(max_ns),
     }
     let fibers = chan_fibers_on()
-    let wasm = std.os.target_os() == 3
+    // On WASM only a task can wait.
+    let wasm = std.os.target_os() == 3 && std.rt.task_current() == 0
     let until = wait_min_opt(scan.due, dl)
     // A mixed backoff (`max_ns` set) always claims `WAIT_TAG_RECHECK` so the caller's next scan
     // arbitrates all ready sources (including descriptors) in list order.

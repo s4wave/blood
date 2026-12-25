@@ -4,7 +4,7 @@
     "replace": [
       [
         "  /\\ pc' = [pc EXCEPT ![w] = \"check\"]",
-        "  /\\ pc' = [pc EXCEPT ![w] = \"park\"]"
+        "  /\\ pc' = [pc EXCEPT ![w] = \"link\"]"
       ]
     ],
     "expect": "NoneForgotten"
@@ -52,5 +52,25 @@
       ]
     ],
     "expect": "NoneForgotten"
+  },
+  {
+    "name": "a cancel leaves the counter alone",
+    "replace": [
+      [
+        "  /\\ moved' = [o \\in Waiters |-> moved[o] \\/ DirOf(o) = DirOf(w)]",
+        "  /\\ moved' = moved"
+      ]
+    ],
+    "expect": "NoneCancelledParked"
+  },
+  {
+    "name": "park without looking at the scope",
+    "replace": [
+      [
+        "IF w \\in cancelled THEN \"done\" ELSE \"park\"]",
+        "\"park\"]"
+      ]
+    ],
+    "expect": "NoneCancelledParked"
   }
 ]

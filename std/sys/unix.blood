@@ -55,6 +55,30 @@ priv fn unix_connect_sliced(path: str) -> std.os.Fd needs { std.os.Libc } fails 
     }
 }
 
+/// How long a stackful task waits before it dials a full backlog again: first, and at most.
+priv const UNIX_REDIAL_MIN_NS: u64 = 1_000_000
+priv const UNIX_REDIAL_MAX_NS: u64 = 20_000_000
+
+/// [[unix_connect_sliced]] for a stackful task, which leaves its thread to others between dials. Nothing
+/// tells when the backlog has room, so it dials again after a pause that doubles. Dialers that wait in the
+/// kernel may get the room first.
+priv fn unix_connect_task(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let began_ns = std.rt.monotonic_ns()
+    // Only a cancel of the scope changes it.
+    let bell: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let at = std.rt.atomic_addr<u32>(bell)
+    loop (pause_ns: u64 = UNIX_REDIAL_MIN_NS) {
+        let seen = std.rt.atomic_load_at<u32>(at, .SeqCst)
+        let dialed: Result<std.os.Fd, std.os.Errno> = try unix_connect_try(path)
+        match move dialed {
+            .Ok(fd) => return move fd,
+            .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { fail e },
+        }
+        net_park(at, seen, pause_ns, net_wait_slice_ns(began_ns, 0)?)
+        continue(std.num.min<u64>(pause_ns * 2, UNIX_REDIAL_MAX_NS))
+    }
+}
+
 /// The machine's Unix-domain sockets, through `std.os.Libc`; every call retries `EINTR`. A
 /// `connect` or `accept` that may wait gives its pool slot to another task meanwhile, and stops
 /// waiting with `Other { code: std.os.ECANCELED }` when its task's scope is cancelled, as calls on
@@ -80,7 +104,9 @@ pub layer std.sys.Unix.Live: std.sys.Unix {
         defer std.rt.exit_blocking(tok)
         try {
             provide { std.os.Libc } {
-                if std.os.target() is .Linux && net_wait_is_sliced() { unix_connect_sliced(path)? } else { std.os.unix_connect(path)? }
+                if !(std.os.target() is .Linux && net_wait_is_sliced()) { std.os.unix_connect(path)? }
+                else if std.rt.task_polls_here() { unix_connect_task(path)? }
+                else { unix_connect_sliced(path)? }
             }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, path),

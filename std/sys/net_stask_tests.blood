@@ -1,0 +1,104 @@
+/// Tests for cancelling stackful tasks that wait for sockets ([[std.net_park]]). `net_tests.blood` has the
+/// same for tasks that hold a thread while they wait.
+namespace std
+
+/// [[net_wait_ends]] with the call made by a task of its own, which parks instead of its thread.
+priv fn net_task_ends(call: NetWaitCall, fd: std.os.Fd) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let waiter = fork {
+            assert std.rt.task_polls_here()
+            net_wait_ends(call, fd, 0)
+        }
+        waiter.join_ok()
+    }
+}
+
+@timeout(ms: 8000)
+test "a cancel ends what a stackful task waits for at a socket, which works afterwards" {
+    if std.os.target() is .Windows || !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.StackTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        assert net_task_ends(.Recv, client)
+        assert net_task_ends(.RecvFrom, udp)
+        assert net_task_ends(.Accept, listener)
+        assert net_task_ends(.AcceptNonblocking, listener)
+        std.sys.Net.send(server, b"ping")?
+        let dialed = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move dialed)
+        let (got, took) = scope {
+            let reader = fork { net_wait_call(.Recv, client, 0) }
+            let taker = fork { net_wait_call(.Accept, listener, 0) }
+            (reader.join_ok(), taker.join_ok())
+        }
+        assert got == 0
+        assert took == 0
+        // Nobody reads the other end, so the buffers fill up.
+        assert net_task_ends(.Send, client)
+    }
+}
+
+/// Has `n` tasks accept on `listener` until their scope is cancelled, which happens once `all` connections
+/// were taken here or by others.
+priv fn net_task_accept(n: u64, listener: std.os.Fd, all: u64, taken: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>) needs { std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let takers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n { takers.push_linear(fork { net_wait_accept_all(listener, taken, ended) }) }
+        let _ = net_wait_reaches(taken, all)
+        std.tasks.scope_token().cancel()
+        takers.drain_with { move t => t.join_ok() }
+    }
+}
+
+@timeout(ms: 10000)
+test "stackful tasks and threads accept from one listener, and a cancel ends those that wait their turn" {
+    if std.os.target() is .Windows || !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let taken = std.sync.Atomic.new(0u64)
+        let ended = std.sync.Atomic.new(0u64)
+        let made = scope {
+            let threads = fork { net_task_accept(3, listener, 200, taken, ended) }
+            let tasks = fork { provide { std.tasks.StackTasks } { net_task_accept(6, listener, 200, taken, ended) } }
+            let made = net_wait_dial(port, 200)
+            threads.join_ok()
+            tasks.join_ok()
+            made
+        }
+        assert made == 200
+        assert std.sync.Atomic.into_inner(move taken) == 200
+        assert std.sync.Atomic.into_inner(move ended) == 9
+        assert std.rt.atomic_load_at<u32>(net_turn_word(listener.borrow().raw_fd()), .Acquire) == std.sync.MUTEX_UNLOCKED
+    }
+}
+
+@timeout(ms: 5000)
+test "a stackful task takes the byte it asked for although SO_RCVLOWAT has poll wait for eight" {
+    if std.os.target() is .Windows || !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.StackTasks } {
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        provide { std.os.Libc } { std.os.set_option(client, std.os.SOL_SOCKET, NET_TEST_SO_RCVLOWAT, 8)? }
+        let begun = std.sync.WaitFlag.new()
+        defer begun.close()
+        let got = scope {
+            let reader = fork {
+                let rx = std.bytes.Bytes.new()
+                begun.notify_all()
+                std.sys.Net.recv_upto(client, mut rx, 1)?
+            }
+            net_wait_until_under_way(begun)
+            std.sys.Net.send(server, b"x") ?? ()
+            reader.join() is .Ok(1)
+        }
+        assert got
+    }
+}
