@@ -2103,28 +2103,32 @@ priv fn render_help_doc(version: str, w: u64) -> Vec<StyledLine> {
     out.push(scalpel_mark_rule(w))
     out.push(StyledLine.empty())
 
-    let groups: [(str, [(str, str, str); 4], u64); 4] = [
+    let groups: [(str, [(str, str, str); 5], u64); 4] = [
         ("write", [
             ("new", "package, library, workspace", "--lib --workspace"),
             ("check", "types and ownership", ""),
             ("test", "tests and fuzzing", "-k --release --fuzz"),
             ("lint", "soundness, style, dead code", "--fix"),
-        ], 4u64),
+            ("fmt", "source layout", "--check"),
+        ], 5u64),
         ("run", [
             ("build", "binary, shared lib or wasm", "-o --dev --lto"),
             ("run", "an entry or a script", "--release"),
             ("bench", "statistics, regression gate", ""),
             ("profile", "runtime and compiler time", ""),
+            ("", "", ""),
         ], 4u64),
         ("read", [
             ("map", "workspace tree and outline", ""),
             ("show", "source, signature, callers", "--sig --callers"),
             ("guide", "the language and std", "std  list"),
             ("", "", ""),
+            ("", "", ""),
         ], 3u64),
         ("manage", [
             ("pkg", "dependencies and authority", "add why lock"),
             ("toolchain", "compiler versions", "install use"),
+            ("", "", ""),
             ("", "", ""),
             ("", "", ""),
         ], 2u64),
