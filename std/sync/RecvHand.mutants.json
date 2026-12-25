@@ -1,0 +1,62 @@
+[
+  {
+    "name": "queue the item although a receiver is linked",
+    "replace": [
+      [
+        "IF list = <<>>\n       THEN /\\ q' = Append(q, s)",
+        "IF TRUE\n       THEN /\\ q' = Append(q, s)"
+      ]
+    ],
+    "expect": "NoLostWake"
+  },
+  {
+    "name": "a cancelled receiver leaves although its node is claimed",
+    "replace": [
+      [
+        "ELSE To(r, \"settle\") /\\ UNCHANGED <<list, state, slot, done, bumped, waited>>",
+        "ELSE End(r) /\\ UNCHANGED list"
+      ]
+    ],
+    "expect": "OnePlace"
+  },
+  {
+    "name": "take the item before the word is set",
+    "replace": [
+      [
+        "/\\ pc[r] = \"settle\" /\\ done[r]",
+        "/\\ pc[r] = \"settle\""
+      ]
+    ],
+    "expect": "NoStaleWrite"
+  },
+  {
+    "name": "a cancelled receiver leaves its node linked",
+    "replace": [
+      [
+        "THEN list' = SelectSeq(list, LAMBDA x : x # r) /\\ End(r)",
+        "THEN End(r) /\\ UNCHANGED list"
+      ]
+    ],
+    "expect": "OnePlace"
+  },
+  {
+    "name": "the close forgets the linked receivers",
+    "replace": [
+      [
+        "/\\ closed' = TRUE /\\ list' = <<>>\n  /\\ state' = [r \\in Recvs |-> IF state[r] = \"linked\" THEN \"closed\" ELSE state[r]]\n  /\\ fire' = [fire EXCEPT ![\"close\"] = {<<r, waited[r]>> : r \\in {x \\in Recvs : state[x] = \"linked\"}}]",
+        "/\\ closed' = TRUE /\\ UNCHANGED <<list, state, fire>>"
+      ]
+    ],
+    "expect": "NoLostWake"
+  },
+  {
+    "name": "park without comparing the word",
+    "replace": [
+      [
+        "ELSE IF Word(r) THEN \"woken\" ELSE \"asleep\")\n",
+        "ELSE \"asleep\")\n"
+      ]
+    ],
+    "expect": "NoLostWake"
+  }
+]

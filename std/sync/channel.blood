@@ -67,6 +67,9 @@ priv struct ChanQueue<T> {
 /// send waiter the same way and moves the item out of `slot_a` into the queue. After unlocking, the winner
 /// wakes the poller (`poll_cell`) or the claim word and only then drops its pin. Once
 /// [[chan_wait_unregister]] sees `firing == 0` no firer can touch the node, slot or wake target.
+///
+/// A [[RecvNode]] waits for one channel only, so the channel's lock alone decides who has it. Its `claim_a`
+/// is `0`, and `firing_a` names the word that its winner sets last ([[RECV_NODE_DONE]]).
 @repr(C)
 @derive(Copy)
 priv struct ChanWait {
@@ -79,6 +82,28 @@ priv struct ChanWait {
     priv tag: u32,
     priv linked: u32,
 }
+
+/// The waiter of [[chan_recv_task]], on the task's own stack.
+@repr(C) @interior_mut
+priv struct RecvNode {
+    wait: ChanWait,
+    /// What the task parks on. A cancel of its scope adds one.
+    word: Atomic<u32>,
+    _pad: u32,
+    /// Room for the item, which [[recv_node_fits]].
+    item: [u64; 8],
+    _pin: std.Pinned,
+}
+
+priv fn recv_node_addr(n: RecvNode) -> u64 = @intrinsic("atomic_addr");
+priv const RECV_NODE_WORD: u64 = 56u64;
+priv const RECV_NODE_ITEM: u64 = 64u64;
+/// In [[RecvNode]]`.word`: the hand-off or the close is over, and nobody touches the node again.
+priv const RECV_NODE_DONE: u32 = 2u32;
+
+/// Whether an item of type `T` fits a [[RecvNode]].
+@inline
+priv fn recv_node_fits<T: ?Discard>() -> bool { std.mem.size_of<T>() <= 64u64 && std.mem.align_of<T>() <= 8u64 }
 
 /// `ChanWait.linked`: unlinked (fresh, unregistered, or dropped after losing its claim).
 priv const CHAN_WAIT_IDLE: u32 = 0u32;
@@ -1775,6 +1800,18 @@ priv fn chan_wait_claim(n: ChanWait) -> bool {
     wait_claim(n.claim_a, n.tag)
 }
 
+/// Stores `n` at `node_a` as the newest waiter on the list (caller holds the lock).
+priv fn chan_wait_link_locked<T: ?Discard>(mut q: ChanQueue<T>, node_a: u64, move n: ChanWait) {
+    n.prev = q.waiter_tail;
+    if q.waiter_tail == 0u64 { q.waiter_head = node_a } else {
+        let t = chan_wait_load(q.waiter_tail);
+        t.next = node_a;
+        std.rt.cell_store_at<ChanWait>(q.waiter_tail, t);
+    }
+    q.waiter_tail = node_a;
+    std.rt.cell_store_at<ChanWait>(node_a, n);
+}
+
 /// Removes `n` (stored at `node_a`) from the waiter list (caller holds the lock; `n` is linked)
 /// and returns it with `next` / `prev` cleared, not yet written back.
 priv fn chan_wait_unlink_locked<T: ?Discard>(mut q: ChanQueue<T>, n: ChanWait) -> ChanWait {
@@ -1803,8 +1840,8 @@ priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> 
         let node_a = q.waiter_head;
         if node_a == 0u64 { break 0u64 }
         let n = chan_wait_unlink_locked<T>(mut q, chan_wait_load(node_a));
-        if chan_wait_claim(n) {
-            let _ = std.rt.atomic_fetch_add_at<u32>(n.firing_a, 1u32, Ordering.AcqRel);
+        if n.claim_a == 0u64 || chan_wait_claim(n) {
+            if n.claim_a != 0u64 { let _ = std.rt.atomic_fetch_add_at<u32>(n.firing_a, 1u32, Ordering.AcqRel); }
             n.linked = state;
             std.rt.cell_store_at<ChanWait>(node_a, n);
             break node_a
@@ -1848,7 +1885,10 @@ priv fn chan_admit_fire(a: ChanAddrs, head: u64) {
 /// after the pin drops: from then on the waiter may free or reuse it.
 priv fn chan_wait_fire(node_a: u64) {
     let n = chan_wait_load(node_a);
-    wait_fire(n.claim_a, n.firing_a, n.poll_cell)
+    if n.claim_a != 0u64 { return wait_fire(n.claim_a, n.firing_a, n.poll_cell) }
+    let _ = std.rt.atomic_fetch_add_at<u32>(n.firing_a, RECV_NODE_DONE, Ordering.Release);
+    // The task may be gone already, and another wait may be at its address. That one parks again.
+    std.rt.wake_one_u32(n.firing_a)
 }
 
 /// Fires every node of a [[chan_close_locked]] chain, reading each `next` before its pin drops.
@@ -1907,15 +1947,9 @@ priv fn chan_wait_register<T: ?Discard + std.Portable>(ptr: u64, node_a: u64) ->
             // Already claimed by another source: linking would only leave a stale node to skip.
             (CHAN_WAIT_IDLE, false)
         } else {
-            n.prev = q.waiter_tail;
-            if q.waiter_tail == 0u64 { q.waiter_head = node_a } else {
-                let t = chan_wait_load(q.waiter_tail);
-                t.next = node_a;
-                std.rt.cell_store_at<ChanWait>(q.waiter_tail, t);
-            }
-            q.waiter_tail = node_a;
             n.linked = CHAN_WAIT_LINKED;
-            (CHAN_WAIT_LINKED, false)
+            chan_wait_link_locked<T>(mut q, node_a, n);
+            return (q, (CHAN_WAIT_LINKED, false, 0u64))
         };
         std.rt.cell_store_at<ChanWait>(node_a, n);
         (q, (out.0, out.1, fire))
@@ -1957,7 +1991,7 @@ priv fn chan_wait_take<T: ?Discard>(node_a: u64) -> T { std.rt.cell_load_at<T>(c
 
 @inline
 priv fn chan_try_recv<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> std.Result<T, TryRecvError> {
-    let (res, _, _) = chan_try_recv_arm<T>(a, rp, false); res
+    let (res, _, _) = chan_try_recv_arm<T>(a, rp, .No); res
 }
 
 /// Probes the channel while respecting `wait` when a producer reservation is in flight on the
@@ -2000,7 +2034,7 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
     // Consume any already-published contiguous FIFO prefix before waiting or timing out on later
     // in-flight producer reservations during a concurrent close/demotion.
     loop {
-        let (res, _, _, in_flight, head_pos) = chan_try_recv_core<T>(a, slow_rp, false, slow_rp != 0);
+        let (res, _, _, in_flight, head_pos) = chan_try_recv_core<T>(a, slow_rp, .No, slow_rp != 0);
         match res {
             .Ok { value } => return (.Ok(.Some(value)), cur_wait),
             .Err { error } => match error {
@@ -2015,7 +2049,7 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
                     if !ready {
                         // One final locked reprobe so an item demoted into `ChanQueue` right as the
                         // deadline fired is never hidden behind a false `Timeout`.
-                        let (r2, _, _, in_flight2, _) = chan_try_recv_core<T>(a, slow_rp, false, true);
+                        let (r2, _, _, in_flight2, _) = chan_try_recv_core<T>(a, slow_rp, .No, true);
                         let final_res: std.Result<Option<T>, RecvTimeoutError> = match r2 {
                             .Ok { value } => .Ok(.Some(value)),
                             .Err { error: e2 } => match e2 {
@@ -2031,14 +2065,24 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
     }
 }
 
-/// Like [[chan_try_recv]], except that with `maybe_spin` a caller who finds the locked queue open but
-/// empty, and may spin ([[chan_can_spin]]), tries to CAS `wp` from `CHAN_WAKE_IDLE` to
-/// `CHAN_WAKE_SPIN` under the same critical section (never clobbering an active parked count). Only
-/// [[chan_recv_slow]] asks for that. It runs once the ring was seen absent, sealed or poisoned, so the
-/// ring cannot answer `.Empty` there; on an open ring [[chan_recv_empty]] spins. When
-/// `partial_demote` is true, skips the ring fast path and `ring_prepare_demote`. Returns
-/// `(res, sseq, armed, in_flight, head_pos)`.
-priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, maybe_spin: bool, partial_demote: bool) -> (std.Result<T, TryRecvError>, u32, bool, bool, u64) {
+/// What a receiver that finds the locked queue open but empty does in the same critical section.
+priv enum RecvArm {
+    No
+    /// Sets `CHAN_WAKE_SPIN` in an idle `wp`, never clobbering a parked count, when it may spin
+    /// ([[chan_can_spin]]).
+    Spin
+    /// Links the [[RecvNode]] at this address, unless a receiver is parked on `not_empty`. A send serves the
+    /// linked ones first, so a task that keeps coming back would otherwise starve the parked one.
+    Link(u64)
+}
+
+/// Like [[chan_try_recv]], except that a caller who finds the queue empty waits as `arm` says. Only
+/// [[chan_recv_slow]] and [[chan_recv_task]] ask for that. They run once the ring was seen absent, sealed or
+/// poisoned. While a peer is still sealing it the ring may answer `.Empty` even so, and then `armed` is
+/// false, as it is when `.Link` finds a parked receiver; on an open ring [[chan_recv_empty]] waits. When `partial_demote` is true, skips the ring fast path
+/// and `ring_prepare_demote`; no arm may come with it, because a send still in flight in the ring takes no
+/// lock. Returns `(res, sseq, armed, in_flight, head_pos)`.
+priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, arm: RecvArm, partial_demote: bool) -> (std.Result<T, TryRecvError>, u32, bool, bool, u64) {
     if rp != 0 && !partial_demote {
         match ring_try_recv<T>(a, rp) {
             RingRecvRes.Ok { value } => {
@@ -2056,7 +2100,13 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
         let b = q.max_cap > 0;
         if chan_buf_len<T>(q.out_buf) == 0 && chan_buf_len<T>(q.in_buf) == 0 {
             if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after, 0)) }
-            else if maybe_spin && chan_can_spin() {
+            else if arm is .Link(node_a) && std.rt.atomic_load_at<u32>(a.wp, Ordering.Relaxed) == CHAN_WAKE_IDLE {
+                let n = chan_wait_node(0u64, node_a + RECV_NODE_WORD, node_a + RECV_NODE_ITEM, 0u64, 1u32);
+                n.linked = CHAN_WAIT_LINKED;
+                chan_wait_link_locked<T>(mut q, node_a, n);
+                (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, 0, true, rem_inflight, pos_after, 0))
+            }
+            else if arm is .Spin && chan_can_spin() {
                 let s = std.rt.atomic_load_at<u32>(a.ne, Ordering.Relaxed);
                 let _ = std.rt.atomic_cas_at<u32>(a.wp, CHAN_WAKE_IDLE, CHAN_WAKE_SPIN, Ordering.Relaxed, Ordering.Relaxed);
                 (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, s, true, rem_inflight, pos_after, 0))
@@ -2086,8 +2136,8 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
 }
 
 @inline
-priv fn chan_try_recv_arm<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, maybe_spin: bool) -> (std.Result<T, TryRecvError>, u32, bool) {
-    let (res, sseq, armed, _, _) = chan_try_recv_core<T>(a, rp, maybe_spin, false);
+priv fn chan_try_recv_arm<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, arm: RecvArm) -> (std.Result<T, TryRecvError>, u32, bool) {
+    let (res, sseq, armed, _, _) = chan_try_recv_core<T>(a, rp, arm, false);
     (res, sseq, armed)
 }
 
@@ -2162,8 +2212,58 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T 
     }
 }
 
+/// Receives in a stackful task, which never spins. It links a [[RecvNode]] under the lock that showed it the
+/// empty queue. A send then puts its item there and wakes the task, which needs the lock no more. `.Empty`
+/// means that it could not link, so the caller must park. `RecvHand.tla` beside this file models the wait.
+///
+/// A trap in the sender between the hand-off and [[RECV_NODE_DONE]] would leave the task waiting. That cannot
+/// be seen today: a trap ends a native program that has stackful tasks, and `host.mjs` ends every task.
+priv fn chan_recv_task<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> std.Result<T, TryRecvError> {
+    let node = RecvNode {
+        wait: chan_wait_node(0u64, 0u64, 0u64, 0u64, 1u32),
+        word: Atomic.new<u32>(0u32), _pad: 0u32, item: [0u64; 8], _pin: std.Pinned {},
+    };
+    let node_a = recv_node_addr(node);
+    let (word_a, item_a) = (node_a + RECV_NODE_WORD, node_a + RECV_NODE_ITEM);
+    let (res, _, linked) = chan_try_recv_arm<T>(a, rp, .Link(node_a));
+    match move res {
+        .Err(.Empty) => if !linked { return .Err(.Empty) },
+        other => return move other,
+    }
+    let done = loop {
+        if !std.rt.park_cancel(word_a, 0u32, .None) { break false }
+        let w = std.rt.atomic_load_at<u32>(word_a, Ordering.Acquire);
+        if w != 0u32 { break w & RECV_NODE_DONE != 0u32 }
+    };
+    if !done {
+        if chan_recv_unlink<T>(a, node_a) { return .Err(.Closed) }
+        // A send or a close has the node and is about to set the word.
+        loop {
+            let w = std.rt.atomic_load_at<u32>(word_a, Ordering.Acquire);
+            if w & RECV_NODE_DONE != 0u32 { break () }
+            std.rt.park_u32(word_a, w);
+        }
+    }
+    if chan_wait_load(node_a).linked != CHAN_WAIT_ITEM { return .Err(.Closed) }
+    .Ok(std.rt.cell_load_at<T>(item_a))
+}
+
+/// Takes the [[RecvNode]] at `node_a` off the waiter list. `false` when a send or a close already has it.
+@cold
+priv fn chan_recv_unlink<T: ?Discard + std.Portable>(a: ChanAddrs, node_a: u64) -> bool {
+    chan_with_lock<T, bool>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, bool) {
+        let n = chan_wait_load(node_a);
+        if n.linked != CHAN_WAIT_LINKED { return (q, false) }
+        let _ = chan_wait_unlink_locked<T>(mut q, n);
+        (q, true)
+    })
+}
+
 priv fn chan_recv_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T fails { ChannelClosed } {
-    let (r0, sseq0, armed0) = chan_try_recv_arm<T>(a, rp, true);
+    // A trap that a handler catches would leave the node linked. [[chan_with_park_slot]] undoes its part then.
+    let (r0, sseq0, armed0) = if std.rt.task_current() != 0u64 && mutex_unwind_depth() == 0u64 && recv_node_fits<T>() {
+        (chan_recv_task<T>(a, rp), 0u32, false)
+    } else { chan_try_recv_arm<T>(a, rp, .Spin) };
     match r0 {
         std.Result.Ok { value } => return value,
         std.Result.Err { error } => match error {
@@ -2174,7 +2274,7 @@ priv fn chan_recv_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T f
     loop (allow_spin: bool = armed0, sseq: u32 = sseq0, armed: bool = armed0) {
         if allow_spin {
             let (cur_seq, did_arm) = if armed { (sseq, true) } else {
-                let (ra, sa, aa) = chan_try_recv_arm<T>(a, rp, true);
+                let (ra, sa, aa) = chan_try_recv_arm<T>(a, rp, .Spin);
                 match ra {
                     std.Result.Ok { value } => break value,
                     std.Result.Err { error } => match error {

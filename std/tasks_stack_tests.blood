@@ -123,7 +123,8 @@ priv fn stack_timeouts(n: u64) -> u64 needs { Tasks } {
 /// Returns the values that sends accepted, those received, and those still in the channel.
 priv fn stack_churn(how: u64) -> (u64, u64, u64) needs { Tasks } {
     let ch = std.sync.Channel.new<u64>(2)
-    let never = std.sync.Channel.new<u64>(2)
+    // A receiver waits in one way beside a bounded channel's ring, and in another without it.
+    let never = std.sync.Channel.new<u64>(if how == 2 { 2 } else { 0 })
     let sent = std.sync.Atomic.new(0u64)
     let got = std.sync.Atomic.new(0u64)
     scope {
@@ -163,6 +164,73 @@ priv fn stack_churn(how: u64) -> (u64, u64, u64) needs { Tasks } {
     std.sync.Channel.release(move never)
     let left = std.sync.Channel.into_vec(move ch).len()
     (std.sync.Atomic.into_inner(move sent), std.sync.Atomic.into_inner(move got), left)
+}
+
+/// stack_ring passes one item n times around a ring of 4 tasks, each of which waits for it to come, and
+/// returns what came out. The last task to have it closes the ring, which ends the others where they wait.
+priv fn stack_ring<T: std.Portable>(move item: T, n: u64) -> Vec<T> needs { Tasks } {
+    let ring: Vec<std.sync.Channel<(u64, T)>> = Vec.new_linear()
+    // Only a channel without a bound hands items to its waiters. A bounded one has a ring of its own.
+    for _ in 0..4 { ring.push_linear(std.sync.Channel.new(0)) }
+    let out = std.sync.Channel.new<T>(1)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for i in 0u64..4 {
+            kids.push_linear(fork {
+                while (try ring[i].recv()) is .Ok((left, value)) {
+                    if left > 0 { let _ = ring[(i + 1) % 4].send((left - 1, move value)); continue }
+                    let _ = out.send(move value)
+                    for k in 0..4 { std.sync.Channel.close(ring[k]) }
+                }
+            })
+        }
+        let _ = ring[0].send((n, move item))
+        stack_join_all(move kids)
+    }
+    Vec.drain_with(move ring) { move ch => std.sync.Channel.release(move ch) }
+    std.sync.Channel.into_vec(move out)
+}
+
+/// stack_raced cancels three tasks that wait on one channel while two others each send a value. Returns the
+/// values sent, those received, and those still in the channel.
+priv fn stack_raced() -> (u64, u64, u64) needs { Tasks } {
+    let ch = std.sync.Channel.new<u64>(0)
+    let sent = std.sync.Atomic.new(0u64)
+    let got = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        for _ in 0..3 {
+            kids.push_linear(fork { while (try ch.recv()) is .Ok(_) { got.fetch_add(1, .SeqCst); () } })
+        }
+        for k in 0u64..2 {
+            kids.push_linear(fork { if ch.send(k) is .Ok(_) { sent.fetch_add(1, .SeqCst); () } })
+        }
+        Task.cancel(fork { () })
+        stack_join_all(move kids)
+    }
+    let left = std.sync.Channel.into_vec(move ch).len()
+    (std.sync.Atomic.into_inner(move sent), std.sync.Atomic.into_inner(move got), left)
+}
+
+/// stack_shared has two tasks take turns on one channel, one of them with a timeout, while the values come
+/// slowly enough that both wait for each. Returns how many each received.
+priv fn stack_shared(n: u64) -> (u64, u64) needs { Tasks, std.sys.Clock } {
+    let ch = std.sync.Channel.new<u64>(0)
+    let plain = std.sync.Atomic.new(0u64)
+    let timed = std.sync.Atomic.new(0u64)
+    scope {
+        let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+        kids.push_linear(fork { while (try ch.recv()) is .Ok(_) { plain.fetch_add(1, .SeqCst); () } })
+        kids.push_linear(fork { while ch.recv_timeout(30_000_000_000) is .Ok(_) { timed.fetch_add(1, .SeqCst); () } })
+        for i in 0..n {
+            std.sys.Clock.sleep(std.time.millis(2))
+            let _ = ch.send(i)
+        }
+        std.sync.Channel.close(ch)
+        stack_join_all(move kids)
+    }
+    std.sync.Channel.release(move ch)
+    (std.sync.Atomic.into_inner(move plain), std.sync.Atomic.into_inner(move timed))
 }
 
 /// Tasks that all wait on one flag, far past the pool's limit of waiting threads.
@@ -210,6 +278,35 @@ test "stackful tasks pass every value through unbounded and bounded channels" {
     provide { StackTasks } {
         assert stack_pipeline(16, 16, 500, 0) == 16 * 125250
         assert stack_pipeline(8, 64, 500, 3) == 8 * 125250
+    }
+}
+
+test "stackful tasks hand items of every size to the task that waits for them" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        // With its counter an item takes 24, 64 and 328 bytes, and a waiting task has room for 64.
+        assert stack_ring("a heap string that is longer than any inline form of one", 2001) == ["a heap string that is longer than any inline form of one"]
+        assert stack_ring<[u64; 7]>([1, 2, 3, 4, 5, 6, 7], 2001) == [[1, 2, 3, 4, 5, 6, 7]]
+        assert stack_ring<[u64; 40]>([7u64; 40], 2001) == [[7u64; 40]]
+    }
+}
+
+test "stackful tasks lose no value that a send hands over while their scope is cancelled" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        for _ in 0..3000 {
+            let (sent, got, left) = stack_raced()
+            assert sent == 2 && got + left == 2
+        }
+    }
+}
+
+test "a stackful task that receives with a timeout gets its share beside one that receives without" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let (plain, timed) = stack_shared(100)
+        assert plain + timed == 100
+        assert plain >= 10 && timed >= 10
     }
 }
 
