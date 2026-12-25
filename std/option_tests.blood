@@ -401,3 +401,34 @@ test "Option Eq handles None, Some, IEEE NaN/-0.0, and heap strings" {
     assert Option<str>.Some(move a) == .Some(move b)
     assert Option<str>.Some("option-eq-heap-payload-alpha-12345") != .Some(move c)
 }
+
+priv struct ViewedConfig { names: Vec<str> = [] }
+priv struct ViewedChange { config: Option<ViewedConfig> = .None }
+
+priv fn viewed_names(config: ViewedConfig) -> u64 { config.names.len() }
+priv fn viewed_first(all: Vec<ViewedChange>) -> Option<view ViewedChange> { all.get_view(0) }
+
+priv fn viewed_count(all: Vec<ViewedChange>) -> u64 {
+    let .Some(start) = viewed_first(all) else { return 0 }
+    viewed_names(start.config ?? ViewedConfig {})
+}
+
+priv fn viewed_sum(all: Vec<ViewedChange>, n: u64) -> u64 {
+    let sum: u64 = 0
+    for i: u64 in 0..n {
+        let .Some(start) = all.get_view(i) else { continue }
+        sum = sum + viewed_names(start.config ?? ViewedConfig {})
+    }
+    sum
+}
+
+// The compiler reads `config` through `start` both where it tests for a value and in the branch that
+// takes it. It once refused the function when those were two blocks.
+test "?? gives a default for a field of a view that a function returned" {
+    let all: Vec<ViewedChange> = [ViewedChange { config: .Some(ViewedConfig { names: ["a", "b"] }) }, ViewedChange {}]
+    assert viewed_count(all) == 2
+    assert viewed_count([]) == 0
+    assert viewed_count([ViewedChange {}]) == 0
+    // One round past the end takes the `continue`.
+    assert viewed_sum(all, 3) == 2
+}
