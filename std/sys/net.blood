@@ -476,9 +476,18 @@ priv fn net_token_or_none(opt: Option<std.rt.BlockToken>) -> std.rt.BlockToken {
 }
 
 /// How many descriptor numbers have a turn for `accept` (Linux's default `fs.nr_open`): one word each in the
-/// table at [[std.rt.ROOT_NET_TURNS]], in the states of [[std.rt.mutex_lock_raw]]. The table is mapped on
-/// first use; normally only touched pages take physical memory (under strict overcommit, 4 MiB is charged upfront).
+/// table at [[std.rt.ROOT_NET_TURNS]], in the states of [[std.rt.mutex_lock_raw]]. After those comes a second
+/// word for each: a counter that whoever waits for the turn parks on. The table is mapped on
+/// first use; normally only touched pages take physical memory (under strict overcommit, 8 MiB is charged upfront).
 priv const NET_TURNS: u64 = 1_048_576
+/// How far a turn's counter is behind its word.
+priv const NET_TURN_COUNT: u64 = NET_TURNS * 4
+
+/// The address of the turn word of descriptor `raw`, which is below [[NET_TURNS]], or `0` without memory.
+priv fn net_turn_word(raw: i32) -> u64 {
+    let turns = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 8)
+    if turns == 0 { 0 } else { turns + raw.to_u64() * 4 }
+}
 
 /// Takes the turn whose word is at `word` for an `accept` that began to wait at `began_ns`. Tasks that
 /// accept from one listener take turns, each from its wait through its `accept`: `poll` wakes every task
@@ -486,24 +495,38 @@ priv const NET_TURNS: u64 = 1_048_576
 /// cancel reaches it. Standing in line ends as the wait at the socket would: `ECANCELED` when the scope is
 /// cancelled, `EAGAIN` once `end_ns` has passed. A task tries for the turn each time it wakes, before it
 /// gives up, so it never keeps a wake meant for the next one. The turn of a task that crashed is free.
-/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with
-/// [[std.rt.mutex_unlock_raw]].
+/// It parks on the counter behind the word: a cancel adds one to what its waiter is parked on, which must
+/// not be the word itself. `TaskTurn.tla` beside `std/rt/stask/poll.blood` checks this.
+/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with [[net_turn_give]].
 priv fn net_turn_take(word: u64, end_ns: Option<u64>, began_ns: u64) fails { std.os.Errno } {
     let (_, won) = std.rt.atomic_cas_at<u32>(word, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, .Acquire, .Relaxed)
     if won { return }
+    let count = word + NET_TURN_COUNT
     loop {
-        let was = std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_LOCKED_CONTENDED, .Acquire)
+        // Read before the swap, which has whoever gives the turn back move it.
+        let seen = std.rt.atomic_load_at<u32>(count, .SeqCst)
+        let was = std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_LOCKED_CONTENDED, .SeqCst)
         if was == std.sync.MUTEX_UNLOCKED || was == std.sync.MUTEX_POISONED { break }
-        let pool_ns = std.rt.pool_host_wait_slice_ns()
-        let step = match net_wait_slice_ns(began_ns, pool_ns)? { 0 => NET_WAIT_SLICE_MAX_NS, ns => ns }
+        let slice_ns = net_wait_slice_ns(began_ns, 0)?
+        // A stackful task keeps no thread of the pool, which then needs no hint from it.
+        let pool_ns = if std.rt.task_polls_here() { 0 } else { std.rt.pool_host_wait_slice_ns() }
+        let left_ns = pool_ns
         if end_ns is .Some(end) {
             let now = std.rt.monotonic_ns()
             if now >= end { fail std.os.Errno { code: std.os.EAGAIN } }
-            step = std.num.min<u64>(step, end - now)
+            left_ns = if pool_ns == 0 { end - now } else { std.num.min<u64>(pool_ns, end - now) }
         }
-        std.rt.park_u32_timeout_raw(word, std.sync.MUTEX_LOCKED_CONTENDED, step)
+        net_park(count, seen, left_ns, slice_ns)
         if pool_ns != 0 { std.rt.pool_block_hint() }
     }
+}
+
+/// Ends the turn that [[net_turn_take]] took on `word`, and wakes one who waits for it.
+priv fn net_turn_give(word: u64) {
+    if std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_UNLOCKED, .SeqCst) != std.sync.MUTEX_LOCKED_CONTENDED { return }
+    let count = word + NET_TURN_COUNT
+    let _ = std.rt.atomic_fetch_add_at<u32>(count, 1, .SeqCst)
+    std.rt.wake_one_u32(count)
 }
 
 /// When the receive timeout of listener `raw` ends an `accept` that begins to wait now. The `accept` of
@@ -527,12 +550,11 @@ priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, 
             win_net_wait_ready_sliced(raw, 0, began_ns)?
         } else if raw.to_u64() < NET_TURNS && net_posix_is_listening(raw)? {
             let end_ns = net_accept_end_ns(raw, std.os.target())?
-            let turns = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4)
-            if turns == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
-            let word = turns + raw.to_u64() * 4
+            let word = net_turn_word(raw)
+            if word == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
             net_turn_take(word, end_ns, began_ns)?
-            defer std.rt.mutex_unlock_raw(word)
-            return std.rt.mutex_unwind_raw(word) {
+            defer net_turn_give(word)
+            return std.rt.mutex_unwind_raw(word, word + NET_TURN_COUNT) {
                 if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? { fail std.os.Errno { code: std.os.EAGAIN } }
                 take()?
             }

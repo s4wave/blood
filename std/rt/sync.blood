@@ -3188,7 +3188,6 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
     };
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, next_retry, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
-        std.rt.wake_all_u32(page + BLK_DONE_WAKE_OFF)
     true
 }
 

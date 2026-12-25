@@ -1,42 +1,50 @@
 [
   {
     "name": "look and accept without the turn",
-    "replace": [
-      [
-        "![t] = IF taken THEN \"want\" ELSE \"look\"]",
-        "![t] = \"look\"]"
-      ]
-    ],
-    "expect": "NoneBlocked"
+    "replace": [["![t] = IF word = \"free\" THEN \"look\" ELSE \"read\"]", "![t] = \"look\"]"]],
+    "expect": "OneTurn"
   },
   {
     "name": "give the turn back before accept",
     "replace": [
       [
-        "  /\\ pc' = [pc EXCEPT ![t] = IF waiting > 0 THEN \"accept\" ELSE \"asleep\"]\n  /\\ UNCHANGED <<coming, waiting, taken, wanted>>",
-        "  /\\ pc' = [pc EXCEPT ![t] = IF waiting > 0 THEN \"accept\" ELSE \"asleep\"]\n  /\\ taken' = (waiting = 0)\n  /\\ UNCHANGED <<coming, waiting, wanted>>"
+        "ELSE \"asleep\"]\n  /\\ UNCHANGED <<coming, waiting, word, moved, cancelled>>",
+        "ELSE \"asleep\"]\n  /\\ word' = IF waiting > 0 THEN \"free\" ELSE word\n  /\\ UNCHANGED <<coming, waiting, moved, cancelled>>"
       ]
     ],
-    "expect": "NoneForgotten"
+    "expect": "OneTurn"
   },
   {
-    "name": "a task that waited claims without saying others may wait",
-    "replace": [
-      [
-        "  /\\ wanted' = TRUE\n",
-        "  /\\ wanted' = (IF taken THEN TRUE ELSE wanted)\n"
-      ]
-    ],
+    "name": "a caller that waited claims without saying others may wait",
+    "replace": [["  /\\ word' = \"wanted\"\n", "  /\\ word' = IF word = \"free\" THEN \"held\" ELSE \"wanted\"\n"]],
     "expect": "NoneForgotten"
   },
   {
     "name": "give without waking",
+    "replace": [["     IF parked # {}\n", "     IF FALSE\n"]],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "give without moving the counter",
+    "replace": [["  /\\ moved' = [o \\in Tasks |-> TRUE]\n  /\\ pc' = [pc EXCEPT ![t] = IF pc[t] = \"bump\"", "  /\\ moved' = moved\n  /\\ pc' = [pc EXCEPT ![t] = IF pc[t] = \"bump\""]],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "read the counter after asking for the turn",
     "replace": [
-      [
-        "     IF wanted /\\ parked # {}",
-        "     IF FALSE /\\ parked # {}"
-      ]
+      ["ELSE IF t \\in cancelled THEN \"gone\" ELSE \"park\"]\n  /\\ UNCHANGED <<coming, waiting, moved, cancelled>>", "ELSE IF t \\in cancelled THEN \"gone\" ELSE \"park\"]\n  /\\ moved' = [moved EXCEPT ![t] = FALSE]\n  /\\ UNCHANGED <<coming, waiting, cancelled>>"],
+      ["  /\\ pc' = [pc EXCEPT ![t] = IF moved[t] THEN \"read\" ELSE \"parked\"]\n  /\\ UNCHANGED <<coming, waiting, word, moved, cancelled>>", "  /\\ pc' = [pc EXCEPT ![t] = \"parked\"]\n  /\\ UNCHANGED <<coming, waiting, word, moved, cancelled>>"]
     ],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "a cancelled caller leaves without trying for the turn",
+    "replace": [["  /\\ pc' = [pc EXCEPT ![t] = \"want\"]\n", "  /\\ pc' = [pc EXCEPT ![t] = IF t \\in cancelled THEN \"gone\" ELSE \"want\"]\n"]],
+    "expect": "NoneForgotten"
+  },
+  {
+    "name": "a cancel wakes nobody",
+    "replace": [["IF linked /\\ pc[o] = \"parked\" THEN \"read\"", "IF FALSE THEN \"read\""]],
     "expect": "NoneForgotten"
   }
 ]

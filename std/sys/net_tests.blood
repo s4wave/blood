@@ -3358,7 +3358,7 @@ test "Net.Live: a crash during a task's turn to accept leaves the turn to the ne
                 0
             } catch { std.os.Errno { code } => code }
         }
-        let word = std.rt.map_table_once(std.rt.root_at(std.rt.ROOT_NET_TURNS), NET_TURNS * 4) + listener.borrow().raw_fd().to_u64() * 4
+        let word = net_turn_word(listener.borrow().raw_fd())
         assert code == std.os.EPERM
         assert std.sync.Atomic.into_inner<u64>(move guarded) == word
         assert std.rt.tls_get(std.sync.TLS_HELD_MUTEX) == held

@@ -492,10 +492,11 @@ priv fn mutex_unwind_link(node: MutexUnwindNode, state_a: u64, owner_a: u64) -> 
 /// ([[std.rt.mutex_lock_raw]]). Does not unlock `state_a`; the caller must still release it via
 /// [[std.rt.mutex_unlock_raw]] after this call returns (for example with an outer `defer`). A trap
 /// in `body` that an enclosing `@export` frame catches
-/// leaves [[MUTEX_POISONED]] there and wakes all who wait.
+/// leaves [[MUTEX_POISONED]] there and wakes all who wait, also those parked on the counter at `wake_a`
+/// (`0` for none), to which it adds one.
 @inline
-pub fn std.rt.mutex_unwind_raw<R: ?Discard>(state_a: u64, body: () -> R from { body } fails E) -> R fails E {
-    let node = mutex_unwind_blank()
+pub fn std.rt.mutex_unwind_raw<R: ?Discard>(state_a: u64, wake_a: u64 = 0, body: () -> R from { body } fails E) -> R fails E {
+    let node = MutexUnwindNode { prev: 0, state_a: 0, owner_a: 0, depth: 0, wake_a, wake_b: 0 }
     let depth = mutex_unwind_depth()
     let tok = if depth == 0 {
         MUTEX_UNWIND_SKIP
