@@ -84,10 +84,17 @@ priv fn push_task_exchange(mut out: str, tag: str, k: u64, ty: str, cell: str, o
 /// both sides, so resume uses the same code on the way in and on the way out.
 priv fn push_task_exchange_all(mut out: str, tag: str) {
     let off = std.rt.TASK_CTX_SAVED
-    for i in 0u64..std.rt.TASK_TLS_WORDS.len() {
-        out.push("  %w$tag$i = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TASK_TLS_WORDS[i]}\n")
-        push_task_exchange(mut out, tag, i, "i64", "%w$tag$i", off)
-        off = off + 8u64
+    let n = std.rt.TASK_TLS_WORDS.len()
+    let i: u64 = 0
+    while i < n {
+        // Every hop between tasks does this twice, so two words side by side change places at once.
+        let at = std.rt.TASK_TLS_WORDS[i]
+        let pair = i + 1 < n && std.rt.TASK_TLS_WORDS[i + 1] == at + 8u64
+        out.push("  %w$tag$i = getelementptr inbounds i8, ptr %tls, i64 $at\n")
+        push_task_exchange(mut out, tag, i, if pair { "<2 x i64>" } else { "i64" }, "%w$tag$i", off)
+        let took: u64 = if pair { 2 } else { 1 }
+        i += took
+        off = off + took * 8u64
     }
     for j in 0u64..TASK_TLS_SYMS.len() {
         push_task_exchange(mut out, "s$tag", j, TASK_TLS_SYMS[j].1, "%s$j", off)
@@ -136,7 +143,7 @@ pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: L
     if tsan { out.push("  %tf = call ptr @__tsan_create_fiber(i32 0)\n  %tfp = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_FIBER}\n  store ptr %tf, ptr %tfp, align 8\n") }
     out.push("  ret i64 1\n}\n\n")
     let steps = tls_fresh_addr_call(target, "@__blood_steps_left")
-    out.push("define ${link}i64 @blood_rt_task_steps(i64 %left) noinline #0 {\nentry:\n  %p = $steps\n  %was = load i64, ptr %p, align 8\n  store i64 %left, ptr %p, align 8\n  ret i64 %was\n}\n\n")
+    out.push("define ${link}i64 @blood_rt_task_steps(i64 %left) #0 {\nentry:\n  %p = $steps\n  %was = load i64, ptr %p, align 8\n  store i64 %left, ptr %p, align 8\n  ret i64 %was\n}\n\n")
     // The task may come back on another thread, so the limit goes back through a fresh address.
     out.push("define ${link}i64 @blood_rt_task_call(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2) #0 {\nentry:\n  %was = call i64 @blood_rt_task_steps(i64 -1)\n  %sp = inttoptr i64 %s to ptr\n  %hp = getelementptr inbounds i8, ptr %sp, i64 ${std.rt.TASK_SCHED_HOOK}\n  %h = load ptr, ptr %hp, align 8\n  %r = call i64 %h(i64 %op, i64 %s, i64 %a0, i64 %a1, i64 %a2)\n  %now = call i64 @blood_rt_task_steps(i64 %was)\n  ret i64 %r\n}\n\n")
     out.push("define ${link}void @blood_rt_task_resume(i64 %ctx_i) noinline #0 {\nentry:\n  %ctx = inttoptr i64 %ctx_i to ptr\n  %back = add i64 %ctx_i, ${std.rt.TASK_CTX_WORKER_SP}\n  %tls = ${tls_fresh_addr_call(target, "@__blood_rt_tls")}\n")
