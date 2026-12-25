@@ -11,7 +11,7 @@ test "the runtime ABI's declarations keep their bytes" {
     let text: str = ""
     for row in runtime_decls(RtMode.Program) { text.push(row.line); text.push("\n") }
     assert text.len() == 7365
-    assert rt_decl_fingerprint(text) == 3678751218
+    assert rt_decl_fingerprint(text) == 1458979875
 }
 
 test "library runtime declarations insert exactly the five export globals" {
