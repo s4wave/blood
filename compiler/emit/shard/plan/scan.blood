@@ -892,6 +892,7 @@ priv fn emit_build_frozen_table(
     move nom_label_rows: Vec<(blood.link.LayoutId, str)>,
     move labels: Vec<(blood.link.UnitId, str)>,
     apple_objc: bool,
+    taskless: bool,
     step_impure: Set<blood.link.UnitId>,
     drain_cache: bool,
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
@@ -919,8 +920,8 @@ priv fn emit_build_frozen_table(
     }
     EmitFrozenTable {
         target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false,
-        rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts,
-        nominals, labels, blame_hashes, nominal_labels: nom_label_rows, apple_objc, simd_isa,
-        target_attrs,
+        rt_mode: prog.rt_mode, taskless, rt_bindings, rt_callees, rt_failures, rt_by_name, callees,
+        consts, nominals, labels, blame_hashes, nominal_labels: nom_label_rows, apple_objc,
+        simd_isa, target_attrs,
     }
 }

@@ -133,7 +133,7 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     }
     let opts = blood.link.UnitDirectOptions {
         target: target_str.clone(), located: false, unchecked_bounds,
-        recoverable_handles, apple_objc, simd_isa, rt_mode: table.rt_mode, target_attrs,
+        recoverable_handles, apple_objc, simd_isa, rt_mode: table.rt_mode, taskless: table.taskless, target_attrs,
     }
     let debug_labels = Map.new<blood.link.LayoutId, str>()
     for (id, name) in table.debug_labels { debug_labels.insert(id, name.clone()) }

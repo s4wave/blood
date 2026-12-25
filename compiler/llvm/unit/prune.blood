@@ -277,12 +277,12 @@ priv fn target_os_mask_text(mask: u8) -> str {
     std.text.join(out, ", os = ")
 }
 
-/// The defs in `callees` that a `Stackless` image answers without calling (`unit_name_is_task_query`),
-/// or none in any other image. A unit that counts `steps` keeps its calls, because a budget charges for
+/// The defs in `callees` that an image which runs no stackful task (`Stackless`, or a `taskless` library)
+/// answers without calling (`unit_name_is_task_query`), or none in any other image. A unit that counts `steps` keeps its calls, because a budget charges for
 /// what they run and must not depend on whether the program starts tasks elsewhere.
-pub fn task_query_defs(mode: RtMode, steps: StepCount, callees: Vec<UnitCallee>) -> Vec<u32> {
+pub fn task_query_defs(mode: RtMode, taskless: bool, steps: StepCount, callees: Vec<UnitCallee>) -> Vec<u32> {
     let out: Vec<u32> = Vec.new()
-    if mode is .Stackless && steps is .Off { for c in callees { if unit_name_is_task_query(c.syms.unit_name) { out.push(c.def) } } }
+    if (mode is .Stackless || taskless) && steps is .Off { for c in callees { if unit_name_is_task_query(c.syms.unit_name) { out.push(c.def) } } }
     out
 }
 
