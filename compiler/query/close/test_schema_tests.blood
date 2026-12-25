@@ -174,7 +174,7 @@ test "vm_case_flags records fibers and VM safety across runtime boundaries" {
         "std.rt.rt_alloc", "std.rt.rt_free", "std.rt.lockdep_dispatch", "std.rt.det_sched_dispatch",
         "std.rt.enter_blocking", "std.rt.exit_blocking", "std.rt.pool_block_hint", "std.rt.pool_yield_now",
         "std.rt.task_current", "std.rt.task_try_park", "std.rt.task_wake_first", "std.rt.thread_park_count",
-        "std.rt.wake_u32_uc",
+        "std.rt.wake_u32_uc", "std.rt.task_park_hosted",
     ]
     for name in safe_boundaries {
         let h_ccall = blood.digest("test.vmflags", b"boundary-ccall")
