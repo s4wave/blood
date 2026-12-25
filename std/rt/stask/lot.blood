@@ -121,7 +121,6 @@ priv fn lot_park(s: u64, t: u64) -> bool {
     let bucket = lot_bucket(s, addr)
     task_spin_lock(bucket)
     let _ = std.rt.atomic_fetch_add_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
-    std.sync.fence(std.sync.Ordering.SeqCst)
     if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.SeqCst).to_u64() != rt_load_u64(t, T_EXPECT) {
         let _ = std.rt.atomic_fetch_sub_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
         task_spin_unlock(bucket)
