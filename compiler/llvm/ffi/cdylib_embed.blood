@@ -67,7 +67,7 @@ priv fn thread_exit_attach(target: LlvmTarget) -> bool {
 /// thread-exit destructor.
 pub fn thread_exit_hook(mode: RtMode, target: LlvmTarget) -> bool {
     thread_exit_attach(target) && match mode {
-        .Program | .Library | .HostExport | .Resident => true
+        .Program | .Stackless | .Library | .HostExport | .Resident => true
         .Shared => false
     }
 }

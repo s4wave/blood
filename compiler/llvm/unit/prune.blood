@@ -276,3 +276,29 @@ priv fn target_os_mask_text(mask: u8) -> str {
     for i in 0..4 { if ((mask.to_u64() >> i) & 1) != 0 { out.push(names[i].clone()) } }
     std.text.join(out, ", os = ")
 }
+
+/// The defs in `callees` that a `Stackless` image answers without calling (`unit_name_is_task_query`),
+/// or none in any other image. A unit that counts `steps` keeps its calls, because a budget charges for
+/// what they run and must not depend on whether the program starts tasks elsewhere.
+pub fn task_query_defs(mode: RtMode, steps: StepCount, callees: Vec<UnitCallee>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if mode is .Stackless && steps is .Off { for c in callees { if unit_name_is_task_query(c.syms.unit_name) { out.push(c.def) } } }
+    out
+}
+
+/// Replaces each call in `f` to one of `queries` with its answer, `false` or `0`, so LLVM drops the
+/// scheduler's side of every branch on it. No task ever runs in the image, so the call could return
+/// nothing else.
+pub fn fold_task_queries(mut f: BirFunction, types: Vec<BirTypeNode>, queries: Vec<u32>) {
+    if queries.len() == 0 { return }
+    for bi in 0..f.blocks.len() { for ii in 0..f.blocks[bi].insts.len() {
+        let BirOp.Call { dst, callee, args } = f.blocks[bi].insts[ii].op else { continue }
+        if args.len() != 0 || !queries.contains(callee) { continue }
+        let value = match types[f.reg_types[dst.to_u64()].to_u64()] {
+            BirTypeNode.Bool => BirLiteral.Bool { value: false }
+            BirTypeNode.Scalar { scalar } => BirLiteral.Scalar { scalar, bits: 0u64 }
+            _ => continue
+        }
+        f.blocks[bi].insts[ii].op = BirOp.Const { dst, value }
+    } }
+}

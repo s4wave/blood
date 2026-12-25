@@ -147,7 +147,7 @@ priv fn std_archive_config_ok(
     spec: BackingObjSpec,
 ) -> bool needs { std.os.Libc } {
     if !(kind is .Executable) { return false }
-    if !(rt_mode is .Program) { return false }
+    if !compiler.rt_mode_is_program(rt_mode) { return false }
     if !const_trap_none { return false }
     if !(locate is .Off) { return false }
     if sanitizer.is_enabled() { return false }
