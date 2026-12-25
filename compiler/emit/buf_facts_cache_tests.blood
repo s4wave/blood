@@ -105,7 +105,7 @@ priv fn bfct_assert_closed_shards(
     want_sensitive: Vec<blood.Hash>,
     want_hit: bool,
 ) needs { std.os.Libc } fails { EmitFault, blood.drive_core.IoFailed } {
-    let cpath = emit_buf_facts_path(odir.clone(), plan.roots.clone(), compiler.RtMode.Program)
+    let cpath = emit_buf_facts_path(odir.clone(), plan.roots.clone(), base_inp.table.rt_mode)
     bfct_write_bytes(odir.clone(), cpath.clone(), initial.clone())?
     let inp = DirectEmitInput { objs_dir: odir.clone(), leaf_plan: Option.None, cold_oracle, remarks, locate, ..base_inp.clone() }
     let (got_sens, unit_n) = bfct_cached_sensitive(plan, inp)?
@@ -138,7 +138,7 @@ test "emit_closed_shards bypasses buf-facts cache on cold_oracle, remarks, and L
         // Control: a normal Release run overwrites a corrupt cache file and writes a valid entry.
         let bogus = std.bytes.of_str("bogus-buf-facts")
         let seed_objs = "$dir/seed"
-        let seed_cache = emit_buf_facts_path(seed_objs.clone(), plan.roots.clone(), compiler.RtMode.Program)
+        let seed_cache = emit_buf_facts_path(seed_objs.clone(), plan.roots.clone(), base_inp.table.rt_mode)
         bfct_write_bytes(seed_objs.clone(), seed_cache.clone(), bogus.clone())?
         let seed_inp = DirectEmitInput { objs_dir: seed_objs.clone(), leaf_plan: Option.None, ..base_inp.clone() }
         let seed_res = emit_closed_shards(plan.clone(), mut seed_inp, ObjectReceipts.at(seed_objs))?

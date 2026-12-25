@@ -68,6 +68,7 @@ priv fn emit_buf_rt_mode_tag(mode: compiler.RtMode) -> u8 {
         compiler.RtMode.Shared => 2u8
         compiler.RtMode.HostExport => 3u8
         compiler.RtMode.Resident => 4u8
+        compiler.RtMode.Stackless => 5u8
     }
 }
 

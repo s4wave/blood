@@ -781,3 +781,31 @@ test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets
         assert !ir.contains("__ulock_")
     }
 }
+
+priv fn rtp_callee(def: u32, name: str) -> UnitCallee fails { BodyGap } {
+    UnitCallee { def, syms: symbol_fn_syms(symbol_hash(public_symbol(name)), .Infallible)?, params: [], return_type: 1, fails: Option.None, caller_site: false }
+}
+
+/// Only an image that runs no stackful task answers `std`'s two questions about one in place, and only
+/// those two calls go.
+test "a Stackless image answers std's task queries without a call" {
+    let callees: Vec<UnitCallee> = [rtp_callee(21, "std.rt.tasks_hooked")?, rtp_callee(22, "std.rt.task_current")?, rtp_callee(23, "std.rt.task_wake_first")?]
+    assert task_query_defs(.Stackless, .Off, callees) == [21u32, 22u32]
+    assert task_query_defs(.Stackless, .Shared, callees).len() == 0
+    for mode in [RtMode.Program, .Library, .HostExport, .Shared, .Resident] { assert task_query_defs(mode, .Off, callees).len() == 0 }
+    let w = rtp_wire("x86_64-unknown-linux-gnu", 14u8, false)
+    let f = w.module.functions[0].function.clone()
+    f.blocks[0].insts = [
+        ir_probe_inst(BirOp.Call { dst: 14, callee: 21, args: [] }),
+        ir_probe_inst(BirOp.Call { dst: 13, callee: 22, args: [] }),
+        ir_probe_inst(BirOp.Call { dst: 0, callee: 23, args: [] }),
+    ]
+    f.reg_types = [1, 1, 1, 2, 1, 4, 1, 1, 2, 2, 5, 6, 6, 1, 5]
+    let kept = f.clone()
+    fold_task_queries(mut kept, w.module.types, task_query_defs(.Program, .Off, callees))
+    assert kept.blocks[0].insts[0].op is BirOp.Call && kept.blocks[0].insts[1].op is BirOp.Call
+    fold_task_queries(mut f, w.module.types, task_query_defs(.Stackless, .Off, callees))
+    assert f.blocks[0].insts[0].op is BirOp.Const { dst: 14, value: BirLiteral.Bool { value: false } }
+    assert f.blocks[0].insts[1].op is BirOp.Const { dst: 13, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } }
+    assert f.blocks[0].insts[2].op is BirOp.Call { dst: 0, callee: 23, .. }
+}

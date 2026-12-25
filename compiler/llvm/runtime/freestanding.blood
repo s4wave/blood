@@ -86,10 +86,10 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     }
     let frame: FreestandingExportFrame = match rt.mode {
         RtMode.Library | RtMode.HostExport => FreestandingExportFrame.Tracked
-        RtMode.Program | RtMode.Resident | RtMode.Shared => FreestandingExportFrame.Omitted
+        RtMode.Program | RtMode.Stackless | RtMode.Resident | RtMode.Shared => FreestandingExportFrame.Omitted
     }
     let host_exports: FreestandingHostExports = match rt.mode {
-        RtMode.Program | RtMode.Resident | RtMode.Shared => FreestandingHostExports.Omitted
+        RtMode.Program | RtMode.Stackless | RtMode.Resident | RtMode.Shared => FreestandingHostExports.Omitted
         RtMode.HostExport => FreestandingHostExports.Anchored
         RtMode.Library => if rt.arena_capacity_bytes > 0 { FreestandingHostExports.Anchored } else { FreestandingHostExports.OnDemand }
     }
