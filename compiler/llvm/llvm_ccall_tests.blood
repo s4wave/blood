@@ -1616,7 +1616,8 @@ test "missing-symbol @c_symbol traps via canonical stub instead of escaping to t
         c_call(mut bt, mut fet, ct, mt, mut memot, 0, Option.None, cc_addr_sig("kqueue"), [])?
         assert bt.contains("call void @kqueue()\n  unreachable\n") && !bt.contains("ptrtoint ptr @kqueue")
         let dt = rows_text(collect_unit_c_decls(mt, tgt, [BirOp.CCall { dst: 0, errno: Option.None, sig: cc_addr_sig("epoll_create1"), args: [] }, BirOp.CCall { dst: 0, errno: Option.None, sig: cc_addr_sig("labs"), args: [] }], mut memot)?)
-        assert dt.contains("@labs = external global i8")
+        // WebAssembly keeps functions apart from data, so its placeholder is a function.
+        assert dt.contains(if tgt is LlvmTarget.Wasm32Unknown { "declare void @labs()" } else { "@labs = external global i8" })
         if tgt is LlvmTarget.Aarch64Linux {
             assert dt.contains("@epoll_create1 = external global i8")
         } else {

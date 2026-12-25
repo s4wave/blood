@@ -739,7 +739,7 @@ test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, aren
         assert ir.contains("%owned_arena = select i1 %arena_owned, ptr inttoptr (i64 1 to ptr), ptr null")
         assert ir.contains("%base_out = load ptr, ptr %base_ptr, align 8")
         assert ir.contains("br i1 %has_arena, label %arena_exit, label %done")
-        assert ir.contains("arena_exit:\n  %drops_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %drops_head = load ptr, ptr %drops_ptr, align 8\n  %no_drops = icmp eq ptr %drops_head, null\n  br i1 %no_drops, label %arena_fast, label %arena_restore")
+        assert ir.contains("arena_exit:\n  %drops_ptr = ${rt_tls_addr_call(.Program, .X86_64Linux, "@__blood_arena_drops")}\n  %drops_head = load ptr, ptr %drops_ptr, align 8\n  %no_drops = icmp eq ptr %drops_head, null\n  br i1 %no_drops, label %arena_fast, label %arena_restore")
         assert ir.contains("arena_fast:\n  store i64 %wm_in, ptr %wm_ptr, align 8\n  br label %arena_release_chk")
         assert ir.contains("arena_restore:\n  call void @__blood_arena_restore(i64 %wm_in) cold\n  br label %arena_release_chk")
         assert ir.contains("arena_release_chk:\n  br i1 %arena_owned, label %do_free, label %done")
