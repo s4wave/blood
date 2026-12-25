@@ -1118,7 +1118,7 @@ test "scan, shard-fold, buf-graph, dev-verified, and shared-rt keys stay injecti
         failure: blood.link.FailureSet { result_layout: nominal_a, ok_type: 0, error_types: [], group: [], types: [.Unit], defs: [] },
     }
     let changed_runtime_abi = blood.link.CalleeAbi { memory: .Reads, ..table.rt_callees[0].clone() }
-    let table_variants: [EmitFrozenTable; 13] = [
+    let table_variants: [EmitFrozenTable; 14] = [
         table.clone(),
         EmitFrozenTable { target: "aarch64-unknown-linux-gnu", ..table.clone() },
         EmitFrozenTable { emitter: emitter_b, ..table.clone() },
@@ -1128,6 +1128,7 @@ test "scan, shard-fold, buf-graph, dev-verified, and shared-rt keys stay injecti
         EmitFrozenTable { simd_isa: .X86Avx2, ..table.clone() },
         EmitFrozenTable { target_attrs: compiler.TargetCpuAttrs { cpu: "x86-64-v3", features: "+avx2" }, ..table.clone() },
         EmitFrozenTable { rt_mode: .Library, ..table.clone() },
+        EmitFrozenTable { taskless: !table.taskless, ..table.clone() },
         EmitFrozenTable { rt_bindings: [blood.link.UnitRtBinding { name: "std.rt.extra", id: runtime_id }], ..table.clone() },
         EmitFrozenTable { rt_callees: [changed_runtime_abi], ..table.clone() },
         EmitFrozenTable { rt_failures: [runtime_failure], ..table.clone() },
@@ -1143,5 +1144,5 @@ test "scan, shard-fold, buf-graph, dev-verified, and shared-rt keys stay injecti
     runtime_probe.record(runtime_relabeled)
     let (runtime_only_a, _) = emit_shared_rt_of(table, labels, [nominal_a], nominal_digests, nominal_edges)
     runtime_probe.record(runtime_only_a)
-    assert runtime_probe.len() == 15
+    assert runtime_probe.len() == 16
 }

@@ -512,7 +512,7 @@ priv fn emit_unit_leaves(
             ctx: FnCtx {
                 f: move lf, target, abi: labi, ownership: move lown, strings: move cur_strings,
                 recoverable_handles: input.recoverable_handles, never_static: lns,
-                simd_isa: input.simd_isa, simd_dotprod: ldot, rt_mode: input.rt_mode,
+                simd_isa: input.simd_isa, simd_dotprod: ldot, rt_mode: input.rt_mode, taskless: input.taskless,
                 target_attrs: move cur_target_attrs,
                 monotonic_contracts: input.monotonic_contracts,
                 with_cap_defs: with_cap_defs.clone(), spin_loop_hint: is_spin,

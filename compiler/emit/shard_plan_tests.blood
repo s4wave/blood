@@ -2035,6 +2035,17 @@ test "only a release program that can make a task stack reads its thread-locals 
         assert compiler.tasks_switch_supported(mode, sys) == fresh
         assert compiler.rt_tls_addr_call(mode, sys, "@__blood_rt_tls").contains("call ptr asm") == fresh
         assert compiler.rt_visibility(mode) == "hidden " && compiler.rt_tls_model(mode, sys) == "thread_local(initialexec)"
+        assert !inp.table.taskless
+    }
+    // A library keeps its mode and says it apart. A hot-reloaded one never says it: its host may run tasks.
+    let libraries: [(blood.drive_core.EmitPurpose, compiler.RtMode, bool, bool); 4] = [
+        (.Release, .Library, false, true), (.Release, .Library, true, false), (.Dev, .Library, false, false), (.Release, .Shared, false, false),
+    ]
+    for (purpose, mode, starts, taskless) in libraries {
+        let (prog, refs, cache, hints) = spt_synth_bundle(8, 4, 0, 99, .Library, mode, false)?
+        let flags = EmitFlags { starts_tasks: starts, ..unknown.clone() }
+        let (_, inp, _, _) = emit_finish_direct_input(move prog, Map.new(), move refs, flags, [], hints, sys, purpose, "clang", cc, "", emitter, 1, .None, Map.new(), mut cache)?
+        assert inp.table.taskless == taskless && !(inp.table.rt_mode is .Stackless)
     }
 }
 
@@ -2387,7 +2398,7 @@ priv fn spt_ref_shared_rt(table: EmitFrozenTable, label_by_id: Map<blood.link.Un
     let rt_buf: Vec<u8> = []
     bind.Pack.pack(table.target, mut rt_buf.items); bind.Pack.pack(table.emitter, mut rt_buf.items)
     bind.Pack.pack(table.unchecked_bounds, mut rt_buf.items); bind.Pack.pack(table.recoverable_handles, mut rt_buf.items); bind.Pack.pack(table.apple_objc, mut rt_buf.items); bind.Pack.pack(table.simd_isa, mut rt_buf.items); bind.Pack.pack(table.target_attrs, mut rt_buf.items)
-    bind.Pack.pack(table.rt_mode, mut rt_buf.items)
+    bind.Pack.pack(table.rt_mode, mut rt_buf.items); bind.Pack.pack(table.taskless, mut rt_buf.items)
     bind.Pack.pack(table.rt_bindings, mut rt_buf.items); bind.Pack.pack(table.rt_callees, mut rt_buf.items)
     bind.Pack.pack(table.rt_failures, mut rt_buf.items); bind.Pack.pack(table.rt_by_name, mut rt_buf.items)
     for rc in table.rt_callees {

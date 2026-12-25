@@ -408,7 +408,7 @@ priv fn emit_clmul_twin_copy(
             ownership: ownership.clone(), strings: move strs,
             recoverable_handles: bc.recoverable_handles,
             never_static: bc.never_static.clone(),
-            simd_isa: bc.simd_isa, simd_dotprod: bc.simd_dotprod, rt_mode: bc.rt_mode,
+            simd_isa: bc.simd_isa, simd_dotprod: bc.simd_dotprod, rt_mode: bc.rt_mode, taskless: bc.taskless,
             target_attrs: bc.target_attrs.clone(),
             monotonic_contracts: bc.monotonic_contracts,
             hoist_buf_grow: bc.hoist_buf_grow,

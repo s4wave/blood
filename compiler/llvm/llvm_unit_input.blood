@@ -173,6 +173,8 @@ pub struct UnitInput {
     source: Option<UnitSource> = Option<UnitSource>.None,
     /// How the program links its runtime: where `@__blood_rt_root`/`@__blood_rt_tls` live and who sees them.
     rt_mode: RtMode = RtMode.Program,
+    /// A library in which no unit can start a stackful task ([[task_query_defs]]).
+    taskless: bool = false,
     /// Target CPU and features stamped onto `attributes #0` for ThinLTO bitcode parity.
     target_attrs: TargetCpuAttrs = TargetCpuAttrs {},
     /// Whether this unit or any reachable callee touches the arena cone. True is the conservative

@@ -111,7 +111,7 @@ pub struct DirectEmitEnv {
 /// The env a constant's unit input reads: only its nominal layouts.
 pub fn DirectEmitEnv.of_nominals(nominals: Map<LayoutId, NominalLayout>) -> DirectEmitEnv { DirectEmitEnv { nominal_by_id: nominals.clone() } }
 
-pub struct UnitDirectOptions { target: str, located: bool, unchecked_bounds: bool, recoverable_handles: bool, apple_objc: bool = false, simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic, rt_mode: compiler.RtMode = compiler.RtMode.Program, target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {} }
+pub struct UnitDirectOptions { target: str, located: bool, unchecked_bounds: bool, recoverable_handles: bool, apple_objc: bool = false, simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic, rt_mode: compiler.RtMode = compiler.RtMode.Program, taskless: bool = false, target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {} }
 
 pub struct DirectUnitInputDefs { input: compiler.UnitInput, folded: Vec<DefRef> }
 

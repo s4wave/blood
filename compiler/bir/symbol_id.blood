@@ -365,8 +365,9 @@ priv const WL_DRAIN_FIRE_UC_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.
 priv const WF_NOTIFY_COMMIT_UC_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.wait_flag_notify_commit_uc"))
 /// The wake those commits issue. The stackful scheduler it may call suspends the step count itself.
 priv const WAKE_UC_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.wake_u32_uc"))
-/// The two questions `std` asks before it calls the stackful scheduler.
+/// The questions `std` asks before it calls the stackful scheduler.
 priv const TASKS_HOOKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.tasks_hooked"))
+priv const TASKS_HOOKED_UC_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.tasks_hooked_uc"))
 priv const TASK_CURRENT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.task_current"))
 priv const CONT_BLOCK_ALLOC_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.cont_block_alloc"))
 priv const CONT_BLOCK_FREE_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.cont_block_free"))
@@ -399,10 +400,11 @@ priv fn unit_name_matches_sym(unit_name: str, sym: SymbolHash) -> bool {
     true
 }
 
-/// Whether `unit_name` is `std.rt.tasks_hooked` or `std.rt.task_current`, which answer `false` and `0`
-/// in an image that runs no stackful task.
+/// Whether `unit_name` is `std.rt.tasks_hooked`, its uncounted twin or `std.rt.task_current`, which answer
+/// `false` and `0` in an image that runs no stackful task.
 pub fn unit_name_is_task_query(unit_name: str) -> bool {
-    unit_name_matches_sym(unit_name, TASKS_HOOKED_SYM) || unit_name_matches_sym(unit_name, TASK_CURRENT_SYM)
+    unit_name_matches_sym(unit_name, TASKS_HOOKED_SYM) || unit_name_matches_sym(unit_name, TASKS_HOOKED_UC_SYM)
+        || unit_name_matches_sym(unit_name, TASK_CURRENT_SYM)
 }
 
 /// Whether `unit_name` is `std.rt.hot_slot_claim_and_link` (the hot-lease publish boundary).
@@ -506,6 +508,7 @@ pub fn unit_name_is_step_uncounted(unit_name: str) -> bool {
         || unit_name_matches_sym(unit_name, WL_DRAIN_FIRE_UC_SYM)
         || unit_name_matches_sym(unit_name, WF_NOTIFY_COMMIT_UC_SYM)
         || unit_name_matches_sym(unit_name, WAKE_UC_SYM)
+        || unit_name_matches_sym(unit_name, TASKS_HOOKED_UC_SYM)
         || unit_name_matches_sym(unit_name, CONT_BLOCK_ALLOC_SYM)
         || unit_name_matches_sym(unit_name, CONT_BLOCK_FREE_SYM)
         || unit_name_matches_sym(unit_name, CONT_FRAME_ALLOC_SYM)

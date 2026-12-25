@@ -843,7 +843,7 @@ priv fn emit_collect_nominals(mut prog: blood.query.ClosedBundle, nominal_labels
     (nominals, nom_label_rows)
 }
 
-priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec<FrozenConstEntry>, const_by_hash: Map<blood.Hash, blood.link.UnitId>, simd_isa: compiler.SimdIsa, move target_attrs: compiler.TargetCpuAttrs, move emitter: compiler.UnitEmitterId, move rt_bindings: Vec<blood.link.UnitRtBinding>, move rt_callees: Vec<blood.link.CalleeAbi>, move rt_failures: Vec<blood.link.CalleeFailure>, move nominals: Vec<blood.link.NominalLayout>, move nom_label_rows: Vec<(blood.link.LayoutId, str)>, move labels: Vec<(blood.link.UnitId, str)>, apple_objc: bool, step_cone: Set<blood.link.UnitId>, drain_cache: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> EmitFrozenTable fails { EmitFault } {
+priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec<FrozenConstEntry>, const_by_hash: Map<blood.Hash, blood.link.UnitId>, simd_isa: compiler.SimdIsa, move target_attrs: compiler.TargetCpuAttrs, move emitter: compiler.UnitEmitterId, move rt_bindings: Vec<blood.link.UnitRtBinding>, move rt_callees: Vec<blood.link.CalleeAbi>, move rt_failures: Vec<blood.link.CalleeFailure>, move nominals: Vec<blood.link.NominalLayout>, move nom_label_rows: Vec<(blood.link.LayoutId, str)>, move labels: Vec<(blood.link.UnitId, str)>, apple_objc: bool, taskless: bool, step_cone: Set<blood.link.UnitId>, drain_cache: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> EmitFrozenTable fails { EmitFault } {
     let rt_by_name: Vec<FrozenRtNameEntry> = Vec.with_capacity(prog.rt_by_name.len())
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
     let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len()); let has_step = step_cone.len() > 0u64
@@ -855,5 +855,5 @@ priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec
         callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline })
     }
     if has_step { for rc in mut rt_callees { if step_cone.contains(rc.id) { rc.memory = compiler.FnMemory.Impure; rc.willreturn = false } } }
-    EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs }
+    EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, taskless, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs }
 }

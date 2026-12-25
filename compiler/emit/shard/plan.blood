@@ -899,6 +899,8 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
     // Settled before anything reads the mode: every key and emitted address below depends on it.
     // A `std` archive has a library's entry and picks its own mode.
     if purpose is .Release && prog.rt_mode is .Program && prog.entry_abi is .Program && !flags.starts_tasks { prog.rt_mode = .Stackless }
+    // A library keeps its mode, which also decides how its runtime starts and stops, and says it apart.
+    let taskless = purpose is .Release && prog.rt_mode is .Library && !flags.starts_tasks
     let RtContext { table: rt_table, bindings: rt_bindings, callees: rt_callees, failures: rt_failures } = emit_rt_context(prog, const_by_hash, mut cache)?
     let simd_isa = compiler.simd_isa_for(target, cc.flags.view_of()); let target_attrs = emit_target_cpu_attrs(cc)
     let apple_objc = emit_sigs_bind_objc(prog.sigs) || flags.unit_binds_objc
@@ -958,7 +960,7 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
             let sv: Option<CachedEntryUnit> = match ek { Option.Some(want_k) => Option.Some(CachedEntryUnit { key: want_k, unit: eu.clone() }), Option.None => Option<CachedEntryUnit>.None }; (eu, sv)
         }
     }
-    let table = emit_build_frozen_table(prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(), move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows, move labels, apple_objc, flags.step_cone, drain_cache, mut cache)?
+    let table = emit_build_frozen_table(prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(), move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows, move labels, apple_objc, taskless, flags.step_cone, drain_cache, mut cache)?
     let const_units = Map.new<u8, Vec<EmittedUnit>>()
     if is_lib { const_units.insert(EMIT_LIBRARY_META_BUCKET, [entry_unit.clone()]) }
     let plan_roots = prog.roots(); let plan_target = prog.target.clone()

@@ -232,7 +232,7 @@ priv fn emit_shared_rt_of(table: EmitFrozenTable, label_by_id: Map<blood.link.Un
     let rt_buf: Vec<u8> = []
     bind.Pack.pack(table.target, mut rt_buf.items); bind.Pack.pack(table.emitter, mut rt_buf.items)
     bind.Pack.pack(table.unchecked_bounds, mut rt_buf.items); bind.Pack.pack(table.recoverable_handles, mut rt_buf.items); bind.Pack.pack(table.apple_objc, mut rt_buf.items); bind.Pack.pack(table.simd_isa, mut rt_buf.items); bind.Pack.pack(table.target_attrs, mut rt_buf.items)
-    bind.Pack.pack(table.rt_mode, mut rt_buf.items)
+    bind.Pack.pack(table.rt_mode, mut rt_buf.items); bind.Pack.pack(table.taskless, mut rt_buf.items)
     bind.Pack.pack(table.rt_bindings, mut rt_buf.items); bind.Pack.pack(table.rt_callees, mut rt_buf.items)
     bind.Pack.pack(table.rt_failures, mut rt_buf.items); bind.Pack.pack(table.rt_by_name, mut rt_buf.items)
     for rc in table.rt_callees {

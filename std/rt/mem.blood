@@ -753,6 +753,13 @@ pub fn tasks_hooked() -> bool {
     std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_STATE), std.sync.Ordering.Acquire) == TASK_STATE_ON
 }
 
+/// [[tasks_hooked]] for step-uncounted code, which asks whatever the step count says.
+@cold
+pub fn tasks_hooked_uc() -> bool {
+    std.os.target_os() != 2u8
+        && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_TASK_STATE, std.sync.Ordering.Acquire) == TASK_STATE_ON
+}
+
 /// Sends `op` to the stackful scheduler. The indirect call keeps it out of every binary that never
 /// starts one.
 @overflow(wrap)
@@ -860,9 +867,8 @@ pub fn task_wake_first(addr: u64, limit: u64) -> bool {
 @cold
 @overflow(wrap)
 pub fn wake_u32_uc(addr: u64, limit: u64) {
-    let root: u64 = rt_root_addr<RtRoot>()
-    if std.os.target_os() != 2u8 && std.rt.atomic_load_at<u32>(root + ROOT_TASK_STATE, std.sync.Ordering.Acquire) == TASK_STATE_ON {
-        let s = std.rt.atomic_load_at<u64>(root + ROOT_TASK_SCHED, std.sync.Ordering.Relaxed)
+    if tasks_hooked_uc() {
+        let s = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_TASK_SCHED, std.sync.Ordering.Relaxed)
         if provide { DetHookCall } { DetHookCall.call(rt_load_u64(s, 0u64), TASK_OP_WAKE, s, addr, limit, 0u64) } >= limit { return }
     }
     if limit == 1u64 { std.rt.wake_one_u32_raw(addr) } else { std.rt.wake_all_u32_raw(addr) }

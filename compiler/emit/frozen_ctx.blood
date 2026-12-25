@@ -18,6 +18,9 @@ pub struct FrozenRtNameEntry { name: str, id: blood.link.UnitId }
 pub struct EmitFrozenTable {
     target: str
     rt_mode: compiler.RtMode = compiler.RtMode.Program
+    /// A release library in which no unit can start a stackful task. Its runtime stays a library's, so
+    /// the mode cannot say it as `Stackless` does for a program.
+    taskless: bool = false
     emitter: compiler.UnitEmitterId
     unchecked_bounds: bool
     recoverable_handles: bool

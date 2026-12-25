@@ -1840,6 +1840,7 @@ priv fn chan_wait_unlink_locked<T: ?Discard>(mut q: ChanQueue<T>, n: ChanWait) -
 /// is marked `state` and its `firing` pinned before the lock drops, so its frame outlives the
 /// wake. Losers (already claimed by another source) are unlinked as `CHAN_WAIT_IDLE`. Returns
 /// the winner's address, or `0` once the list is empty.
+@inline(never)
 priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> u64 {
     loop {
         let node_a = q.waiter_head;
@@ -1860,7 +1861,14 @@ priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> 
 /// Moves the items of linked send waiters into the room the caller just made in `q`, oldest waiter
 /// first (caller holds the lock and has taken at least one item out). Returns the claimed nodes
 /// chained through `next` for [[chan_admit_fire]] once the lock is released.
+@inline(always)
 priv fn chan_admit_locked<T: ?Discard>(mut q: ChanQueue<T>) -> u64 {
+    if q.waiter_head == 0u64 { 0u64 } else { chan_admit_waiting<T>(mut q) }
+}
+
+/// [[chan_admit_locked]] for a channel with linked waiters.
+@inline(never)
+priv fn chan_admit_waiting<T: ?Discard>(mut q: ChanQueue<T>) -> u64 {
     loop (chain: u64 = 0u64) {
         if q.waiter_head == 0u64 || queue_len<T>(q) >= q.max_cap { break chain }
         let w = chan_wait_claim_locked<T>(mut q, CHAN_WAIT_ITEM);
@@ -2105,7 +2113,7 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ar
         let b = q.max_cap > 0;
         if chan_buf_len<T>(q.out_buf) == 0 && chan_buf_len<T>(q.in_buf) == 0 {
             if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after, 0)) }
-            else if arm is .Link(node_a) && std.rt.atomic_load_at<u32>(a.wp, Ordering.Relaxed) == CHAN_WAKE_IDLE {
+            else if arm is .Link(node_a) && std.rt.task_current() != 0u64 && std.rt.atomic_load_at<u32>(a.wp, Ordering.Relaxed) == CHAN_WAKE_IDLE {
                 let n = chan_wait_node(0u64, node_a + RECV_NODE_WORD, node_a + RECV_NODE_ITEM, 0u64, 1u32);
                 n.linked = CHAN_WAIT_LINKED;
                 chan_wait_link_locked<T>(mut q, node_a, n);

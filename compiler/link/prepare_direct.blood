@@ -865,7 +865,7 @@ pub fn direct_unit_input_with_leaf_pool(
         target: opts.target.clone(), self_sym, function: uf, steps: eff_steps,
         located: opts.located, unchecked_bounds: opts.unchecked_bounds, recoverable_handles: opts.recoverable_handles,
         types: b.layout.types, structs, enums, callees, runtime, services: [], consts, rt_decls, leaves, decl_attrs: self_decl,
-        apple_objc: opts.apple_objc, simd_isa: opts.simd_isa, rt_mode: opts.rt_mode,
+        apple_objc: opts.apple_objc, simd_isa: opts.simd_isa, rt_mode: opts.rt_mode, taskless: opts.taskless,
         target_attrs: opts.target_attrs.clone(), nominal_hashes_verified: true,
         quotes,
     }
