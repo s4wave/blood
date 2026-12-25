@@ -1414,8 +1414,13 @@ priv fn ring_prepare_demote(a: ChanAddrs, rp: u64) {
 /// spinning and returns `(true, pos)`; otherwise drains all slots and returns `(false, pos)`.
 /// Because producers always run full demotion before pushing to `q.in_buf`, partial demotion
 /// preserves strict FIFO order. Idempotent.
+@inline(always)
 priv fn ring_demote_some_locked<T: ?Discard>(rp: u64, mut q: ChanQueue<T>, partial: bool) -> (bool, u64) {
-    if rp == 0 { return (false, 0) }
+    if rp == 0 { (false, 0) } else { ring_drain_locked<T>(rp, mut q, partial) }
+}
+
+/// [[ring_demote_some_locked]] for a channel that has a ring.
+priv fn ring_drain_locked<T: ?Discard>(rp: u64, mut q: ChanQueue<T>, partial: bool) -> (bool, u64) {
     let target: u64 = ring_seal_both(rp);
     let head_a: u64 = rp + RING_HEAD_OFF;
     let h0: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire) & RING_POS_MASK;

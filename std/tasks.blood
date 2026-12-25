@@ -150,7 +150,7 @@ priv struct CancelHubAddrs {
     coop_waiters_a: u64,
 }
 
-@inline
+@inline(always)
 priv fn cancel_hub_addrs_of(h: CancelHub) -> CancelHubAddrs {
     CancelHubAddrs {
         lock_a: cell32_addr(h.lock),
@@ -167,6 +167,7 @@ priv fn cancel_hub_addrs_of(h: CancelHub) -> CancelHubAddrs {
     }
 }
 
+@inline(always)
 priv fn cancel_hub_addrs(hub_a: u64) -> CancelHubAddrs {
     let hs: view CancelHubSlot = cancel_hub_slot_view_at(hub_a)
     cancel_hub_addrs_of(hs.inner)
@@ -184,6 +185,7 @@ priv struct CancelWaitNodeAddrs {
     wake_cell: u64,
 }
 
+@inline(always)
 priv fn cancel_wait_core_addrs_of(c: CancelWaitCore) -> CancelWaitNodeAddrs {
     CancelWaitNodeAddrs {
         next_a: cell_addr(c.next),
@@ -197,6 +199,7 @@ priv fn cancel_wait_core_addrs_of(c: CancelWaitCore) -> CancelWaitNodeAddrs {
     }
 }
 
+@inline(always)
 priv fn cancel_wait_node_addrs(node_a: u64) -> CancelWaitNodeAddrs {
     let nv: view CancelWaitNode = cancel_wait_node_view_at(node_a)
     cancel_wait_core_addrs_of(nv.inner)
@@ -667,8 +670,16 @@ priv fn cancel_hub_unlock_ancestors(start_hub_a: u64, tid: u64) {
 /// `1 -> 2` via CAS last (serialized with non-root [[cancel_hub_unlink_parent_with]] under
 /// `parent_hub.lock`, rolling back if the CAS fails) so a trap mid-insert is cleanly detected and
 /// rolled back by [[cancel_hub_rollback_half_link]].
+@inline(always)
 priv fn cancel_hub_ensure_linked(hub_a: u64) {
     if hub_a == 0u64 { return }
+    let st = std.rt.atomic_load_at<u32>(cancel_hub_addrs(hub_a).linked_a, std.sync.Ordering.Acquire)
+    if st != HUB_LINKED && st != HUB_UNINIT { cancel_hub_link(hub_a) }
+}
+
+/// The part of [[cancel_hub_ensure_linked]] that a hub needs once.
+@cold
+priv fn cancel_hub_link(hub_a: u64) {
     let ha = cancel_hub_addrs(hub_a)
     let st0 = std.rt.atomic_load_at<u32>(ha.linked_a, std.sync.Ordering.Acquire)
     if st0 == HUB_LINKED || st0 == HUB_UNINIT { return }
@@ -1018,6 +1029,7 @@ priv const CANCEL_LINK_CANCELLED: u8 = 2u8
 
 /// The hub a waiter on `tok` links onto: the task's own hub for a task cancel key, else the hub
 /// of the scope the token names.
+@inline(always)
 priv fn cancel_token_hub(tok: CancelToken) -> u64 {
     if (tok.cancel_addr & CANCEL_KEY_IS_HUB) != 0u64 { tok.cancel_addr & CANCEL_KEY_ADDR_MASK } else { tok.parent_addr }
 }
@@ -1162,7 +1174,13 @@ priv fn cancel_wait_detach(node_a: u64, recovering_tid: u64) {
 /// wake is needed (or sent) to end the nap.
 priv const CANCEL_DRAIN_SPINS: u32 = 64u32
 priv const CANCEL_DRAIN_NS: u64 = 20_000u64
+@inline(always)
 priv fn cancel_wait_drain(firing_a: u64) {
+    if std.rt.atomic_load_at<u32>(firing_a, std.sync.Ordering.Acquire) != 0u32 { cancel_wait_drain_slow(firing_a) }
+}
+
+@cold
+priv fn cancel_wait_drain_slow(firing_a: u64) {
     loop (spin: u32 = 0u32) {
         if std.rt.atomic_load_at<u32>(firing_a, std.sync.Ordering.Acquire) == 0u32 { break }
         fiber_yield()
@@ -1211,8 +1229,13 @@ priv fn cancel_chain_check(ok: bool) requires ok {}
 
 /// Takes `node` off this thread's trap-unwind chain: the head in LIFO order, else spliced out of the
 /// chain below the head; a chained node that cannot be found traps.
+@inline(always)
 priv fn cancel_wait_unwind_pop(node: CancelWaitNode, node_a: u64) {
-    if cell_load(node.inner.unwind_depth, std.sync.Ordering.Relaxed) == 0u64 { return }
+    if cell_load(node.inner.unwind_depth, std.sync.Ordering.Relaxed) != 0u64 { cancel_wait_unwind_splice(node, node_a) }
+}
+
+@cold
+priv fn cancel_wait_unwind_splice(node: CancelWaitNode, node_a: u64) {
     let below = cell_load(node.inner.unwind_prev, std.sync.Ordering.Relaxed)
     let head = std.rt.task_tls_read(std.rt.TLS_CANCEL_WAIT)
     if head == node_a {
@@ -1384,6 +1407,7 @@ priv fn park_cancel_inner(
 /// [[std.rt.park_point]] for a wait that a cancel may end. Returns `false`, without parking, once the
 /// calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the park adds
 /// one to the word at `addr` and wakes everyone parked there, so callers look again after each return.
+@inline(always)
 pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
     park_cancel_inner(addr, expect, timeout_ns, 0) is .Parked
 }

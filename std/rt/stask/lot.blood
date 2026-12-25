@@ -28,9 +28,15 @@ priv const LOT_HEAD: u64 = 8u64
 priv const TIMER_FIRING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 /// A lock held for a few instructions by threads, never by tasks.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn task_spin_lock(addr: u64) {
+    if !std.rt.atomic_cas_at<u32>(addr, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed).1 { task_spin_wait(addr) }
+}
+
+@cold
+@overflow(wrap)
+priv fn task_spin_wait(addr: u64) {
     loop (spins: u64 = 0u64) {
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Relaxed) == 0u32
             && std.rt.atomic_cas_at<u32>(addr, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed).1
@@ -62,6 +68,7 @@ priv fn lot_first_locked(bucket: u64, addr: u64) -> u64 {
 }
 
 /// Puts `t` behind the tasks already parked on its address. The caller holds the bucket's lock.
+@inline(always)
 @overflow(wrap)
 priv fn lot_link_locked(bucket: u64, t: u64) {
     let first = lot_first_locked(bucket, rt_load_u64(t, T_ADDR))
@@ -80,6 +87,7 @@ priv fn lot_link_locked(bucket: u64, t: u64) {
 }
 
 /// Makes `t` the first task of its address, between the first tasks `up` and `down` of others.
+@inline(always)
 @overflow(wrap)
 priv fn lot_place_locked(bucket: u64, t: u64, up: u64, down: u64) {
     rt_store_u64(t, T_LOT_UP, up)
@@ -110,7 +118,9 @@ priv fn lot_unlink_locked(bucket: u64, t: u64) {
         }
     }
     rt_store_u64(t, T_LINKED, 0u64)
-    let _ = std.rt.atomic_fetch_sub_at<u32>(bucket + LOT_COUNT, 1u32, std.sync.Ordering.SeqCst)
+    // Only the lock's holder writes the count, and a waker that still reads the old one just takes the lock.
+    let left = std.rt.atomic_load_at<u32>(bucket + LOT_COUNT, std.sync.Ordering.Relaxed) - 1u32
+    std.rt.atomic_store_at<u32>(bucket + LOT_COUNT, left, std.sync.Ordering.Relaxed)
 }
 
 /// Parks `t`, which has already left its stack. `false` when `*addr` moved on first and `t` should
@@ -256,8 +266,11 @@ priv fn timer_remove_locked(s: u64, i: u64) {
 /// Drops `t`'s deadline and answers whether the caller now owns waking it. `false`: its timer has
 /// fired and will.
 @overflow(wrap)
-priv fn timer_cancel(s: u64, t: u64) -> bool {
-    if rt_load_u64(t, T_DEADLINE) == 0u64 { return true }
+@inline(always)
+priv fn timer_cancel(s: u64, t: u64) -> bool { rt_load_u64(t, T_DEADLINE) == 0u64 || timer_cancel_slow(s, t) }
+
+@overflow(wrap)
+priv fn timer_cancel_slow(s: u64, t: u64) -> bool {
     task_spin_lock(s + S_TIMER_LOCK)
     let at = rt_load_u64(t, T_TIMER)
     if at != TIMER_FIRING {
