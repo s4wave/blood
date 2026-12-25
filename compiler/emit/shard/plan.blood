@@ -896,6 +896,9 @@ priv fn emit_finish_direct_input_with(move prog: blood.query.ClosedBundle, const
 }
 
 priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, move all_refs: Vec<Vec<Option<blood.link.DefRef>>>, flags: EmitFlags, move leaf_cands: Vec<LeafCandSummary>, move rel_hints: ReleaseShardHints, target: compiler.LlvmTarget, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>, drain_cache: bool, keep_rows: bool, move cached_entry: Option<CachedEntryUnit>, move cached_stamps: Option<CachedPlanStamps>, want_save: bool, omit_blames: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>, Option<CachedEntryUnit>, Option<CachedPlanStamps>) fails { EmitFault } {
+    // Settled before anything reads the mode: every key and emitted address below depends on it.
+    // A `std` archive has a library's entry and picks its own mode.
+    if purpose is .Release && prog.rt_mode is .Program && prog.entry_abi is .Program && !flags.starts_tasks { prog.rt_mode = .Stackless }
     let RtContext { table: rt_table, bindings: rt_bindings, callees: rt_callees, failures: rt_failures } = emit_rt_context(prog, const_by_hash, mut cache)?
     let simd_isa = compiler.simd_isa_for(target, cc.flags.view_of()); let target_attrs = emit_target_cpu_attrs(cc)
     let apple_objc = emit_sigs_bind_objc(prog.sigs) || flags.unit_binds_objc

@@ -152,7 +152,9 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, metadata_base: u64, mut shar
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
     // Every scan of a leaf (`self_called`, `heap_clean_bodies`, `fn_may_read_never_static`) and every
     // emitted leaf body reads it as it runs on `target`: cut once, here.
+    let queries = task_query_defs(input.rt_mode, input.steps, input.callees)
     for li in 0..input.leaves.len() {
+        fold_task_queries(mut input.leaves[li].function, input.types, queries)
         if needs_target_prune(input.leaves[li].function) { prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target)? }
     }
     emit_unit_on_target(move input, target, metadata_base, mut shard_glue)?
@@ -183,6 +185,7 @@ priv fn emit_unit_on_target(
     let native_checks = has_native_checks(input.function)
     let head = unit_fn_head(input.function)
     let f = std.mem.replace<BirFunction>(mut input.function, move head)
+    fold_task_queries(mut f, input.types, task_query_defs(input.rt_mode, input.steps, input.callees))
     prune_target_blocks(mut f, input.types, target, input.target)?
     let self_def = f.def
     let self_called = fn_calls_def(f, self_def)

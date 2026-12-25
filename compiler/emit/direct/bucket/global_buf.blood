@@ -569,7 +569,7 @@ priv fn emit_direct_global_buf_facts_walked(
 
 /// Whether closed-world release buffer-fact analysis applies to `(inp, walks_all, n)`.
 priv fn emit_buf_facts_enabled(inp: DirectEmitInput, walks_all: bool, n: u64) -> bool {
-    let closed_mode = inp.table.rt_mode is compiler.RtMode.Program || inp.table.rt_mode is compiler.RtMode.Library
+    let closed_mode = compiler.rt_mode_is_program(inp.table.rt_mode) || inp.table.rt_mode is compiler.RtMode.Library
     inp.purpose is blood.drive_core.EmitPurpose.Release && closed_mode && walks_all && n > 0u64
 }
 

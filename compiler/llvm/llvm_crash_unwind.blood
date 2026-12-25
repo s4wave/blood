@@ -806,7 +806,7 @@ priv fn push_win_sym_lookup(mut out: str) {
 /// `GetModuleHandleExA`/`GetModuleFileNameA` `module+0x<rva>`. Restores terminal state via
 /// `@blood_restore_abnormal_exit_async` and exits 101.
 priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, library: bool, mode: RtMode) {
-    let use_dbghelp = !library && (mode is .Program || mode is .HostExport)
+    let use_dbghelp = !library && (rt_mode_is_program(mode) || mode is .HostExport)
     push_err_write_helper(mut out, link, target)
     ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
     ensure_rt_decl(mut out, "@llvm.memset.p0.i64", DECL_MEMSET)

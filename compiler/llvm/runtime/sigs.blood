@@ -6,11 +6,18 @@ pub enum RtStorage { Global, Tls, Constant, String }
 pub enum RtMode {
     Program, Library, HostExport, Shared,
     /// Hidden Program symbols and process exits, but dlopen-safe TLS.
-    Resident
+    Resident,
+    /// A `Program` in which no unit can start a stackful task, so every call returns on the thread that
+    /// made it. It keeps a thread-local's address across calls, which a `Program` must not
+    /// ([[tls_fresh_addr_call]]).
+    Stackless
 }
 
+/// Whether an image at `mode` is a closed executable.
+pub fn rt_mode_is_program(mode: RtMode) -> bool { mode is .Program || mode is .Stackless }
+
 pub fn rt_visibility(mode: RtMode) -> str {
-    match mode { RtMode.Program | RtMode.Resident | RtMode.Library => "hidden ", RtMode.HostExport | RtMode.Shared => "" }
+    match mode { RtMode.Program | RtMode.Stackless | RtMode.Resident | RtMode.Library => "hidden ", RtMode.HostExport | RtMode.Shared => "" }
 }
 pub enum RtShape {
     Type { body: str }
@@ -875,7 +882,7 @@ pub enum UnitRtKind { NamedType, RuntimeFn, ExternalGlobal }
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
     if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
     match mode {
-        RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"
+        RtMode.Program | RtMode.Stackless | RtMode.HostExport => "thread_local(initialexec)"
         RtMode.Library | RtMode.Shared | RtMode.Resident => "thread_local"
     }
 }
@@ -1084,7 +1091,7 @@ priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec
                 }
             }
             .Export { ty, storage, align } => {
-                if mode is .Program || mode is .Resident { continue }
+                if rt_mode_is_program(mode) || mode is .Resident { continue }
                 if storage is .Tls && rt_tls_uses_accessor(mode, target) {
                     (UnitRtKind.RuntimeFn, rt_tls_accessor_decl(row.sym))
                 } else {

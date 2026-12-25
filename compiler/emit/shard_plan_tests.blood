@@ -2007,6 +2007,37 @@ test "emit_scan_flags detects direct CCall objc symbols and ignores literals" {
     assert bad_failed
 }
 
+test "only a release program that can make a task stack reads its thread-locals afresh" {
+    let triple = "x86_64-unknown-linux-gnu"
+    // The scan finds the one call that makes a stack.
+    for starts in [true, false] {
+        let sym = if starts { "blood_rt_task_init" } else { "puts" }
+        let unit = spt_objc_unit(921_000, [spt_objc_ccall(sym, .Plain, 255)], .None, 255)?
+        let cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let (flags, _, _) = emit_scan_flags(tdh_bundle(triple, [unit]), Map.new(), false, mut cache)?
+        assert flags.starts_tasks == starts
+    }
+    // The planner turns the answer into the mode. A scan that does not say counts as one that found it.
+    let sys = compiler.target_from_triple(triple) ?? .X86_64Linux
+    let cc = CcIdentity { version: "0", target: triple.clone(), flags: [] }
+    let emitter = bo_emitter(1, "")?
+    let unknown = EmitFlags { arena: ArenaUse.Absent, process: blood.link.ProcessUse.Absent, step_cone: Set.new(), arena_cone: Set.new(), frame_cone: Set.new() }
+    let cases: [(blood.drive_core.EmitPurpose, EmitFlags, bool); 4] = [
+        (.Release, EmitFlags { starts_tasks: true, ..unknown.clone() }, true),
+        (.Release, EmitFlags { starts_tasks: false, ..unknown.clone() }, false),
+        (.Release, unknown.clone(), true),
+        (.Dev, EmitFlags { starts_tasks: false, ..unknown.clone() }, true),
+    ]
+    for (purpose, flags, fresh) in cases {
+        let (prog, refs, cache, hints) = spt_synth_bundle(8, 4, 0, 99, .Program, .Program, false)?
+        let (_, inp, _, _) = emit_finish_direct_input(move prog, Map.new(), move refs, flags, [], hints, sys, purpose, "clang", cc, "", emitter, 1, .None, Map.new(), mut cache)?
+        let mode = inp.table.rt_mode
+        assert compiler.tasks_switch_supported(mode, sys) == fresh
+        assert compiler.rt_tls_addr_call(mode, sys, "@__blood_rt_tls").contains("call ptr asm") == fresh
+        assert compiler.rt_visibility(mode) == "hidden " && compiler.rt_tls_model(mode, sys) == "thread_local(initialexec)"
+    }
+}
+
 test "emit_scan_flags ignores target_dead_units for unit_binds_objc" {
     let call_objc = spt_objc_ccall("objc:processInfo", .MsgSend, 255)
     let helper = spt_objc_unit(920_300, [call_objc], .None, 255)?

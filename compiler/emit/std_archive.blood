@@ -165,7 +165,8 @@ pub fn std_archive_entry_dir(root: str, target: str, key: blood.Hash) -> str {
 }
 
 /// Deterministic `std` archive key (`b2.emit.std-archive-key.v4`) over
-/// `(format_version: 1u8, row_key, emitter, archive_spec, rt_mode: 0u8, apple_objc: false)`.
+/// `(format_version: 1u8, row_key, emitter, archive_spec, 0u8, apple_objc: false)`. The runtime mode is
+/// not in it: a build compares the archive's `shared_rt`, which covers the mode, before it links any row.
 pub fn std_archive_key(
     row_key: blood_core.ContentDigest,
     emitter: compiler.UnitEmitterId,

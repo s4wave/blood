@@ -603,6 +603,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     let arena = ArenaUse.Absent; let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
     let unit_binds_objc = false
+    let starts_tasks = false
     let leaves: Vec<LeafCandSummary> = []
     let wops = Map.new<blood.link.UnitId, u64>()
     let calls = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
@@ -612,6 +613,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         let uid = row.id
         if has_dead && dead.contains(uid) { i += 1u64; continue }
         if reaches[i].binds_objc { unit_binds_objc = true }
+        if emit_reach_starts_tasks(reaches[i]) { starts_tasks = true }
         if row.uses_arena { arena = ArenaUse.Used }
         if row.arena_pre_adopt { arena_pre_adopt = true }
         if row.process { proc = blood.link.ProcessUse.Used }
@@ -634,7 +636,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
         alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
-        unit_binds_objc,
+        unit_binds_objc, starts_tasks,
     }, leaves, ReleaseShardHints { wops, calls, inline_class })
 }
 

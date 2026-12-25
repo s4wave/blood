@@ -105,7 +105,7 @@ priv fn std_archive_gates_ok(
     spec: BackingObjSpec,
 ) -> bool needs { std.os.Libc } {
     if !(kind is blood.drive_core.LinkKind.Executable) { return false }
-    if !(inp.table.rt_mode is compiler.RtMode.Program) { return false }
+    if !compiler.rt_mode_is_program(inp.table.rt_mode) { return false }
     if !const_trap_none { return false }
     if inp.table.apple_objc { return false }
     if !(inp.locate is compiler.LocateMode.Off) { return false }

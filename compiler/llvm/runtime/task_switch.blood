@@ -19,7 +19,7 @@ pub fn tasks_switch_supported(mode: RtMode, target: LlvmTarget) -> bool {
 /// Whether an image at `mode` on `target` runs tasks on stacks its host switches: a page or process
 /// that offers WebAssembly's JavaScript Promise Integration ([[push_task_host_runtime]]).
 pub fn tasks_host_supported(mode: RtMode, target: LlvmTarget) -> bool {
-    !(mode is .Shared) && target is .Wasm32Unknown
+    !(mode is .Shared || mode is .Stackless) && target is .Wasm32Unknown
 }
 
 /// Runtime thread-locals outside `RtTls` that hold a task's own state, with their LLVM types.
@@ -65,19 +65,21 @@ pub fn tls_fresh_addr_call(target: LlvmTarget, sym: str) -> str {
 priv fn push_task_switch_asm(mut out: str, target: LlvmTarget) {
     let (switch_asm, boot_asm): (str, str) = if target is .X86_64Linux {
         ("pushq %rbp\\0Apushq %rbx\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Amovq %rsp, (%rdi)\\0Amovq (%rsi), %rsp\\0Apopq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %rbx\\0Apopq %rbp\\0Aret",
-         "movq %rbx, %rdi\\0Axorl %ebp, %ebp\\0Acallq *%r12\\0Aud2")
+            "movq %rbx, %rdi\\0Axorl %ebp, %ebp\\0Acallq *%r12\\0Aud2")
     } else {
         ("stp x19, x20, [sp, #-160]!\\0Astp x21, x22, [sp, #16]\\0Astp x23, x24, [sp, #32]\\0Astp x25, x26, [sp, #48]\\0Astp x27, x28, [sp, #64]\\0Astp x29, x30, [sp, #80]\\0Astp d8, d9, [sp, #96]\\0Astp d10, d11, [sp, #112]\\0Astp d12, d13, [sp, #128]\\0Astp d14, d15, [sp, #144]\\0Amov x9, sp\\0Astr x9, [x0]\\0Aldr x9, [x1]\\0Amov sp, x9\\0Aldp x21, x22, [sp, #16]\\0Aldp x23, x24, [sp, #32]\\0Aldp x25, x26, [sp, #48]\\0Aldp x27, x28, [sp, #64]\\0Aldp x29, x30, [sp, #80]\\0Aldp d8, d9, [sp, #96]\\0Aldp d10, d11, [sp, #112]\\0Aldp d12, d13, [sp, #128]\\0Aldp d14, d15, [sp, #144]\\0Aldp x19, x20, [sp], #160\\0Aret",
-         "mov x0, x19\\0Amov x29, xzr\\0Ablr x20\\0Abrk #1")
+            "mov x0, x19\\0Amov x29, xzr\\0Ablr x20\\0Abrk #1")
     }
     out.push("define private void @blood_rt_task_switch(i64 %save, i64 %load) naked noinline #0 {\nentry:\n  call void asm sideeffect \"$switch_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
     out.push("define private void @blood_rt_task_boot() naked noinline #0 {\nentry:\n  call void asm sideeffect \"$boot_asm\", \"\"() nounwind\n  unreachable\n}\n\n")
 }
 
-/// One exchange of `width`-typed `cell` with the record word at byte `off`. `k` names the values.
+/// One exchange of `ty`-typed `cell` with the record word at byte `off`. `k` names the values. A pointer keeps
+/// its natural alignment, which is 4 on wasm32.
 priv fn push_task_exchange(mut out: str, tag: str, k: u64, ty: str, cell: str, off: u64) {
     let v = "${tag}$k"
-    out.push("  %c$v = getelementptr inbounds i8, ptr %ctx, i64 $off\n  %a$v = load $ty, ptr $cell, align 8\n  %b$v = load $ty, ptr %c$v, align 8\n  store $ty %b$v, ptr $cell, align 8\n  store $ty %a$v, ptr %c$v, align 8\n")
+    let al = if ty == "ptr" { "" } else { ", align 8" }
+    out.push("  %c$v = getelementptr inbounds i8, ptr %ctx, i64 $off\n  %a$v = load $ty, ptr $cell$al\n  %b$v = load $ty, ptr %c$v$al\n  store $ty %b$v, ptr $cell$al\n  store $ty %a$v, ptr %c$v$al\n")
 }
 
 /// Exchanges every task-owned thread-local with the record at `%ctx`. Running it twice restores

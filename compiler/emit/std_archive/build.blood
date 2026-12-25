@@ -682,7 +682,9 @@ pub fn prepare_std_archive_ir(
     if !(prog.const_trap is blood.query.ConstTrap.None) {
         fail EmitFault.BodyGap { item: "std-archive", reason: "const trap bundle cannot be archived" }
     }
-    prog.rt_mode = compiler.RtMode.Program
+    // Unit stamps cover the mode, so an executable links only what was built for its own. Few release
+    // programs start stackful tasks; those compile their own `std` units.
+    prog.rt_mode = if std_archive_is_release(purpose) { compiler.RtMode.Stackless } else { compiler.RtMode.Program }
     prog.entry_abi = compiler.EntryAbi.Library
     let orig_n = prog.units.len()
     if std_archive_is_release(purpose) {
