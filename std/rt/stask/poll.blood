@@ -2,24 +2,23 @@
 ///
 /// A task that finds a socket unready asks the kernel for one event on it and parks in the lot, on the
 /// counter of that descriptor and direction. The poll thread waits for the events of every task, counts
-/// each and wakes the tasks parked on its counter. An event may be an old one or for another task, so
-/// whoever waited looks at the descriptor again.
+/// each and wakes the tasks parked on its counter. An event may be an old one or for another task, and a
+/// cancel moves the counter too, so whoever waited looks at the descriptor again.
 ///
 /// On Linux both directions of a descriptor share one registration, and an event disables all of it.
-/// `TaskPoll.tla` beside this file checks that arming one direction never loses the other, and `TaskTurn.tla`
-/// that tasks sharing a listener never block in `accept`.
+/// `TaskPoll.tla` beside this file checks that arming one direction never loses the other and that a
+/// cancel ends a wait, and `TaskTurn.tla` that tasks sharing a listener never block in `accept`
+/// (`net_turn_take` in `std/sys/net.blood`).
 namespace std.rt;
 
 /// Descriptors that can be waited for here. A larger number waits in its thread.
 priv const POLL_FDS: u64 = 1048576u64
 
-/// A descriptor's words: how many events each direction had, on Linux the directions wanted, and whether a
-/// task has its turn ([[task_turn_take]]). The table stays blank, without memory behind it, where nobody
-/// waited.
+/// A descriptor's words: how many events each direction had, and on Linux the directions wanted. The table
+/// stays blank, without memory behind it, where nobody waited.
 priv const P_READ: u64 = 0u64
 priv const P_WRITE: u64 = 4u64
 priv const P_ARMED: u64 = 8u64
-priv const P_TURN: u64 = 12u64
 priv const P_BYTES: u64 = 16u64
 
 /// Values of [[S_POLL]]: no poll thread runs, a task that waits for a descriptor starts it, or it runs. When
@@ -32,20 +31,18 @@ priv const POLL_ON: u32 = 2u32
 /// Marks the argument of [[task_worker_entry]] as the scheduler whose descriptors to wait for.
 priv const POLL_ARG: u64 = 2u64
 
-/// Parks the running task `t` until descriptor `fd` has an event in direction `dir`, a `TASK_POLL_*`, or for
-/// `timeout_ns` (`0` for no limit). `0` when the kernel or the host cannot do that for `fd`.
+/// The address of the counter of descriptor `fd`'s events in direction `dir`, a `TASK_POLL_*`. With `arm` it
+/// asks the kernel for the next one first. `0` when the kernel or the host cannot do that for `fd`.
 @overflow(wrap)
-priv fn poll_wait(s: u64, t: u64, fd: u64, dir: u64, timeout_ns: u64) -> u64 {
+priv fn poll_word(s: u64, fd: u64, dir: u64, arm: bool) -> u64 {
     if std.os.target_os() >= 2u8 || fd >= POLL_FDS || !poll_ready(s) { return 0u64 }
     let at = rt_load_u64(s, S_POLL_TABLE) + fd * P_BYTES
-    let count = at + if dir == TASK_POLL_WRITE { P_WRITE } else { P_READ }
-    // Read before arming, so an event that comes before the task is parked shows.
-    let seen = std.rt.atomic_load_at<u32>(count, std.sync.Ordering.SeqCst)
-    let bit = dir.to_u32()
-    let want = if std.os.linux() { std.rt.atomic_fetch_or_at<u32>(at + P_ARMED, bit, std.sync.Ordering.SeqCst) | bit } else { bit }
-    if !poll_register(s, at, fd, want) { return 0u64 }
-    task_park(t, count, seen.to_u64(), timeout_ns)
-    1u64
+    if arm {
+        let bit = dir.to_u32()
+        let want = if std.os.linux() { std.rt.atomic_fetch_or_at<u32>(at + P_ARMED, bit, std.sync.Ordering.SeqCst) | bit } else { bit }
+        if !poll_register(s, at, fd, want) { return 0u64 }
+    }
+    at + if dir == TASK_POLL_WRITE { P_WRITE } else { P_READ }
 }
 
 /// Asks the kernel for one event on `fd` in the directions `first`, and on Linux again until the
@@ -119,7 +116,8 @@ priv fn poll_count(s: u64, at: u64, dirs: u32) {
 @overflow(wrap)
 priv fn poll_count_one(s: u64, count: u64) {
     let _ = std.rt.atomic_fetch_add_at<u32>(count, 1u32, std.sync.Ordering.SeqCst)
-    let _ = lot_wake(s, count, std.u64.MAX)
+    // A task that cannot leave its thread parks that.
+    task_wake(s, count, std.u64.MAX)
 }
 
 /// Serves one event of `fd` that says the directions `dirs` are ready.
@@ -196,13 +194,6 @@ priv fn poll_take_kqueue(s: u64, kq: i32) {
 priv fn poll_ready(s: u64) -> bool {
     let state = std.rt.atomic_load_at<u32>(s + S_POLL, std.sync.Ordering.Acquire)
     state == POLL_ON || poll_start(s)
-}
-
-/// The address of descriptor `fd`'s turn word, or `0` where tasks do not wait for descriptors.
-@overflow(wrap)
-priv fn poll_turn(s: u64, fd: u64) -> u64 {
-    if std.os.target_os() >= 2u8 || fd >= POLL_FDS || !poll_ready(s) { return 0u64 }
-    rt_load_u64(s, S_POLL_TABLE) + fd * P_BYTES + P_TURN
 }
 
 @cold

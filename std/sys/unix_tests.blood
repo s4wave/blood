@@ -225,6 +225,31 @@ test "std.sys.Unix.Live: a cancel ends every task accepting on one listener afte
     }
 }
 
+@timeout(ms: 10000)
+test "std.sys.Unix.Live: stackful tasks that dial a full Unix backlog leave their threads to the task that accepts" {
+    // Linux makes a connection wait while the backlog is full, macOS refuses it.
+    if !(std.os.target() is .Linux) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.StackTasks } {
+        let root = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "sock")
+        let listener = std.sys.Unix.listen(path, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let first = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move first)
+        assert scope { (fork { unix_t_wait_ends(.Connect, listener, path) }).join_ok() }
+        // More tasks than the scheduler ever has threads, and the one that accepts comes last.
+        let dialers = std.tasks.Tasks.width() + 400
+        scope {
+            let dials = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+            for _ in 0..dialers { dials.push_linear(fork { unix_t_connect(path, 1)? }) }
+            let accepts = fork { unix_t_accept(listener, dialers + 1)? }
+            assert accepts.join() is .Ok(_)
+            dials.drain_with { move t => assert t.join() is .Ok(_) }
+        }
+    }
+}
+
 test "std.sys.Unix.Live failures carry the path they named" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs } {

@@ -549,17 +549,18 @@ pub fn std.rt.mutex_with_at<R: ?Discard>(
     body()?
 }
 
-/// Allocates a blank caller-frame [[MutexUnwindNode]] and passes `(node_a, depth)` to `body`
+/// Allocates a caller-frame [[MutexUnwindNode]] and passes `(node_a, depth)` to `body`
 /// (`node_a == 0` when `depth == 0`) for use with [[std.rt.mutex_raw_try_lock_linked]],
 /// [[std.rt.mutex_raw_swap_lock_linked]], and [[std.rt.mutex_raw_unlock_linked]]. Callers must hold
 /// at most one active link per `node_a`, must not reuse `depth` inside a nested `@export` frame,
 /// and must pair every winning acquire with `defer std.rt.mutex_raw_unlock_linked` before `body`
-/// exits.
+/// exits. A trap that poisons the word also adds one to the counter at `wake_a` (`0` for none) and
+/// wakes everyone parked on it.
 @inline
 pub fn std.rt.mutex_unwind_slot<R: ?Discard>(
-    body: (u64, u64) -> R from { body } fails E,
+    wake_a: u64 = 0, body: (u64, u64) -> R from { body } fails E,
 ) -> R fails E {
-    let node = mutex_unwind_blank()
+    let node = MutexUnwindNode { prev: 0, state_a: 0, owner_a: 0, depth: 0, wake_a, wake_b: 0 }
     let depth = mutex_unwind_depth()
     let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
     body(node_a, depth)?
@@ -591,9 +592,10 @@ pub fn std.rt.mutex_raw_try_lock_linked(state_a: u64, node_a: u64, depth: u64) -
 /// Swaps `MUTEX_LOCKED_CONTENDED` into raw word `state_a` and, when the prior state was
 /// `MUTEX_UNLOCKED` or `MUTEX_POISONED`, links `node_a` (when `depth != 0`) in one uncounted unit.
 /// Same `(node_a, depth)` and unlock-pairing preconditions as [[std.rt.mutex_raw_try_lock_linked]].
+/// `SeqCst` keeps a caller's earlier read of a park counter before the swap.
 @inline
 pub fn std.rt.mutex_raw_swap_lock_linked(state_a: u64, node_a: u64, depth: u64) -> (bool, u64) {
-    let was = std.rt.atomic_swap_at<u32>(state_a, MUTEX_LOCKED_CONTENDED, .Acquire)
+    let was = std.rt.atomic_swap_at<u32>(state_a, MUTEX_LOCKED_CONTENDED, .SeqCst)
     if was != MUTEX_UNLOCKED && was != MUTEX_POISONED { return (false, MUTEX_UNWIND_SKIP) }
     (true, mutex_raw_link_if(state_a, node_a, depth))
 }
