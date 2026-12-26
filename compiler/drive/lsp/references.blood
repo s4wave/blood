@@ -130,7 +130,7 @@ priv fn lsp_symbol_at(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Optio
     if !be.current_index { return .None }
     let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
     if snap.text != doc.text { return .None }
-    let hit = snap.lookup(off) ?? return .None
+    let hit = snap.index.lookup(off) ?? return .None
     for occ in be.defs[hit.def_index].uses {
         if occ.span.touches(off) { break Option<LspSymbol>.Some(occ.symbol) }
     } else { .None }

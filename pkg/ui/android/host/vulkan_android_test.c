@@ -933,6 +933,7 @@ typedef struct AtlasFakeCtx {
     uint32_t locale_raster_calls;
     uint32_t metrics_calls;
     uint32_t w, h;
+    int32_t baseline_y;
     bool color;
     char last_locale[80];
 } AtlasFakeCtx;
@@ -946,7 +947,7 @@ static bool atlas_fake_rasterize(
     out->width = fc->w;
     out->height = fc->h;
     out->offset_x = 0;
-    out->baseline_y = (int32_t)fc->h - 2;
+    out->baseline_y = fc->baseline_y != 0 ? fc->baseline_y : (int32_t)fc->h - 2;
     out->advance_dp = (float)fc->w;
     size_t n = (size_t)fc->w * (size_t)fc->h;
     if (fc->color) {
@@ -1434,11 +1435,98 @@ static int run_text_locale_tests(void) {
     return 0;
 }
 
+static int run_text_atlas_descender_clip_tests(void) {
+    // At 15 pt (size_milli 240), fake primary metrics are asc=12, desc=3 (h=15).
+    // At scale 2.0, simulate a fallback glyph bitmap extending to asc=13 dp and
+    // desc=9 dp (h=44 px, baseline_y=26 px), overhanging both edges of rh=15.
+    AtlasFakeCtx fc = { .w = 40u, .h = 44u, .baseline_y = 26 };
+    BloodAndroidTextSource src = {
+        .ctx = &fc,
+        .rasterize = atlas_fake_rasterize,
+        .font_metrics = atlas_fake_metrics,
+        .free_bitmap = blood_android_text_free_bitmap,
+        .encoded = true,
+    };
+    BloodAndroidTextAtlas *a = blood_android_text_atlas_create(256u, 2.0f, &src);
+    CHECK(a != NULL);
+
+    const uint8_t word[] = "\xd8\xaa\xd8\xac\xd8\xb1\xd9\x8a\xd8\xa8\xd9\x8a";
+    const uint32_t wlen = (uint32_t)(sizeof(word) - 1u);
+    BloodAndroidTextQuad q[1];
+    uint32_t bn = 0u, on = 0u;
+
+    // 1. No parent clip: vertical clip expands to cover the full quad while
+    //    horizontal [rx, rx + rw] stays exact.
+    TextRun tr = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    tr.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
+    CHECK(blood_android_text_atlas_shape(a, &tr, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
+    CHECK(bn == 1u && on == 0u);
+    CHECK(q[0].rect[1] < 50.0f && q[0].rect[1] + q[0].rect[3] > 65.0f);
+    CHECK(nearf(q[0].clip[0], 10.0f) && nearf(q[0].clip[2], 100.0f));
+    CHECK(nearf(q[0].clip[1], q[0].rect[1]));
+    CHECK(nearf(q[0].clip[1] + q[0].clip[3], q[0].rect[1] + q[0].rect[3]));
+
+    // 2. Tall inline parent clip (scroll view / row): full overhang remains visible.
+    tr.clip = (blood_f32x4){ 0.0f, 0.0f, 300.0f, 200.0f };
+    CHECK(blood_android_text_atlas_shape(a, &tr, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
+    CHECK(bn == 1u);
+    CHECK(nearf(q[0].clip[0], 10.0f) && nearf(q[0].clip[2], 100.0f));
+    CHECK(nearf(q[0].clip[1], q[0].rect[1]));
+    CHECK(nearf(q[0].clip[1] + q[0].clip[3], q[0].rect[1] + q[0].rect[3]));
+
+    // 3. Tight inline parent clip (field / clip_children): strictly clamped to parent.
+    tr.clip = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
+    CHECK(blood_android_text_atlas_shape(a, &tr, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
+    CHECK(bn == 1u);
+    CHECK(nearf(q[0].clip[0], 10.0f) && nearf(q[0].clip[1], 50.0f));
+    CHECK(nearf(q[0].clip[2], 100.0f) && nearf(q[0].clip[3], 15.0f));
+
+    // 4. Indexed rounded parent clip partially cutting the descender: clamped to parent.
+    ClipRect parent = {
+        .rect = { 10.0f, 40.0f, 80.0f, 28.0f },
+        .radii = { 4.0f, 4.0f, 4.0f, 4.0f },
+    };
+    TextRun itr = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    itr.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
+    itr.align = UI_RUN_CLIP_INDEX | UI_RUN_BANDED;
+    uint32_t ref_ix = 0u;
+    memcpy(&itr.clip, &ref_ix, sizeof(ref_ix));
+    CHECK(blood_android_text_atlas_shape(a, &itr, 1u, word, wlen, &parent, 1u, q, 1u, &bn, &on));
+    CHECK(bn == 1u);
+    CHECK(nearf(q[0].clip[0], 10.0f) && nearf(q[0].clip[2], 80.0f));
+    CHECK(nearf(q[0].clip[1], q[0].rect[1]));
+    CHECK(nearf(q[0].clip[1] + q[0].clip[3], 68.0f));
+    CHECK(nearf(q[0].clip_radii[0], 0.0f) && nearf(q[0].clip_radii[1], 0.0f));
+    CHECK(nearf(q[0].clip_radii[2], 4.0f) && nearf(q[0].clip_radii[3], 4.0f));
+
+    // 5. Run fitting inside rh stays at [ry, ry + rh].
+    TextRun fit = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    fit.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 40.0f };
+    CHECK(blood_android_text_atlas_shape(a, &fit, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
+    CHECK(bn == 1u);
+    CHECK(nearf(q[0].clip[1], 50.0f) && nearf(q[0].clip[3], 40.0f));
+
+    // 6. fade_y preserves original parent vertical bounds.
+    tr.clip = (blood_f32x4){ 0.0f, 20.0f, 300.0f, 100.0f };
+    tr.fade_y = 12.0f;
+    CHECK(blood_android_text_atlas_shape(a, &tr, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
+    CHECK(bn == 1u);
+    CHECK(nearf(q[0].fade_y, 12.0f));
+    CHECK(nearf(q[0].fade_clip_y[0], 20.0f) && nearf(q[0].fade_clip_y[1], 100.0f));
+    CHECK(nearf(q[0].clip[1], 20.0f) && nearf(q[0].clip[3], 100.0f));
+
+    // All 6 shapes reused the single cached atlas entry.
+    CHECK(fc.raster_calls == 1u);
+    blood_android_text_atlas_destroy(a);
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
     if (run_text_atlas_perf_tests() != 0) return 1;
     if (run_text_locale_tests() != 0) return 1;
+    if (run_text_atlas_descender_clip_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }
@@ -1455,6 +1543,7 @@ static void *test_malloc(size_t size) {
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include "vulkan_text_android.h"
@@ -1552,6 +1641,8 @@ static float g_rasterize_size = 0.0f;
 static uint32_t g_rasterize_face = 0u;
 static float g_rasterize_scale = 0.0f;
 static BloodAndroidTextBitmap *g_rasterize_out = NULL;
+static int g_measure_calls = 0;
+static float g_measure_last_size = 0.0f;
 static int g_font_metrics_calls = 0;
 static BloodAndroidText *g_font_metrics_t = NULL;
 static float g_font_metrics_size = 0.0f;
@@ -1655,8 +1746,10 @@ void blood_android_text_destroy(BloodAndroidText *t) {
 float blood_android_text_measure(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len) {
-    (void)t; (void)text; (void)text_len; (void)size_pt; (void)face;
+    (void)t; (void)text; (void)text_len; (void)face;
     (void)family; (void)family_len;
+    g_measure_calls++;
+    g_measure_last_size = size_pt;
     return 11.0f;
 }
 
@@ -1747,9 +1840,10 @@ void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded
     (void)a; (void)encoded;
 }
 
+static bool g_atlas_set_scale_ok = false;
 bool blood_android_text_atlas_set_scale(BloodAndroidTextAtlas *a, float scale) {
     (void)a; (void)scale;
-    return false;
+    return g_atlas_set_scale_ok;
 }
 
 bool blood_android_text_atlas_shape(
@@ -2866,6 +2960,56 @@ static int run_text_tests(void) {
     CHECK(g_text_destroy_calls == 1);
     CHECK(g_gpu_destroy_calls == gpu_before);
     CHECK(g_live_host_allocs == 0);
+
+    // blood_vk_text_measure quantizes finite positive pt to 1/16 pt before
+    // multiplying by measure_scale, matching TextRun's size_pt_to_milli.
+    BloodVkTextVk vk_enc = vk;
+    vk_enc.encoded = true;
+    bool dl_enc = true;
+    BloodVkText *vt_enc = blood_vk_text_create(
+        vm, 2.625f, 256u, &vk_enc, rp, &dl_enc);
+    CHECK(vt_enc != NULL && dl_enc == false);
+    const uint8_t mword[] = "abc";
+    g_measure_calls = 0;
+    float mw = blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
+    CHECK(g_measure_calls == 1 && g_measure_last_size == 15.625f * 2.625f);
+    CHECK(fabsf(mw - 11.0f / 2.625f) < 1e-6f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 15.625f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == 15.625f * 2.625f);
+    // Exact 1/16 pt sizes (including 1.0x UI sizes) do not shift.
+    const float exact_pts[] = { 11.0f, 12.0f, 12.5f, 14.0f, 15.0f, 16.0f, 19.5f, 28.0f };
+    for (size_t i = 0u; i < sizeof(exact_pts) / sizeof(exact_pts[0]); ++i) {
+        (void)blood_vk_text_measure(vt_enc, mword, 3u, exact_pts[i], 0u, NULL, 0u);
+        CHECK(g_measure_last_size == exact_pts[i] * 2.625f);
+    }
+    // Clamp boundaries match size_pt_to_milli ([1, 65535] / 16).
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, FLT_TRUE_MIN, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (1.0f / 16.0f) * 2.625f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 0.001f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (1.0f / 16.0f) * 2.625f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 4095.9375f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (65535.0f / 16.0f) * 2.625f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 5000.0f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (65535.0f / 16.0f) * 2.625f);
+    // Non-positive and non-finite sizes pass through unquantized.
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 0.0f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == 0.0f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, -4.0f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == -4.0f * 2.625f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, NAN, 0u, NULL, 0u);
+    CHECK(isnan(g_measure_last_size));
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, INFINITY, 0u, NULL, 0u);
+    CHECK(isinf(g_measure_last_size) && g_measure_last_size > 0.0f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, -INFINITY, 0u, NULL, 0u);
+    CHECK(isinf(g_measure_last_size) && g_measure_last_size < 0.0f);
+    // Scale updates preserve pre-scale quantization.
+    g_atlas_set_scale_ok = true;
+    blood_vk_text_set_scale(vt_enc, 3.0f);
+    g_atlas_set_scale_ok = false;
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == 15.625f * 3.0f);
+    blood_vk_text_destroy(vt_enc, false);
+    CHECK(g_live_host_allocs == 0);
     CHECK(g_stub_errors == 0);
 
     printf("vulkan_android_test[text]: ok\n");
@@ -3357,7 +3501,12 @@ static VKAPI_ATTR void VKAPI_CALL free_card_image(VkDevice d, VkImage image, con
 }
 
 static int test_card(void) {
-    BloodAndroidRenderer r = { .max_image_dim_2d = 2048 };
+    BloodAndroidRenderer r = {
+        .max_image_dim_2d = 2048,
+        .max_fb_width = 2048,
+        .max_fb_height = 2048,
+        .card = { .pass = FAKE_HANDLE(VkRenderPass, 9), .pipeline = FAKE_HANDLE(VkPipeline, 10) },
+    };
     r.vk.GetPhysicalDeviceFormatProperties = sampled_format;
     r.vk.CreateImage = no_card_memory;
     QuadInst marker = make_valid_quad();
@@ -3372,7 +3521,7 @@ static int test_card(void) {
     text.band_counts[1] = 1;
     CardRange range;
     CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
-    CHECK(rect.rect[0] == 4 && glyph.rect[0] == 7 && !r.card.image);
+    CHECK(rect.rect[0] == 4 && glyph.rect[0] == 7 && !r.card.image && r.card.pipeline && r.card.pass);
     r.card.image = FAKE_HANDLE(VkImage, 1);
     r.card.size = (VkExtent2D){58,48};
     CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
@@ -3400,6 +3549,94 @@ static int test_card(void) {
     r.card.content = key;
     CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
     CHECK(!r.card.image && !r.card.pending && !r.card.content);
+
+    // Stretch marker: zero gutter (ceil(16 * 2.625) = 42, ceil(12 * 2.625) = 32),
+    // exact uv_scale, sanitized rounded clip, and cache hit across stretch changes.
+    QuadInst sm = make_valid_quad();
+    sm.kind = 0x53545200u;
+    sm.clip = (blood_f32x4){ 0.025f, -0.01f, 0.0f, 1.0f };
+    QuadInst unpacked_marker = {0};
+    VkQuadGpu tmp_dst[1];
+    uint32_t tmp_counts[BLOOD_VK_TEXT_BUCKETS] = {0};
+    CHECK(vk_unpack_quads(tmp_dst, &sm, 1u, NULL, 0u, tmp_counts, &unpacked_marker) == 0u);
+    CHECK(unpacked_marker.kind == 0x53545200u);
+    draws.marker = sm;
+    draws.marker_clip = (ClipRect){
+        .rect = { 4.0f, 5.0f, 14.0f, 12.0f },
+        .radii = { 6.0f, -2.0f, NAN, 4.0f },
+    };
+    r.card.image = FAKE_HANDLE(VkImage, 2);
+    r.card.size = (VkExtent2D){ 42u, 32u };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(range.pose.angle == 0.0f);
+    CHECK(range.pose.stretch[0] == 0.025f && range.pose.stretch[1] == -0.01f);
+    CHECK(range.pose.rect[0] == 4.0f && range.pose.rect[2] == 16.0f);
+    CHECK(fabsf(range.pose.uv_scale[0] - 1.0f) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (31.5f / 32.0f)) < 1e-6f);
+    CHECK(range.pose.clip[2] == 14.0f && range.pose.clip_radii[0] == 6.0f &&
+          range.pose.clip_radii[1] == 0.0f && range.pose.clip_radii[2] == 0.0f &&
+          range.pose.clip_radii[3] == 4.0f);
+    CHECK(rect.rect[0] == 0.0f && rect.rect[1] == 0.0f);
+    uint64_t skey = r.card.pending;
+    draws.marker.clip = (blood_f32x4){ 0.012f, 0.0f, 0.0f, 1.0f };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(r.card.pending == skey && range.pose.stretch[0] == 0.012f);
+    // Top fade passes through data[2] (<= 1e-3 pt clamped to 0) without invalidating card cache.
+    draws.marker.clip = (blood_f32x4){ 0.0f, 0.0f, 18.5f, 1.0f };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(r.card.pending == skey && range.pose.fade_top == 18.5f);
+    const float clamped_fades[3] = { -4.0f, 1e-40f, 1e-3f };
+    for (size_t i = 0; i < 3; i++) {
+        draws.marker.clip = (blood_f32x4){ 0.0f, 0.0f, clamped_fades[i], 1.0f };
+        rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+        glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+        CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+        CHECK(range.pose.fade_top == 0.0f);
+    }
+    // Reject non-finite/non-positive scale, framebuffer limit overflow, and > 16 Mi px cards.
+    CHECK(!card_prepare(&r, &f, &draws, &text, NAN, &range));
+    CHECK(!card_prepare(&r, &f, &draws, &text, INFINITY, &range));
+    CHECK(!card_prepare(&r, &f, &draws, &text, 0.0f, &range));
+    r.max_fb_width = 41u;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    r.max_fb_width = 2048u;
+    r.max_fb_height = 31u;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    r.max_image_dim_2d = 8192u;
+    r.max_fb_width = 8192u;
+    r.max_fb_height = 8192u;
+    draws.marker.rect = (blood_f32x4){ 0.0f, 0.0f, 4097.0f, 4096.0f };
+    CHECK(!card_prepare(&r, &f, &draws, &text, 1.0f, &range));
+    CHECK(r.card.image == FAKE_HANDLE(VkImage, 2));
+    draws.marker.kind = 0;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(!r.card.image);
+
+    // vk_destroy_swapchain frees the card texture while keeping pass/pipeline alive;
+    // vk_ensure_pipeline keeps them on the same format and destroys them on format change.
+    r.card.image = FAKE_HANDLE(VkImage, 3);
+    r.card.size = (VkExtent2D){ 42u, 32u };
+    vk_destroy_swapchain(&r);
+    CHECK(!r.card.image && r.card.size.width == 0u && r.card.size.height == 0u && r.card.pass && r.card.pipeline);
+    struct BloodAndroidRenderer rf;
+    init_renderer(&rf);
+    rf.text_disabled = true;
+    rf.vk.GetPhysicalDeviceFormatProperties = trial_properties;
+    rf.card.pass = FAKE_HANDLE(VkRenderPass, 91u);
+    rf.card.pipeline = FAKE_HANDLE(VkPipeline, 92u);
+    g_destroy_pipeline_calls = 0;
+    g_destroy_render_pass_calls = 0;
+    CHECK(vk_ensure_pipeline(&rf, rf.view_format) == true);
+    CHECK(rf.card.pass && rf.card.pipeline && g_destroy_pipeline_calls == 0);
+    CHECK(vk_ensure_pipeline(&rf, VK_FORMAT_B8G8R8A8_SRGB) == true);
+    CHECK(!rf.card.pass && !rf.card.pipeline);
+    CHECK(g_destroy_pipeline_calls == 2 && g_destroy_render_pass_calls == 2);
     return 0;
 }
 
@@ -3856,15 +4093,23 @@ static int run_renderer_tests(void) {
     CHECK(rd->quad_scratch && rd->text_run_scratch && rd->text_byte_scratch && rd->text_clip_scratch);
     rd->vk.DestroyDevice = stub_DestroyDevice;
     rd->vk.DeviceWaitIdle = stub_DeviceWaitIdle;
+    rd->vk.DestroyPipeline = stub_DestroyPipeline;
+    rd->vk.DestroyRenderPass = stub_DestroyRenderPass;
+    rd->card.pass = FAKE_HANDLE(VkRenderPass, 93u);
+    rd->card.pipeline = FAKE_HANDLE(VkPipeline, 94u);
     g_device_wait_idle_rc = VK_SUCCESS;
     g_text_destroy_calls = 0;
     g_text_destroy_last_safe = false;
     g_destroy_device_calls = 0;
     g_device_wait_idle_calls = 0;
+    g_destroy_pipeline_calls = 0;
+    g_destroy_render_pass_calls = 0;
     blood_vk_destroy(rd);
     CHECK(g_device_wait_idle_calls == 1);
     CHECK(g_text_destroy_calls == 1);
     CHECK(g_text_destroy_last_safe == true);
+    CHECK(g_destroy_pipeline_calls == 1);
+    CHECK(g_destroy_render_pass_calls == 1);
     CHECK(g_destroy_device_calls == 1);
 
     // 17. blood_vk_destroy with a failed idle wait skips GPU teardown.
