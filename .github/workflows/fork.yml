@@ -47,6 +47,9 @@ jobs:
           echo "$(jq -r '.sha256["${{ matrix.platform }}"]' "$pin")  seed.tar.gz" | shasum -a 256 -c -
           tar -xzf seed.tar.gz
       - name: Build the compiler
+        env:
+          # The seed's default for arm64 needs a newer CPU than a Raspberry Pi 4 has.
+          BLOOD_CPU: ${{ matrix.platform == 'linux-arm64' && 'generic' || '' }}
         run: |
           "$RUNNER_TEMP/seed/blood" build --dev blood.drive.main -o "$RUNNER_TEMP/tc/blood"
           "$RUNNER_TEMP/tc/blood" build --std-store "$RUNNER_TEMP/tc/std-store"
@@ -67,6 +70,16 @@ jobs:
           npx node node.mjs "$RUNNER_TEMP/wtask.wasm"
           npx playwright install --with-deps chromium
           npx node browsers.mjs "$RUNNER_TEMP/wtask.wasm" chromium
+      - name: Run on the CPUs of a Raspberry Pi 3 and 4
+        if: matrix.platform == 'linux-arm64'
+        run: |
+          sudo apt-get install -qy qemu-user
+          cd tools/arm64-baseline
+          "$RUNNER_TEMP/tc/blood" build baseline.main --release -o "$RUNNER_TEMP/baseline"
+          for cpu in cortex-a53 cortex-a72; do
+            qemu-aarch64 -cpu "$cpu" "$RUNNER_TEMP/baseline"
+            qemu-aarch64 -cpu "$cpu" "$RUNNER_TEMP/tc/blood" --version
+          done
       - name: Test tasks, waits and the runtime
         run: |
           "$RUNNER_TEMP/tc/blood" test --timeout 300 std/option_tests.blood std/sync std/rt std/tasks_tests.blood std/tasks_nested_tests.blood std/tasks_stack_tests.blood

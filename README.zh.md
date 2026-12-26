@@ -56,10 +56,10 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 |---|---|
 | macOS 15+（Apple Silicon） | Xcode Command Line Tools |
 | Linux x86-64 | glibc 2.27+、Clang 16+，以及 Intel Haswell 或 AMD Zen CPU 或更新型号 |
-| Linux arm64 | glibc 2.27+、Clang 16+，以及 AWS Graviton2 或 Raspberry Pi 5 CPU 或更新型号 |
+| Linux arm64 | glibc 2.27+、Clang 16+，以及任意 64 位 Arm CPU（Raspberry Pi 3、4、5 或 Zero 2 W） |
 | Windows 10/11 x86-64 | 实验性支持，参见 [Windows 指南](docs/windows-bootstrap.md) |
 
-要为较旧的 CPU 构建，请设置 `BLOOD_CPU=generic`。WebAssembly 构建需要 `wasm-ld`。所有 `--target` 取值见 [`docs/targets.md`](docs/targets.md)。
+要为较旧的 x86-64 CPU 构建，请设置 `BLOOD_CPU=generic`。WebAssembly 构建需要 `wasm-ld`。所有 `--target` 取值见 [`docs/targets.md`](docs/targets.md)。
 
 在 macOS 和 Linux 上，`blood update` 会安装最新版本；如果本地尚未安装项目固定的编译器版本，Blood 会自动下载。在 Windows 上，请重新运行安装程序。Blood 不发送任何使用数据，也不会自行检查更新。
 

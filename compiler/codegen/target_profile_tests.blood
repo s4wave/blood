@@ -45,7 +45,7 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
         let want_cpu: Option<str> = match p.arch {
             .X86_64 => .Some("-march=x86-64-v3"),
             .Wasm32 => .Some("-msimd128"),
-            .Aarch64 if p.os is .Linux => .Some("-march=armv8.2-a+dotprod+lse"),
+            .Aarch64 if p.os is .Linux => .None,
             .Aarch64 if p.os is .Windows => .Some("-march=armv8-a+lse+crypto"),
             .Aarch64 if apple_os_runs_on_mac(p.os) => .Some("-mcpu=apple-m1"),
             .Aarch64 => .None,

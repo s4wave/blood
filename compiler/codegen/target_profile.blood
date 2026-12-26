@@ -692,7 +692,9 @@ pub fn TargetSpec.default_cpu_flag(s: TargetSpec) -> Option<str> {
         .Darwin(.MacOs(.Aarch64)) => .Some("-mcpu=apple-m1"),
         .Darwin(.App(app)) =>
             if apple_os_runs_on_mac(apple_app_os(app)) { .Some("-mcpu=apple-m1") } else { .None },
-        .Linux { arch: .Aarch64, .. } => .Some("-march=armv8.2-a+dotprod+lse"),
+        // Keep Clang's ARMv8.0-A baseline on Linux arm64 so binaries run on Raspberry Pi 3, 4 and
+        // Zero 2 W (which lack dotprod, LSE atomics and crypto).
+        .Linux { arch: .Aarch64, .. } => .None,
         .Windows(.Aarch64) => .Some("-march=armv8-a+lse+crypto"),
         .Android => .None,
         .Wasm32 => .Some("-msimd128"),

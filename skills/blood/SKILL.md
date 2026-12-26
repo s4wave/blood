@@ -110,7 +110,7 @@ Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`; Linux arm64: `BLOOD_CPU=generic` drops dotprod). Start: `blood new app && cd app && blood test` (`Package { name: "app" }`; official deps use `source: .Blood`). Single-file `std`-only script: `blood run script.blood -- args` (add `namespace` or `unloaded` in a package root). Guides: `blood guide packages|ffi|effects`.
+Needs **Clang 16+** (`$BLOOD_CC`; Linux arm64 binaries run on any Armv8.0 CPU, `BLOOD_CPU=neoverse-n1` adds dotprod and LSE). Start: `blood new app && cd app && blood test` (`Package { name: "app" }`; official deps use `source: .Blood`). Single-file `std`-only script: `blood run script.blood -- args` (add `namespace` or `unloaded` in a package root). Guides: `blood guide packages|ffi|effects`.
 
 ## Ownership
 

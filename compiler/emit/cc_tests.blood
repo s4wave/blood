@@ -176,7 +176,7 @@ test "emit_cc_flags_for_cpu: Release asks -flto=thin only when the linker can re
     assert mac_aarch64[0] == "-O3" && mac_aarch64[1] == "-flto=thin" && mac_aarch64[2] == "-mcpu=apple-m1" && !mac_aarch64.contains("-faddrsig")
     let linux_arm64 = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(linux_arm64, [
-        "-O3", "-flto=thin", "-march=armv8.2-a+dotprod+lse",
+        "-O3", "-flto=thin",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
     ])
     let linux_arm64_gen = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "generic", blood.drive_core.LtoMode.Thin)
@@ -236,9 +236,10 @@ test "emit_cc_cpu_flag_for honors BLOOD_CPU overrides including generic, bare na
     assert emit_cc_cpu_flag_for("x86_64-unknown-linux-gnu", "generic") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "generic") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "none") is Option.None
-    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "") is Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
-    assert emit_cc_cpu_flag_for("arm64-unknown-linux-gnu", "") is Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
-    // Android arm64-v8a baseline is ARMv8.0-A; do not promote it to Linux's 8.2+dotprod+lse.
+    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "") is Option.None
+    assert emit_cc_cpu_flag_for("arm64-unknown-linux-gnu", "") is Option.None
+    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-musl", "") is Option.None
+    // Android arm64-v8a has the same ARMv8.0-A baseline as Linux arm64.
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android28", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android28", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android", "") is Option.None
@@ -2602,7 +2603,9 @@ test "emit_target_cpu_attrs derives IR target-cpu/target-features across targets
     assert lx_nat.cpu == "x86-64" && lx_nat.features == ""
 
     let arm_lx = emit_target_cpu_attrs(CcIdentity { version: "clang", target: "aarch64-unknown-linux-gnu", flags: cc_identity_flags(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) })
-    assert arm_lx.cpu == "generic" && arm_lx.features == "+v8.2a,+dotprod,+lse"
+    assert arm_lx.cpu == "generic" && arm_lx.features == ""
+    // A Raspberry Pi 3 or 4 has no dot product, LSE or crypto: the default must not assume them.
+    assert !compiler.target_has_dotprod(compiler.LlvmTarget.Aarch64Linux, arm_lx)
 
     let mac = emit_target_cpu_attrs(CcIdentity { version: "clang", target: "arm64-apple-darwin", flags: cc_identity_flags(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin", "", blood.drive_core.LtoMode.Thin) })
     assert mac.cpu == "apple-m1" && mac.features == ""
@@ -4476,7 +4479,7 @@ test "cross-arch BLOOD_CPU honors target-arch overrides, isolates cache keys, en
         // Short target spellings resolve architecture consistently in emit_cc_cpu_flag_for.
         assert emit_cc_cpu_flag_for("android-arm64", "cortex-a76") == Option.Some { value: "-mcpu=cortex-a76" }
         assert emit_cc_cpu_flag_for("android-arm64", "-march=armv8.2-a+dotprod+fp16") == Option.Some { value: "-march=armv8.2-a+dotprod+fp16" }
-        assert emit_cc_cpu_flag_for("linux-arm64", "") == Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
+        assert emit_cc_cpu_flag_for("linux-arm64", "") is Option.None
         assert emit_cc_cpu_flag_for("linux-x64", "x86-64-v4") == Option.Some { value: "-march=x86-64-v4" }
 
         if std.os.target_os() > 1u8 { return }
@@ -6506,12 +6509,12 @@ test "emit_drop_shared_obj_digests keeps only unshared owned objects with matchi
     }
 }
 
-test "emit_cc_cpu_flag_for keeps android-arm64 on baseline ARMv8-A" {
+test "emit_cc_cpu_flag_for keeps Linux and Android arm64 on baseline ARMv8-A" {
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android28", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android28", "") is Option.None
     assert emit_cc_cpu_flag_for("android-arm64", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android21", "") is Option.None
-    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "") is Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
+    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "") is Option.None
 }
 
 test "Android sysroot flag helper avoids duplicates, stays target-bound, and forwards to NativePlan" {
