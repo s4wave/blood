@@ -1,0 +1,47 @@
+/// baseline runs the code that newer Arm CPUs have instructions for: dot products, atomics and
+/// cryptography. fork.yml runs it on emulated Cortex-A53 and Cortex-A72 CPUs, the ones in a
+/// Raspberry Pi 3, 4 and Zero 2 W, where an instruction they lack stops it.
+namespace baseline
+
+const TASKS: u64 = 8
+const ROUNDS: u64 = 10_000
+
+/// check prints what failed and exits, in a release build too.
+fn check(ok: bool, what: str) needs { std.sys.Stdio } {
+    if !ok { std.sys.Stdio.eprintln("failed: $what") }
+    assert ok
+}
+
+/// count has several tasks add to one atomic, and returns the sum.
+fn count() -> u64 needs { std.tasks.Tasks } {
+    let sum = std.sync.Atomic.new<u64>(0)
+    scope {
+        let kids: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..TASKS {
+            kids.push_linear(fork { for _ in 0..ROUNDS { let _ = sum.fetch_add(1, .AcqRel) } })
+        }
+        Vec.drain_with(move kids) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    sum.load(.Acquire)
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let ones = std.simd.u8x16.splat(255)
+    check(std.simd.u8x16.udot(std.simd.u32x4.splat(7), ones, ones).to_array() == [260107u32, 260107, 260107, 260107], "udot")
+
+    let sum = provide { std.tasks.Tasks = std.tasks.PoolTasks } { count() }
+    check(sum == TASKS * ROUNDS, "atomics")
+
+    check(std.hash.crc32(b"123456789") == 0xcbf43926, "crc32")
+    check(std.crypto.sha256(b"abc")[0..4] == [0xbau8, 0x78, 0x16, 0xbf], "sha256")
+    check(std.crypto.sha1(b"abc")[0..4] == [0xa9u8, 0x99, 0x3e, 0x36], "sha1")
+    check(std.crypto.sha512(b"abc")[0..4] == [0xddu8, 0xaf, 0x35, 0xa1], "sha512")
+
+    let key: [u8; 16] = [0; 16]
+    let nonce: [u8; 12] = [0; 12]
+    let sealed = std.bytes.Bytes.new()
+    let done = try std.crypto.aes_gcm_seal(key, nonce, b"", key, mut sealed)
+    check(done is .Ok(_) && sealed.view_of()[0..4] == [0x03u8, 0x88, 0xda, 0xce], "aes-gcm")
+
+    std.sys.Stdio.eprintln("the baseline works")
+}

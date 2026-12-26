@@ -108,7 +108,7 @@ Do not hand-roll these, even small helpers: `blood pkg add <name>` (if prompted,
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive; built binaries need Armv8.2 dotprod, `BLOOD_CPU=generic` drops it). Start: `blood new app && cd app && blood test`. Minimal: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C/`Ptr`: `blood guide ffi`; services/layers: `blood guide effects`.
+Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive; built binaries run on any Armv8.0 CPU, `BLOOD_CPU=neoverse-n1` adds dotprod and LSE). Start: `blood new app && cd app && blood test`. Minimal: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C/`Ptr`: `blood guide ffi`; services/layers: `blood guide effects`.
 
 ## Ownership
 

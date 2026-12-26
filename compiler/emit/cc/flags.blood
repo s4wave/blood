@@ -27,9 +27,9 @@ priv fn emit_cc_profile_identity(cc: CcIdentity) -> CcIdentity {
 /// `"none"` omits, a leading `"-"` passes verbatim, else `-march=` on x86_64, `-mcpu=` on
 /// arm64, or `-m<feature>` on WebAssembly), otherwise `-march=x86-64-v3` on every x86-64
 /// target (Linux, Windows and macOS, the one AVX2 baseline the three share),
-/// `-march=armv8.2-a+dotprod+lse` on Linux arm64 (dot-product and LSE atomics are the one
-/// post-8.0 step the distribution kernels already assume, and `std.simd`'s dot products lower
-/// to `udot`/`sdot` there), `-march=armv8-a+lse+crypto` on Windows 11 arm64,
+/// none on Linux and Android arm64 (Clang's ARMv8.0-A baseline, which the Cortex-A53 and
+/// Cortex-A72 of a Raspberry Pi 3, 4 and Zero 2 W need: they lack dot product, LSE atomics and
+/// the crypto extension), `-march=armv8-a+lse+crypto` on Windows 11 arm64,
 /// `-mcpu=apple-m1` on macOS arm64, and `-msimd128` on wasm32, where 128-bit vectors are one
 /// target feature and nothing is baseline before it.
 priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
@@ -49,16 +49,6 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
     }
     if is_wasm { return Option<str>.Some { value: "-msimd128" } }
     if is_x86_64 && (std.text.contains(t, "linux") || std.text.contains(t, "windows") || std.text.contains(t, "apple")) { return Option<str>.Some { value: "-march=x86-64-v3" } }
-    if is_arm64 {
-        // Select the Linux arm64 baseline by parsed OS so Android triples stay on ARMv8.0-A
-        // (matching `arm64-v8a` and avoiding unconditional dotprod/LSE codegen).
-        if cc_parsed_target(t) is Option.Some { value: pt } {
-            if pt.os() is compiler.TargetOsKind.Linux { return Option<str>.Some { value: "-march=armv8.2-a+dotprod+lse" } }
-            if pt.os() is compiler.TargetOsKind.Android { return Option<str>.None }
-        } else if std.text.contains(t, "linux") && !std.text.contains(t, "android") {
-            return Option<str>.Some { value: "-march=armv8.2-a+dotprod+lse" }
-        }
-    }
     if is_arm64 && std.text.contains(t, "windows") { return Option<str>.Some { value: "-march=armv8-a+lse+crypto" } }
     if is_arm64 {
         if cc_parsed_target(t) is Option.Some { value: pt } && blood.drive_core.link_apple_os(pt) is Option.Some { value: os } {

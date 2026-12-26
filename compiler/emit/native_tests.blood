@@ -762,11 +762,12 @@ test "NativePlan.for_spec forwards -march= / -mcpu= to c_sources argv and omits 
         let disk = blood.drive_core.mem_files()
         blood.drive_core.disk_replace(mut disk, "src/aes_gcm.c", src)?
         let tls_spec = NativeLinkSpec { c_sources: ["src/aes_gcm.c"], c_flags: ["-O3"] }
-        let cc_arm_rel = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let arm_cpu = "-march=armv8.2-a+dotprod+lse"
+        let cc_arm_rel = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", arm_cpu, blood.drive_core.LtoMode.Thin) }
         let cc_arm_gen = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "generic", blood.drive_core.LtoMode.Thin) }
         let cc_arm_none = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "none", blood.drive_core.LtoMode.Thin) }
-        let cc_arm_dev = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Dev, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
-        let cc_arm_tst = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Test, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let cc_arm_dev = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Dev, "aarch64-unknown-linux-gnu", arm_cpu, blood.drive_core.LtoMode.Thin) }
+        let cc_arm_tst = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Test, "aarch64-unknown-linux-gnu", arm_cpu, blood.drive_core.LtoMode.Thin) }
         let p_rel = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_rel.clone(), "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release)
         let p_gen = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_gen.clone(), "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release)
         let p_none = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_none, "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release)
