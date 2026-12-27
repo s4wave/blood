@@ -2024,7 +2024,7 @@ test "only a release program that can make a task stack reads its thread-locals 
     let sys = compiler.target_from_triple(triple) ?? .X86_64Linux
     let cc = CcIdentity { version: "0", target: triple.clone(), flags: [] }
     let emitter = bo_emitter(1, "")?
-    let unknown = EmitFlags { arena: ArenaUse.Absent, process: blood.link.ProcessUse.Absent, step_cone: Set.new(), arena_cone: Set.new(), frame_cone: Set.new() }
+    let unknown = EmitFlags { arena: ArenaUse.Absent, process: blood.link.ProcessUse.Absent, step_cone: Set.new(), step_impure: Set.new(), arena_cone: Set.new(), frame_cone: Set.new() }
     let cases: [(blood.drive_core.EmitPurpose, EmitFlags, bool); 4] = [
         (.Release, EmitFlags { starts_tasks: true, ..unknown.clone() }, true),
         (.Release, EmitFlags { starts_tasks: false, ..unknown.clone() }, false),
