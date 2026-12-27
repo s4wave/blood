@@ -12,8 +12,7 @@ priv struct LspMember {
 /// the printer cannot resolve a slot in a partially checked declaration.
 priv fn lsp_service_members(mut read: K2Read, i: u64) -> Vec<LspMember> needs { std.sys.Fs } {
     if !read.defs[i].loaded || !(read.defs[i].def.kind is .Service) { return [] }
-    let names = k2_op_names(read.defs[i].def)
-    let signatures: Vec<str> = match k2_show_op_sigs(mut read, i, names, .Compact) {
+    let signatures: Vec<str> = match k2_show_op_sigs(mut read, i, .Compact) {
         .Ok { lines } => lines
         _ => []
     }

@@ -11,19 +11,20 @@ namespace std.rt;
 pub const TASK_CTX_SP: u64 = 0u64
 pub const TASK_CTX_WORKER_SP: u64 = 8u64
 pub const TASK_CTX_SAVED: u64 = 16u64
-pub const TASK_CTX_BYTES: u64 = 320u64
+pub const TASK_CTX_BYTES: u64 = 336u64
 /// Where the scheduler block keeps the hook that `blood_rt_task_call` runs.
 pub const TASK_SCHED_HOOK: u64 = 8u64
 
-/// The running stackful task's record address (word 45 of [[RtTls]]), `0` on a worker's own stack
-/// and on every other thread.
-pub const TLS_TASK: u64 = 360u64
-/// This thread's stackful-task worker block (word 46), `0` on every other thread.
-pub const TLS_TASK_WORKER: u64 = 368u64
-/// How many C callbacks into Blood are open on this thread (word 47). The C frames below them belong to
+/// The running stackful task's record address (word 61 of [[RtTls]]), `0` on a worker's own stack
+/// and on every other thread. These three are the last words, as `std/rt/mem.blood` hands them out from
+/// the first.
+pub const TLS_TASK: u64 = 488u64
+/// This thread's stackful-task worker block (word 62), `0` on every other thread.
+pub const TLS_TASK_WORKER: u64 = 496u64
+/// How many C callbacks into Blood are open on this thread (word 63). The C frames below them belong to
 /// the thread, so a task inside one never leaves it ([[task_pinned]]). A page counts its exports the same
 /// way, and there the one a task was opened for does not count, as nothing lies below it.
-pub const TLS_TASK_PIN: u64 = 376u64
+pub const TLS_TASK_PIN: u64 = 504u64
 
 /// The [[RtTls]] words that describe what a task is doing rather than its thread: cancellation,
 /// scopes, traps, masks and held locks. They leave with a parked task and return with it. Allocator
@@ -50,32 +51,32 @@ pub const TASK_CTX_FIBER: u64 = 296u64
 pub const TASK_CTX_WORKER_FIBER: u64 = 304u64
 
 /// The scheduler's words, after the switch context.
-priv const T_NEXT: u64 = 320u64
+priv const T_NEXT: u64 = 336u64
 /// What the task asked its worker to do when it left its stack: a `TASK_ACT_*`.
-pub const T_ACTION: u64 = 328u64
+pub const T_ACTION: u64 = 344u64
 /// The park in progress: its address, the value it expects there, and its deadline (`0` for none).
-priv const T_ADDR: u64 = 336u64
-priv const T_EXPECT: u64 = 344u64
-priv const T_DEADLINE: u64 = 352u64
+priv const T_ADDR: u64 = 352u64
+priv const T_EXPECT: u64 = 360u64
+priv const T_DEADLINE: u64 = 368u64
 /// The task's place in the timer heap plus one, `0` when it is in none, or [[TIMER_FIRING]].
-priv const T_TIMER: u64 = 360u64
+priv const T_TIMER: u64 = 376u64
 /// Neighbours among the tasks parked on the same address, and whether the task is parked at all
 /// (guarded by the bucket, as are the words from [[T_LOT_LAST]] on).
-priv const T_LOT_PREV: u64 = 368u64
-priv const T_LOT_NEXT: u64 = 376u64
-priv const T_LINKED: u64 = 384u64
+priv const T_LOT_PREV: u64 = 384u64
+priv const T_LOT_NEXT: u64 = 392u64
+priv const T_LINKED: u64 = 400u64
 /// The job: its scope's live word, its code, its packet and the packet's size.
-priv const T_LIVE: u64 = 392u64
-priv const T_CODE: u64 = 400u64
-priv const T_ENV: u64 = 408u64
-priv const T_PAY: u64 = 416u64
+priv const T_LIVE: u64 = 408u64
+priv const T_CODE: u64 = 416u64
+priv const T_ENV: u64 = 424u64
+priv const T_PAY: u64 = 432u64
 /// Only the first task parked on an address keeps these: the last one there, and the first ones of the
 /// neighbouring addresses in the bucket.
-priv const T_LOT_LAST: u64 = 424u64
-priv const T_LOT_UP: u64 = 432u64
-priv const T_LOT_DOWN: u64 = 440u64
+priv const T_LOT_LAST: u64 = 440u64
+priv const T_LOT_UP: u64 = 448u64
+priv const T_LOT_DOWN: u64 = 456u64
 /// A packet of at most [[JOB_INLINE]] bytes, copied here.
-priv const T_PACKET: u64 = 448u64
+priv const T_PACKET: u64 = 464u64
 priv const TASK_REC_BYTES: u64 = 512u64
 
 priv const TASK_ACT_YIELD: u64 = 0u64

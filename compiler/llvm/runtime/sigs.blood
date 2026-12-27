@@ -2,6 +2,7 @@ namespace compiler;
 
 @derive(Copy)
 pub enum RtStorage { Global, Tls, Constant, String }
+
 /// Whether an image at `mode` is a closed executable.
 pub fn rt_mode_is_program(mode: RtMode) -> bool { mode is .Program || mode is .Stackless }
 

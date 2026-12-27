@@ -39,7 +39,8 @@ priv fn lsp_hint_type(
                 } else if slot.slots.len() > 1 {
                     let key = blood.drive_core.slot_key(slot) ?? return .None
                     if !tried.contains(key) {
-                        query_record_deep_slot(mut cs, mut cache, own, slot, mut tried, mut deep)
+                        let empty_extra: Vec<(u16, blood_core.DefId)> = []
+                        query_record_deep_slot(mut cs, mut cache, own, empty_extra.view_of(), slot, mut tried, mut deep)
                         let full = deep.get_cloned(key) ?? return .None
                         deep.insert(key, lsp_hint_type_name(full, d.name.ns))
                     }

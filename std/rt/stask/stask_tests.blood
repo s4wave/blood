@@ -10,8 +10,10 @@ test "a stackful task's thread-local list names every hot-lease word" {
     assert lease && abi
     assert TASK_CTX_SELF == TASK_CTX_SAVED + (TASK_TLS_WORDS.len() - 1u64) * 8u64
     assert TASK_TLS_WORDS[TASK_TLS_WORDS.len() - 1u64] == TLS_TASK
-    // Ten more thread-locals follow the words.
+    // Ten more thread-locals follow the words. A WebAssembly library has five after those.
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 10u64) * 8u64 <= TASK_CTX_FIBER
+    assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 15u64) * 8u64 <= TASK_CTX_BYTES
+    assert TASK_CTX_BYTES <= T_NEXT && T_PACKET + JOB_INLINE <= TASK_REC_BYTES
 }
 
 /// Checks one bucket's links against `order`, the parked tasks from first to last on every address.
