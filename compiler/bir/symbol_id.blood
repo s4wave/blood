@@ -453,7 +453,7 @@ priv const STEP_UNCOUNTED_SYMS: [SymbolHash; 65] = [
     symbol_hash(public_symbol("std.rt.wait_line_fire_chain_uc")),
     symbol_hash(public_symbol("std.rt.wait_line_drain_and_fire_uc")),
     symbol_hash(public_symbol("std.rt.wait_flag_notify_commit_uc")),
-    /// The wake those commits issue. The stackful scheduler it may call suspends the step count itself.
+    // The wake those commits issue. The stackful scheduler it may call suspends the step count itself.
     symbol_hash(public_symbol("std.rt.wake_u32_uc")),
     TASKS_HOOKED_UC_SYM,
 ]

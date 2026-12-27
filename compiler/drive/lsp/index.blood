@@ -120,10 +120,9 @@ priv fn lsp_structural_head_of_key(k: blood.ingest.ImplTypeKey) -> Option<blood.
 
 /// A warm checkout may contain only user declarations. The sealed summary
 /// still provides public completion names without loading every std definition.
-priv fn lsp_std_catalog(mut be: LspBackend, library: StdOverlay, upstream_pkgs: Set<str>) {
-    let raw = library.pack([], [])
-    if (try blood_core.unpacked<CheckoutCatalog>(raw)).ok() is .Some(catalog) {
-        lsp_std_members(mut be.std_members, catalog.declarations, upstream_pkgs)
+priv fn lsp_std_catalog(mut be: LspBackend, library: StdOverlay, upstream_pkgs: Set<str>) needs { std.sys.Fs } {
+    if library.merge_decls([]) is .Some(decls) {
+        lsp_std_members(mut be.std_members, decls, upstream_pkgs)
     }
 }
 
@@ -177,8 +176,14 @@ priv fn lsp_ensure_std_cache(mut be: LspBackend, upstream_pkgs: Set<str>) -> boo
     {
         // The overlay may have parsed this table without listing its public names.
         if be.std_members.is_empty() {
+            let bundle = std_bundle(be.std_lib.dir, be.std_lib.key)
             let summary = sc.memo.table.summary.clone()
-            lsp_std_catalog(mut be, StdOverlay { catalog: .Some(move summary) }, upstream_pkgs)
+            let inline_catalog = std.mem.replace(mut summary.inline_catalog, [])
+            let catalog_source = match sc.memo.catalog_source {
+                .Empty => open_std_catalog_source(bundle, summary, move inline_catalog, .Lazy) ?? .Empty
+                _ => sc.memo.catalog_source.clone()
+            }
+            lsp_std_catalog(mut be, StdOverlay { catalog: .Some(move summary), catalog_source: move catalog_source }, upstream_pkgs)
         }
         if be.std_cache is .Some(held) && held.nav is .Some { return true }
         let .Some(sc) = std.mem.take(mut be.std_cache) else { return false }
@@ -191,14 +196,22 @@ priv fn lsp_ensure_std_cache(mut be: LspBackend, upstream_pkgs: Set<str>) -> boo
     let tables = read_std_tables(bundle, false) ?? return false
     if tables.catalog != be.std_lib.catalog { return false }
     let parsed = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return false
+    let catalog_source = if be.std_members.is_empty() {
+        let summary = parsed.summary.clone()
+        let inline_catalog = std.mem.replace(mut summary.inline_catalog, [])
+        open_std_catalog_source(bundle, summary, move inline_catalog, .Lazy) ?? .Empty
+    } else {
+        StdCatalogSource.Empty
+    }
     if be.std_members.is_empty() {
         let summary = parsed.summary.clone()
-        lsp_std_catalog(mut be, StdOverlay { catalog: .Some(move summary) }, upstream_pkgs)
+        lsp_std_catalog(mut be, StdOverlay { catalog: .Some(move summary), catalog_source: catalog_source.clone() }, upstream_pkgs)
     }
     let nav = lsp_build_std_nav(parsed) ?? return false
     let memo = StdNamesMemo {
         key: be.std_lib.key, catalog: be.std_lib.catalog,
         sources: blood_core.ContentDigest.zero(), table: move parsed,
+        catalog_source: move catalog_source,
     }
     be.std_cache = .Some(LspStdCache { memo: move memo, nav: .Some(move nav) })
     true

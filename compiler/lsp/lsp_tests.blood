@@ -65,6 +65,9 @@ priv fn null_reply(move action: LspAction) -> LspReply {
             active_uris: .None,
         },
         .Hover { id, token, .. } => .Hover { id, result: .None, token },
+        .Completion { id, token, .. } => .Completion { id, result: [], token },
+        .InlayHints { id, token, .. } => .InlayHints { id, result: [], token },
+        .References { id, token, .. } => .References { id, result: [], token },
         .Definition { id, token, .. } => .Definition { id, result: .None, token },
         .DocumentSymbols { id, token, .. } => .DocumentSymbols { id, result: [], token },
         .WorkspaceSymbols { id, token, .. } => .WorkspaceSymbols { id, result: [], token },
@@ -353,7 +356,7 @@ test "lsp protocol: RpcId and response envelopes distinguish absent, null, int, 
 
 test "lsp server: formatting returns the edits of blood fmt, and none for a buffer that does not parse" {
     let s = Server.new("0")
-    let _ = s.step("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}")
+    let _ = s.step_batch(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"])
     let _ = server_apply(mut s, LspReply.None)
     let ask = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\"},\"options\":{\"tabSize\":8,\"insertSpaces\":false}}}"
     let texts = [
@@ -1922,12 +1925,12 @@ test "completion and references track request tokens and UTF-16 offsets" {
     assert init[0].contains("completionProvider") && init[0].contains("referencesProvider")
     let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
     let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","languageId":"blood","version":1,"text":"🌱x"}}}"#)
-    let start = s.step(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":2},"context":{"triggerKind":1}}}"#)
+    let start = s.step_batch([r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":2},"context":{"triggerKind":1}}}"#])
     let .Action { action: .Completion { id, byte_offset, token, .. } } = start[0] else { assert false; return }
     assert byte_offset == 4
-    let _ = s.step(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#)
+    let _ = s.step_batch([r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#])
     assert server_apply(mut s, .Completion { id: id.clone(), result: [], token }).is_empty()
-    let refs = s.step(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3},"context":{"includeDeclaration":true}}}"#)
+    let refs = s.step_batch([r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3},"context":{"includeDeclaration":true}}}"#])
     assert refs[0] is .Action { action: .References { byte_offset: 5, include_declaration: true, .. } }
     let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3}}}"#)
     assert invalid[0].contains("-32602")
@@ -1941,10 +1944,10 @@ test "inlay hints use versioned ranges and reject cancelled replies" {
     let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
     let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","languageId":"blood","version":7,"text":"let a = 1"}}}"#)
     let req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a"},"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":8}}}}"#
-    let events = s.step(req)
+    let events = s.step_batch([req])
     let .Action { action: .InlayHints { id, uri, version, range, token } } = events[0] else { assert false; return }
     assert version == 7 && uri == "file:///a" && range == lsp_test_range(0, 2, 0, 8)
-    let _ = s.step(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#)
+    let _ = s.step_batch([r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#])
     assert server_apply(mut s, .InlayHints { id: id.clone(), result: [], token }).is_empty()
     let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a"}}}"#)
     assert invalid[0].contains("-32602")

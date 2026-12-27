@@ -583,6 +583,10 @@ test "freestanding wasm32 runtime satisfies every RT_SIGS row and rejects invali
             assert !line.ends_with("align 8")
         }
     }
+    // Tasks take turns on one thread, so what open `@budget` frames hold back changes places with the rest.
+    for off in [std.rt.TLS_STEPS_RESERVE, std.rt.TLS_CONTRACT_STEPS] {
+        assert host_ir.contains("= getelementptr inbounds i8, ptr %tls, i64 $off\n")
+    }
     for sig in RT_SIGS {
         let found = for line in std.text.lines(host_ir) {
             let matches = match sig.shape {

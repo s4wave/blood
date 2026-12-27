@@ -347,7 +347,7 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
         }
         let uri = move params.text_document.uri
         let version = s.docs.version(uri) ?? return send_event(encode_rpc_response(rpc_ok(id, "[]")))
-        let token = record_in_flight(mut s, id, PendingRequestKind.InlayHints)
+        let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .InlayHints)
         return action_event(LspAction.InlayHints { id, uri, version, range: params.range, token })
     }
     if method == "textDocument/completion" {
@@ -361,7 +361,7 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
             .None => send_event(encode_rpc_response(rpc_ok(id, "[]"))),
             .Some(doc) => {
                 let off: u64 = doc.index.position_to_offset(doc.text, params.position, enc)
-                let token: u64 = record_in_flight(mut s, id, PendingRequestKind.Completion)
+                let token: u64 = record_in_flight(mut s.in_flight, mut s.next_token, id, .Completion)
                 action_event(LspAction.Completion { id, doc, byte_offset: off, token })
             },
         }
@@ -377,7 +377,7 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
             .None => send_event(encode_rpc_response(rpc_ok(id, "[]"))),
             .Some(doc) => {
                 let off: u64 = doc.index.position_to_offset(doc.text, params.position, enc)
-                let token: u64 = record_in_flight(mut s, id, PendingRequestKind.References)
+                let token: u64 = record_in_flight(mut s.in_flight, mut s.next_token, id, .References)
                 action_event(LspAction.References { id, doc, byte_offset: off, include_declaration: params.context.include_declaration, token })
             },
         }
@@ -911,15 +911,21 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
             }
         },
         LspReply.InlayHints { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .InlayHints, token) { return [] }
+            if !take_matching_in_flight(mut s.in_flight, id, .InlayHints, token) {
+                return []
+            }
             [encode_rpc_response(rpc_ok(id, std.json.encode<Vec<InlayHint>>(result)))]
         },
         LspReply.Completion { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .Completion, token) { return [] }
+            if !take_matching_in_flight(mut s.in_flight, id, .Completion, token) {
+                return []
+            }
             [encode_rpc_response(rpc_ok(id, std.json.encode<Vec<CompletionItem>>(result)))]
         },
         LspReply.References { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .References, token) { return [] }
+            if !take_matching_in_flight(mut s.in_flight, id, .References, token) {
+                return []
+            }
             [encode_rpc_response(rpc_ok(id, std.json.encode<Vec<Location>>(result)))]
         },
         LspReply.DocumentSymbols { id, result, token } => {

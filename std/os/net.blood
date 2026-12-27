@@ -476,6 +476,7 @@ priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns:
     // `poll(2)` immediately (1 s backstop) instead of waiting a 20..250 ms slice. Already-cancelled
     // scopes, `@export` frames, and wake-channel open failures fall through to `net_wait_slice_ns`.
     if began_ns is .Some(_)
+        && !std.rt.task_polls_here()
         && std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_LIVE
         && std.rt.cancel_poll_trackable()
     {

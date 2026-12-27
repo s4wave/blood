@@ -683,6 +683,11 @@ test "RtTls is 512 bytes aligned 16 with distinct 8-byte-aligned slots and reser
     }
     assert TLS_STEPS_RESERVE == 352
     assert TLS_CONTRACT_STEPS == 360
+    // Stackful tasks count down from the last word (`std/rt/stask/ctx.blood`).
+    for off in [TLS_TASK_PIN, TLS_TASK_WORKER, TLS_TASK] {
+        assert off + 8 <= TLS_BYTES
+        occupied.push(off)
+    }
     for i in 0u64..occupied.len() {
         for j in (i + 1u64)..occupied.len() {
             assert occupied[i] != occupied[j]
