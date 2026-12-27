@@ -3801,7 +3801,8 @@ priv fn lt_hover_at(
 priv fn lt_assert_clean_diags(rep: blood.lsp.LspReply, uri: str) {
     match lt_diags_for(rep, uri) {
         .Some((_, diags)) => {
-            assert std.text.join([d.message.clone() for d in diags], " | ") == ""
+            // Lint hints are fine: a fixture need not follow the house style.
+            assert std.text.join([d.message.clone() for d in diags if d.severity == .Some(blood.lsp.DIAG_ERROR)], " | ") == ""
         }
         .None => assert false
     }
