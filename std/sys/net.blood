@@ -386,10 +386,17 @@ priv fn posix_join_multicast_v4(raw: i32, mreq: NetIpMreq) fails { std.os.Errno 
 
 /// Whether anyone but this thread minds that it waits: the `PoolTasks` pool is mapped and running, so
 /// it can hand the runnable token on, or the wait [[std.net_wait_is_sliced]].
-/// Reads the pool page directly so VM and WASM (`ROOT_POOL_PAGE == 0`) never map one.
+/// Reads the pool page directly so VM and WASM (`ROOT_POOL_PAGE == 0`) never map one. A stackful task
+/// always minds, also without a pool: a wait in the kernel would hold its worker's other tasks.
+@inline
 priv fn net_wait_is_watched() -> bool {
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), .Acquire)
-    if page != 0 && std.rt.atomic_load_at<u32>(page + std.rt.POOL_STATE_OFF, .Acquire) == std.rt.POOL_RUNNING { return true }
+    if page == 0 {
+        return std.rt.task_polls_here() || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
+    }
+    if std.rt.atomic_load_at<u32>(page + std.rt.POOL_STATE_OFF, .Acquire) == std.rt.POOL_RUNNING {
+        return true
+    }
     net_wait_is_sliced()
 }
 
@@ -507,16 +514,19 @@ priv fn net_turn_word(raw: i32) -> u64 {
 /// gives up, so it never keeps a wake meant for the next one. The turn of a task that crashed is free.
 /// It parks on the counter behind the word: a cancel adds one to what its waiter is parked on, which must
 /// not be the word itself. `TaskTurn.tla` beside `std/rt/stask/poll.blood` checks this.
-/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with [[net_turn_give]].
-priv fn net_turn_take(word: u64, end_ns: Option<u64>, began_ns: u64) fails { std.os.Errno } {
-    let (_, won) = std.rt.atomic_cas_at<u32>(word, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, .Acquire, .Relaxed)
-    if won { return }
+/// Callers hold an active `std.rt.enter_blocking` bracket, and pass the turn on with [[net_turn_give]]
+/// using the returned unwind token.
+priv fn net_turn_take(
+    word: u64, end_ns: Option<u64>, began_ns: u64, node_a: u64, depth: u64,
+) -> u64 fails { std.os.Errno } {
+    let (won, tok) = std.rt.mutex_raw_try_lock_linked(word, node_a, depth)
+    if won { return tok }
     let count = word + NET_TURN_COUNT
     loop {
         // Read before the swap, which has whoever gives the turn back move it.
         let seen = std.rt.atomic_load_at<u32>(count, .SeqCst)
-        let was = std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_LOCKED_CONTENDED, .SeqCst)
-        if was == std.sync.MUTEX_UNLOCKED || was == std.sync.MUTEX_POISONED { break }
+        let (swon, stok) = std.rt.mutex_raw_swap_lock_linked(word, node_a, depth)
+        if swon { return stok }
         let slice_ns = net_wait_slice_ns(began_ns, 0)?
         // A stackful task keeps no thread of the pool, which then needs no hint from it.
         let pool_ns = if std.rt.task_polls_here() { 0 } else { std.rt.pool_host_wait_slice_ns() }
@@ -531,8 +541,9 @@ priv fn net_turn_take(word: u64, end_ns: Option<u64>, began_ns: u64) fails { std
     }
 }
 
-/// Ends the turn that [[net_turn_take]] took on `word`, and wakes one who waits for it.
-priv fn net_turn_give(word: u64) {
+/// Unlinks `tok`, ends the turn that [[net_turn_take]] took on `word`, and wakes one who waits for it.
+priv fn net_turn_give(word: u64, tok: u64) {
+    std.rt.mutex_unwind_leave(tok)
     if std.rt.atomic_swap_at<u32>(word, std.sync.MUTEX_UNLOCKED, .SeqCst) != std.sync.MUTEX_LOCKED_CONTENDED { return }
     let count = word + NET_TURN_COUNT
     let _ = std.rt.atomic_fetch_add_at<u32>(count, 1, .SeqCst)
@@ -562,10 +573,12 @@ priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, 
             let end_ns = net_accept_end_ns(raw, std.os.target())?
             let word = net_turn_word(raw)
             if word == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
-            net_turn_take(word, end_ns, began_ns)?
-            defer net_turn_give(word)
-            return std.rt.mutex_unwind_raw(word, word + NET_TURN_COUNT) {
-                if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? { fail std.os.Errno { code: std.os.EAGAIN } }
+            return std.rt.mutex_unwind_slot(word + NET_TURN_COUNT) { node_a, depth =>
+                let utok = net_turn_take(word, end_ns, began_ns, node_a, depth)?
+                defer net_turn_give(word, utok)
+                if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? {
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
                 take()?
             }
         }
@@ -771,17 +784,24 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 {
             try {
                 provide { std.os.Libc } {
-                    let total = bytes.len()
-                    let at: u64 = 0
-                    let began_ns: u64 = 0
-                    while at < total {
-                        let n = net_try_then_wait(fd, std.os.POLLOUT, began_ns) { flags => try send_with_flags(fd, bytes[at..std.os.io_end(at, total)], std.os.MSG_NOSIGNAL | flags) }?
-                        if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
-                        at += n
-                        if began_ns == 0 && at < total { began_ns = std.rt.monotonic_ns() }
+                    if net_wait_is_watched() {
+                        let total = bytes.len()
+                        let at: u64 = 0
+                        let began_ns: u64 = 0
+                        while at < total {
+                            let chunk = bytes[at..std.os.io_end(at, total)]
+                            let n = net_try_then_wait(fd, std.os.POLLOUT, began_ns) { flags =>
+                                try send_with_flags(fd, chunk, std.os.MSG_NOSIGNAL | flags)
+                            }?
+                            if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+                            at += n
+                            if began_ns == 0 && at < total { began_ns = std.rt.monotonic_ns() }
+                        }
+                    } else {
+                        std.os.send_all(fd, bytes)?
                     }
                 }
             } catch {
@@ -820,11 +840,17 @@ pub layer std.sys.Net.Live: std.sys.Net {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         } else if from == end {
             0
-        } else if (std.os.target() is .Linux | .MacOs) && net_wait_is_watched() {
+        } else if std.os.target() is .Linux | .MacOs {
             try {
                 provide { std.os.Libc } {
                     let slice = tx.view_of()[from..end];
-                    net_try_then_wait(fd, std.os.POLLOUT, 0) { flags => try send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | flags) }?
+                    if net_wait_is_watched() {
+                        net_try_then_wait(fd, std.os.POLLOUT, 0) { flags =>
+                            try send_with_flags(fd, slice, std.os.MSG_NOSIGNAL | flags)
+                        }?
+                    } else {
+                        std.os.send(fd, slice)?
+                    }
                 }
             } catch {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -905,22 +931,43 @@ pub layer std.sys.Net.Live: std.sys.Net {
         std.Option.Some { value: std.sys.NativeSocketFd.from_host(fd) }
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 {
             try {
                 provide { std.os.Libc } {
-                    match (try net_try_then_wait(fd, std.os.POLLIN, 0) { flags => try net_recv_upto_flags(fd, mut into, max_bytes, flags) }) {
-                        .Ok(n) => n,
-                        .Err(e) if e.code == std.os.ENOTSOCK => {
-                            let raw = fd.borrow().raw_fd()
-                            let (blk, bstate, fl) = net_enter_blocking_fd_state(raw)
-                            let tok = net_token_or_none(blk)
-                            defer std.rt.exit_blocking(tok)
-                            if blk is .Some(_) && (bstate is .Blocking) && (fl & 3i32) != std.os.O_WRONLY && net_wait_is_sliced() {
-                                let _ = net_poll_wait_sliced(raw, std.os.POLLIN, .None, .Some(std.rt.monotonic_ns()))?
-                            }
-                            into.read_from_fd_upto(fd, max_bytes)?
-                        },
-                        .Err(e) => fail e,
+                    if net_wait_is_watched() {
+                        match (try net_try_then_wait(fd, std.os.POLLIN, 0) { flags =>
+                            try net_recv_upto_flags(fd, mut into, max_bytes, flags)
+                        }) {
+                            .Ok(n) => n,
+                            .Err(e) if e.code == std.os.ENOTSOCK => {
+                                let raw = fd.borrow().raw_fd()
+                                let (blk, bstate, fl) = net_enter_blocking_fd_state(raw)
+                                let tok = net_token_or_none(blk)
+                                defer std.rt.exit_blocking(tok)
+                                if blk is .Some(_)
+                                    && (bstate is .Blocking)
+                                    && (fl & 3i32) != std.os.O_WRONLY
+                                    && net_wait_is_sliced()
+                                {
+                                    let _ = net_poll_wait_sliced(
+                                        raw,
+                                        std.os.POLLIN,
+                                        .None,
+                                        .Some(std.rt.monotonic_ns()),
+                                    )?
+                                }
+                                into.read_from_fd_upto(fd, max_bytes)?
+                            },
+                            .Err(e) => fail e,
+                        }
+                    } else {
+                        match (try net_recv_upto_flags(fd, mut into, max_bytes, 0)) {
+                            .Ok(n) => n,
+                            .Err(e) if e.code == std.os.ENOTSOCK => {
+                                into.read_from_fd_upto(fd, max_bytes)?
+                            },
+                            .Err(e) => fail e,
+                        }
                     }
                 }
             } catch {
@@ -967,24 +1014,32 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len() <= std.os.IO_MAX && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && bytes.len() <= std.os.IO_MAX {
             try {
                 provide { std.os.Libc } {
-                    // On Linux, `sendto` on an unbound datagram socket returns EAGAIN on ephemeral-port
-                    // exhaustion while `poll` still reports writable; stop instead of spinning.
-                    let sent: Option<u64> = net_try_then_wait(fd, std.os.POLLOUT, 0) { flags =>
-                        match (try send_to_flags(fd, addr, bytes, flags)) {
-                            .Ok(n) => .Ok(.Some(n)),
-                            .Err(e) => if std.os.linux() && e.code == std.os.EAGAIN && (std.os.port_of(fd) ?? 0) == 0 {
-                                .Ok(.None)
-                            } else {
-                                .Err(e)
-                            },
+                    if net_wait_is_watched() {
+                        // On Linux, `sendto` on an unbound datagram socket returns EAGAIN on
+                        // ephemeral-port exhaustion while `poll` still reports writable; stop
+                        // instead of spinning.
+                        let sent: Option<u64> = net_try_then_wait(fd, std.os.POLLOUT, 0) { flags =>
+                            match (try send_to_flags(fd, addr, bytes, flags)) {
+                                .Ok(n) => .Ok(.Some(n)),
+                                .Err(e) => if std.os.linux()
+                                    && e.code == std.os.EAGAIN
+                                    && (std.os.port_of(fd) ?? 0) == 0
+                                {
+                                    .Ok(.None)
+                                } else {
+                                    .Err(e)
+                                },
+                            }
+                        }?
+                        match sent {
+                            .Some(n) => n,
+                            .None => fail std.os.Errno { code: std.os.EAGAIN },
                         }
-                    }?
-                    match sent {
-                        .Some(n) => n,
-                        .None => fail std.os.Errno { code: std.os.EAGAIN },
+                    } else {
+                        std.os.send_to(fd, addr, bytes)?
                     }
                 }
             } catch {
@@ -1006,10 +1061,16 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 && net_wait_is_watched() {
+        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 {
             try {
                 provide { std.os.Libc } {
-                    net_try_then_wait(fd, std.os.POLLIN, 0) { flags => try recv_from_into_flags(fd, mut into, max, flags) }?
+                    if net_wait_is_watched() {
+                        net_try_then_wait(fd, std.os.POLLIN, 0) { flags =>
+                            try recv_from_into_flags(fd, mut into, max, flags)
+                        }?
+                    } else {
+                        std.os.recv_from_into(fd, mut into, max)?
+                    }
                 }
             } catch {
                 std.os.Errno { code } => fail std.sys.io_of(code, ""),

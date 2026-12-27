@@ -173,6 +173,9 @@ pub fn push_task_switch_runtime(mut out: str, link: str, mode: RtMode, target: L
 /// Runtime globals a library module keeps besides [[TASK_TLS_SYMS]], each the head of a chain through
 /// the stack of whatever entered it.
 priv const TASK_HOST_SYMS: [str; 3] = ["@__blood_export_frame", "@__blood_ctx_restore_head", "@__blood_stack_cap_head"]
+/// The [[std.rt.RtTls]] words a library module keeps besides [[std.rt.TASK_TLS_WORDS]]: what open `@budget`
+/// frames hold back from `@__blood_steps_left`, which goes with the task too. A program never uses them.
+priv const TASK_HOST_WORDS: [u64; 2] = [std.rt.TLS_STEPS_RESERVE, std.rt.TLS_CONTRACT_STEPS]
 
 /// What [[std.rt.TLS_TASK_PIN]] holds once the export a page opened a task for has returned. The page
 /// learns of that a moment later, and an export it calls directly until then must not wait either.
@@ -211,6 +214,10 @@ pub fn push_task_host_runtime(mut out: str, link: str, tracked: bool) {
         for j in 0u64..TASK_HOST_SYMS.len() {
             out.push("  %h$j = call ptr @llvm.threadlocal.address.p0(ptr ${TASK_HOST_SYMS[j]})\n")
             push_task_exchange(mut out, "h", j, "ptr", "%h$j", off + j * 8u64)
+        }
+        for j in 0u64..TASK_HOST_WORDS.len() {
+            out.push("  %wb$j = getelementptr inbounds i8, ptr %tls, i64 ${TASK_HOST_WORDS[j]}\n")
+            push_task_exchange(mut out, "b", j, "i64", "%wb$j", off + (TASK_HOST_SYMS.len() + j) * 8u64)
         }
     }
     out.push("  ret void\n}\n\n")

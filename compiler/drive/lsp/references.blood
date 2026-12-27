@@ -58,7 +58,9 @@ priv fn lsp_occurrences(
 ) -> Vec<LspOccurrence> {
     let d = read.defs[i]
     let out: Vec<LspOccurrence> = []
-    if selection.len() == defs_last_segment(d.name.label).len() {
+    // A raw name has `r#` before it. Any other length is the span of an item whose name was not found.
+    let name_len = defs_last_segment(d.name.label).len()
+    if selection.len() == name_len || selection.len() == name_len + 2 {
         out.push(LspOccurrence { symbol: LspSymbol { row }, span: selection, declaration: true })
     }
     let src = k2_def_source(read, d)

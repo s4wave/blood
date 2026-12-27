@@ -29,7 +29,7 @@ changes that upstream has not merged yet.
 
 The install commands below install the upstream release, not this fork.
 
-Blood is a systems programming language. It compiles to native code and WebAssembly.
+Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
 - **Incremental checks.** `blood check` reuses earlier results, and `blood test` skips tests whose results can't have changed. In Blood's own 3.6 million lines, checking a one-line change to a compiler function took about 0.2 seconds.
 - **Easy to test.** Functions list the services they use, such as the file system or the clock, so tests can replace them. The compiler resolves service calls at compile time.
