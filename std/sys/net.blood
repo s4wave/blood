@@ -608,6 +608,21 @@ priv fn win_send_sliced_once(raw: i32, data: [u8], began_ns: u64) -> u64 fails {
     std.rt.win_net_send(raw, data[0u64..cap])?
 }
 
+/// Loops on readiness slices via [[win_net_wait_ready_sliced]] until ready, deadline expiry, a
+/// cancelled scope, or error, then submits at most [[WIN_SLICED_SEND_CAP]] bytes of `a` then `b`
+/// in one cancellable overlapped `WSASend` on socket `raw` for a call begun at `began_ns`.
+priv fn win_send_vectored2_sliced_once(
+    raw: i32,
+    a: [u8],
+    b: [u8],
+    began_ns: u64,
+) -> u64 fails { std.os.Errno } {
+    let a_cap = std.num.min<u64>(a.len(), WIN_SLICED_SEND_CAP)
+    let b_cap = std.num.min<u64>(b.len(), WIN_SLICED_SEND_CAP - a_cap)
+    win_net_wait_ready_sliced(raw, 3, began_ns)?
+    win_net_send_vectored2(raw, a[0..a_cap], b[0..b_cap], .Sliced { began_ns })?
+}
+
 /// POSIX `EAGAIN`/`EWOULDBLOCK` test for a socket syscall's errno.
 priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 
@@ -661,10 +676,17 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
 /// A call that waits for its peer stops when its task's scope is cancelled, and fails
 /// `Other { code: std.os.ECANCELED }`; in a `defer` it waits as long as it takes. What is ready is still
 /// delivered: a cancelled task can take a waiting message and fill free buffer space, so a `send` may have
-/// written part of its bytes. In a scope that is already cancelled a call still waits up to 20 ms before it
-/// fails. Waits are checked in growing slices (an eighth of the time waited, 20 to 250 ms), so a call that
-/// has waited 2 s or more may notice a cancel up to 250 ms late. The descriptor stays open and blocking,
-/// and a `connect_fd` leaves its handshake under way.
+/// written part of its bytes. In a live scope outside an `@export` frame, a waiting call arms a cached
+/// per-thread cancellation wake channel (like [[std.sys.Poll.Live]], with a 1 s defensive backstop) and
+/// fails promptly when its scope is cancelled; the channel closes on worker teardown, and on POSIX also
+/// on `main` return and exiting C-started threads. On Windows only runtime-managed worker threads (pool,
+/// blocking, and [[std.sys.Thread]]) cache a wake pair, keeping `closesocket` out of `FlsAlloc` exit
+/// callbacks. In a scope that is already cancelled a call still waits up to 20 ms before it fails. Inside
+/// an `@export` frame, on unmanaged Windows threads, when the heap-allocation budget is exhausted or no
+/// wake channel can be opened, or while a second POSIX `accept` waits for its turn on the same listener,
+/// waits are checked in growing slices (an eighth of the time waited, 20 to 250 ms), so a call that has
+/// waited 2 s or more may notice a cancel up to 250 ms late. The descriptor stays open and blocking, and
+/// a `connect_fd` leaves its handshake under way.
 ///
 /// A cancel does not end an `accept` whose connection went to another process, to a task outside any
 /// scope, or to one that uses another descriptor of the same listener; an `accept` on a descriptor above
@@ -900,7 +922,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             defer std.rt.exit_blocking(tok)
             try {
                 if blk is .Some(_) && (bstate is .Blocking) && std.os.target() is .Windows && net_wait_is_sliced() {
-                    win_send_sliced_once(raw, if a.len() > 0 { a } else { b }, std.rt.monotonic_ns())?
+                    win_send_vectored2_sliced_once(raw, a, b, std.rt.monotonic_ns())?
                 } else {
                     provide { std.os.Libc } { std.os.send_vectored2(fd.borrow(), a, b)? }
                 }
