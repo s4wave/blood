@@ -1,0 +1,62 @@
+[
+  {
+    "name": "collect without clearing rfreed",
+    "replace": [
+      [
+        "    /\\ bits' = bits \\ rfreed\n    /\\ remoteCount' = remoteCount - Cardinality(rfreed)\n    /\\ rfreed' = {}",
+        "    /\\ bits' = bits \\ rfreed\n    /\\ remoteCount' = remoteCount - Cardinality(rfreed)\n    /\\ UNCHANGED rfreed"
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "collect clears live allocated bits",
+    "replace": [
+      [
+        "    /\\ bits' = bits \\ rfreed",
+        "    /\\ bits' = {}"
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "release abandoned slab while remote free in flight",
+    "replace": [
+      [
+      "    /\\ IF remoteCount = Cardinality(bits)\n       THEN slabState' = \"Released\"",
+      "    /\\ IF bits = rfreed\n       THEN slabState' = \"Released\""
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "forget to decrement remoteCount on collect",
+    "replace": [
+      [
+        "    /\\ remoteCount' = remoteCount - Cardinality(rfreed)",
+        "    /\\ UNCHANGED remoteCount"
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "publish slab to shared ring below threshold",
+    "replace": [
+      [
+        "       ELSE IF remoteCount >= Threshold\n            THEN slabState' = \"Shared\"\n            ELSE slabState' = \"Abandoned\"",
+        "       ELSE slabState' = \"Shared\""
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "never release or share abandoned slab on remote free finish",
+    "replace": [
+      [
+        "          /\\ IF slabState = \"Abandoned\"\n             THEN IF nextCount = Cardinality(bits)\n                  THEN slabState' = \"Released\" /\\ owner' = \"none\"\n                  ELSE IF nextCount >= Threshold\n                       THEN slabState' = \"Shared\" /\\ owner' = \"none\"\n                       ELSE UNCHANGED <<slabState, owner>>\n             ELSE UNCHANGED <<slabState, owner>>",
+        "          /\\ UNCHANGED <<slabState, owner>>"
+      ]
+    ],
+    "expect": "deadlock"
+  }
+]

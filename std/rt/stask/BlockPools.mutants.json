@@ -1,0 +1,62 @@
+[
+  {
+    "name": "linger exits while call queued",
+    "replace": [
+      [
+        "    /\\ srvState[c] = \"Idle\"\n    /\\ QueuedIn(c) = {}\n    /\\ srvCall[c] = 0",
+        "    /\\ srvState[c] = \"Idle\"\n    /\\ srvCall[c] = 0"
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "caller leaves stack call while running",
+    "replace": [
+      [
+        "    /\\ callKind[k] = \"Heap\"\n    /\\ callState[k] = \"Running\"",
+        "    /\\ callState[k] = \"Running\""
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "double free detachable heap record on leave",
+    "replace": [
+      [
+        "    /\\ callState' = [callState EXCEPT ![k] = \"Left\"]\n    /\\ callerWaiting' = [callerWaiting EXCEPT ![k] = FALSE]\n    /\\ UNCHANGED <<srvState, srvCall, callClass, callKind, freedCount>>",
+        "    /\\ callState' = [callState EXCEPT ![k] = \"Left\"]\n    /\\ callerWaiting' = [callerWaiting EXCEPT ![k] = FALSE]\n    /\\ freedCount' = [freedCount EXCEPT ![k] = @ + 1]\n    /\\ UNCHANGED <<srvState, srvCall, callClass, callKind>>"
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "enqueue without waking exited server",
+    "replace": [
+      [
+        "    /\\ srvState' = [srvState EXCEPT ![c] = IF @ = \"Exited\" THEN \"Starting\" ELSE @]",
+        "    /\\ UNCHANGED srvState"
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "server claims call from wrong class",
+    "replace": [
+      [
+        "    /\\ k \\in QueuedIn(c)",
+        "    /\\ k \\in Calls /\\ callState[k] = \"Queued\""
+      ]
+    ],
+    "expect": "Safety"
+  },
+  {
+    "name": "server drops left heap call without freeing",
+    "replace": [
+      [
+      "          /\\ IF callState[k] = \"Left\"\n             THEN /\\ callState' = [callState EXCEPT ![k] = \"Freed\"]\n                  /\\ callClass' = [callClass EXCEPT ![k] = \"none\"]\n                  /\\ callKind' = [callKind EXCEPT ![k] = \"Stack\"]\n                  /\\ freedCount' = [freedCount EXCEPT ![k] = @ + 1]",
+      "          /\\ IF callState[k] = \"Left\"\n             THEN /\\ UNCHANGED <<callState, callClass, callKind, freedCount>>"
+      ]
+    ],
+    "expect": "Safety"
+  }
+]
