@@ -1,0 +1,142 @@
+[
+  {
+    "name": "pop stack without waiting for timer firing pin",
+    "replace": [
+      [
+        "       ELSE /\\ UNCHANGED timerLinked\n            /\\ callerPc' = \"td_timer_wait\"",
+        "       ELSE /\\ UNCHANGED timerLinked\n            /\\ callerPc' = \"td_carrier_lock\""
+      ]
+    ],
+    "expect": "NoTimerStackUAF"
+  },
+  {
+    "name": "pop stack without unlinking armed timer",
+    "replace": [
+      [
+        "    /\\ IF timerLinked\n       THEN /\\ timerLinked' = FALSE\n            /\\ callerPc' = \"td_carrier_lock\"",
+        "    /\\ IF timerLinked\n       THEN /\\ UNCHANGED timerLinked\n            /\\ callerPc' = \"td_carrier_lock\""
+      ]
+    ],
+    "expect": "NoTimerStackUAF"
+  },
+  {
+    "name": "timer releases heap lock without setting firing pin",
+    "replace": [
+      [
+        "    /\\ timerLinked' = FALSE\n    /\\ timerFiring' = TRUE",
+        "    /\\ timerLinked' = FALSE\n    /\\ UNCHANGED timerFiring"
+      ]
+    ],
+    "expect": "NoTimerStackUAF"
+  },
+  {
+    "name": "timer forgets to clear firing pin",
+    "replace": [
+      [
+        "TimerClearFiring ==\n    /\\ timerPc = \"clearing\"\n    /\\ timerFiring' = FALSE",
+        "TimerClearFiring ==\n    /\\ timerPc = \"clearing\"\n    /\\ UNCHANGED timerFiring"
+      ]
+    ],
+    "expect": "EventuallyExits"
+  },
+  {
+    "name": "timer clears firing pin without waking parked caller",
+    "replace": [
+      [
+        "    /\\ callerPc' = IF callerPc = \"td_timer_parked\" THEN \"td_timer_wait\" ELSE callerPc",
+        "    /\\ UNCHANGED callerPc"
+      ]
+    ],
+    "expect": "EventuallyExits"
+  },
+  {
+    "name": "pop stack without waiting for carrier firing pin",
+    "replace": [
+      [
+        "       ELSE /\\ UNCHANGED carrierLinked\n            /\\ callerPc' = \"td_carrier_wait\"",
+        "       ELSE /\\ UNCHANGED carrierLinked\n            /\\ callerPc' = \"exit\""
+      ]
+    ],
+    "expect": "NoCarrierStackUAF"
+  },
+  {
+    "name": "pop stack without unlinking cancel carrier",
+    "replace": [
+      [
+        "    /\\ IF carrierLinked\n       THEN /\\ carrierLinked' = FALSE\n            /\\ callerPc' = \"exit\"",
+        "    /\\ IF carrierLinked\n       THEN /\\ UNCHANGED carrierLinked\n            /\\ callerPc' = \"exit\""
+      ]
+    ],
+    "expect": "NoCarrierStackUAF"
+  },
+  {
+    "name": "parent releases hub lock without setting carrier firing pin",
+    "replace": [
+      [
+        "       THEN /\\ carrierLinked' = FALSE\n            /\\ carrierFiring' = TRUE",
+        "       THEN /\\ carrierLinked' = FALSE\n            /\\ UNCHANGED carrierFiring"
+      ]
+    ],
+    "expect": "NoCarrierStackUAF"
+  },
+  {
+    "name": "carrier fire forgets to clear firing pin",
+    "replace": [
+      [
+        "ParentClearCarrierFiring ==\n    /\\ parentPc = \"clearing\"\n    /\\ carrierFiring' = FALSE",
+        "ParentClearCarrierFiring ==\n    /\\ parentPc = \"clearing\"\n    /\\ UNCHANGED carrierFiring"
+      ]
+    ],
+    "expect": "EventuallyExits"
+  },
+  {
+    "name": "carrier fire fails to cancel inner scope",
+    "replace": [
+      [
+        "ParentFireCarrierCallback ==\n    /\\ parentPc = \"firing\"\n    /\\ scopeCancelled' = TRUE",
+        "ParentFireCarrierCallback ==\n    /\\ parentPc = \"firing\"\n    /\\ UNCHANGED scopeCancelled"
+      ]
+    ],
+    "expect": "NoLostCarrierCancel"
+  },
+  {
+    "name": "discard received item when deadline fired",
+    "replace": [
+      [
+        "    /\\ chanItem' = \"Delivered\"\n    /\\ outcome' = \"Item\"",
+        "    /\\ chanItem' = IF DeadlineFired THEN chanItem ELSE \"Delivered\"\n    /\\ outcome' = IF DeadlineFired THEN \"Timeout\" ELSE \"Item\""
+      ]
+    ],
+    "expect": "NoDroppedItem"
+  },
+  {
+    "name": "report timeout when only parent cancelled",
+    "replace": [
+      [
+        "    /\\ outcome' = IF DeadlineFired\n                  THEN IF scopeMode = \"NonCut\" THEN \"Timeout\" ELSE \"Cut\"\n                  ELSE \"Cancelled\"",
+        "    /\\ outcome' = IF scopeMode = \"NonCut\" THEN \"Timeout\" ELSE \"Cut\""
+      ]
+    ],
+    "expect": "TimeoutOnlyWhenCut"
+  },
+  {
+    "name": "parent cancel pierces shielded scope",
+    "replace": [
+      [
+        "    /\\ carrierLinked = ~shielded",
+        "    /\\ carrierLinked = TRUE"
+      ]
+    ],
+    "expect": "ShieldIsolatesParentCancel"
+  },
+  {
+    "name": "shielded suppresses own deadline cancel",
+    "replace": [
+      [
+        "TimerFireCallback ==\n    /\\ timerPc = \"firing\"\n    /\\ scopeCancelled' = TRUE",
+        "TimerFireCallback ==\n    /\\ timerPc = \"firing\"\n    /\\ scopeCancelled' = IF shielded THEN scopeCancelled ELSE TRUE"
+      ]
+    ],
+    "expect": "OwnDeadlineCancelsScope"
+  }
+]
