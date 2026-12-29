@@ -1,0 +1,295 @@
+/// Deterministic tests for `std/rt/stask/det.blood` and `std/tasks/testing.blood`.
+namespace std.tasks;
+
+priv fn run_seeded_peer_sync(seed: u64) -> (u64, Vec<std.rt.DetChoice>) {
+    let t = DetTest.with_seed(seed)
+    let peer_a = t.add_peer_clock(0u64, 250_000_000i64, 1u64, 1u64)
+    let peer_b = t.add_peer_clock(0u64, -150_000_000i64, 2u64, 1u64)
+    let .Some(a_id) = t.inner.spawn("peer_a", peer_a) else { assert false; return (0u64, []) }
+    let .Some(b_id) = t.inner.spawn("peer_b", peer_b) else { assert false; return (0u64, []) }
+    let a_step: u64 = 0u64
+    let b_step: u64 = 0u64
+    let outcome = run_until_idle(mut t) { id, mut det =>
+        if id == a_id {
+            a_step = a_step + 1u64
+            if a_step == 1u64 { return .Yield }
+            if a_step == 2u64 {
+                let _ = det.wake_one(100u64)
+                return .Sleep { dur_ns: 5_000_000u64 }
+            }
+            return .Finish
+        }
+        if id == b_id {
+            b_step = b_step + 1u64
+            if b_step == 1u64 { return .Park { key: 100u64, deadline_ns: .Some(20_000_000u64) } }
+            return .Finish
+        }
+        .Finish
+    }
+    assert outcome is .Done
+    (t.digest(), t.recorded_choices())
+}
+
+test "det testing: 20 seeded multi-peer runs reproduce identical schedule digest and replay matches" {
+    let seed = 0x5EED_2026u64
+    let (first_digest, choices) = run_seeded_peer_sync(seed)
+    assert first_digest != 0u64
+    for _ in 0u64..19u64 {
+        let (d, _) = run_seeded_peer_sync(seed)
+        assert d == first_digest
+    }
+
+    // Replay the exact recorded choices and verify zero divergence and identical digest.
+    let replay = DetTest.with_replay(seed, move choices)
+    let peer_a = replay.add_peer_clock(0u64, 250_000_000i64, 1u64, 1u64)
+    let peer_b = replay.add_peer_clock(0u64, -150_000_000i64, 2u64, 1u64)
+    let .Some(a_id) = replay.inner.spawn("peer_a", peer_a) else { assert false; return }
+    let .Some(b_id) = replay.inner.spawn("peer_b", peer_b) else { assert false; return }
+    let a_step: u64 = 0u64
+    let b_step: u64 = 0u64
+    let out = run_until_idle(mut replay) { id, mut det =>
+        if id == a_id {
+            a_step = a_step + 1u64
+            if a_step == 1u64 { return .Yield }
+            if a_step == 2u64 {
+                let _ = det.wake_one(100u64)
+                return .Sleep { dur_ns: 5_000_000u64 }
+            }
+            return .Finish
+        }
+        if id == b_id {
+            b_step = b_step + 1u64
+            if b_step == 1u64 { return .Park { key: 100u64, deadline_ns: .Some(20_000_000u64) } }
+            return .Finish
+        }
+        .Finish
+    }
+    assert out is .Done
+    assert !replay.inner.guided_diverged()
+    assert replay.digest() == first_digest
+}
+
+test "det testing: clock_pause, clock_advance, and run_until_idle gate timers" {
+    let t = DetTest.with_seed(7u64)
+    clock_pause(mut t)
+    let .Some(tid) = t.inner.spawn("sleeper", 0u64) else { assert false; return }
+    let slept = false
+    assert run_until_idle(mut t) { id, mut _det =>
+        if id == tid && !slept { slept = true; return .Sleep { dur_ns: 10_000_000u64 } }
+        .Finish
+    } is .Idle
+    assert clock_advance(mut t, 5_000_000u64) == 5_000_000u64
+    assert run_until_idle(mut t) { id, mut _det =>
+        if id == tid && !slept { slept = true; return .Sleep { dur_ns: 10_000_000u64 } }
+        .Finish
+    } is .Idle
+    assert clock_advance(mut t, 5_000_000u64) == 10_000_000u64
+    assert run_until_idle(mut t) { id, mut _det =>
+        if id == tid && !slept { slept = true; return .Sleep { dur_ns: 10_000_000u64 } }
+        .Finish
+    } is .Done
+}
+
+test "det testing: TreeClock models hierarchical skew and drift rates" {
+    let tc = std.rt.TreeClock.root(100_000_000u64)
+    let fast = tc.add_child(0u64, 50_000_000i64, 2u64, 1u64)
+    let slow_neg = tc.add_child(0u64, -200_000_000i64, 1u64, 1u64)
+    assert tc.now_ns(0u64) == 100_000_000u64
+    assert tc.now_ns(fast) == 250_000_000u64
+    assert tc.now_ns(slow_neg) == 0u64
+    let _ = tc.advance(150_000_000u64)
+    assert tc.now_ns(0u64) == 250_000_000u64
+    assert tc.now_ns(fast) == 550_000_000u64
+    assert tc.now_ns(slow_neg) == 50_000_000u64
+}
+
+test "det testing: deadlock returns diagnostic report naming blocked tasks" {
+    let t = DetTest.with_seed(11u64)
+    let .Some(a) = t.inner.spawn("alice_waiter", 0u64) else { assert false; return }
+    let .Some(b) = t.inner.spawn("bob_waiter", 0u64) else { assert false; return }
+    let out = run_until_idle(mut t) { id, mut _det =>
+        if id == a { return .Park { key: 1u64, deadline_ns: .None } }
+        if id == b { return .Park { key: 2u64, deadline_ns: .None } }
+        .Finish
+    }
+    match out {
+        .Deadlock { report } => {
+            assert report.contains("deadlock")
+            assert report.contains("alice_waiter")
+            assert report.contains("bob_waiter")
+        },
+        _ => assert false,
+    }
+}
+
+test "det testing: cancelled spin loop returns diagnostic report naming spinning task" {
+    let t = DetTest.with_seed(13u64)
+    t.inner.set_cancel_spin_limit(8u64)
+    let .Some(spinner) = t.inner.spawn("stuck_spinner", 0u64) else { assert false; return }
+    t.inner.cancel_task(spinner)
+    let out = run_until_idle(mut t) { _id, mut _det => .Yield }
+    match out {
+        .CancelledSpin { report } => {
+            assert report.contains("cancelled_spin")
+            assert report.contains("stuck_spinner")
+        },
+        _ => assert false,
+    }
+}
+
+test "det testing: guided replay flags divergence on choice mismatch and early finish" {
+    let seed = 0x5EED_2026u64
+    let (_, recorded) = run_seeded_peer_sync(seed)
+    assert recorded.len() > 2u64
+
+    // Case 1: choice mismatch (non-existent slot) flags guided_diverged.
+    let bad_choices: Vec<std.rt.DetChoice> = [std.rt.DetChoice.RunSlot { slot: 99u32 }]
+    let mismatch = DetTest.with_replay(seed, move bad_choices)
+    let .Some(_) = mismatch.inner.spawn("worker", 0u64) else { assert false; return }
+    assert run_until_idle(mut mismatch) { _id, mut _det => .Finish } is .Done
+    assert mismatch.inner.guided_diverged()
+
+    // Case 2: early finish with remaining unconsumed choices flags guided_diverged via halt_dispatch.
+    let early = DetTest.with_replay(seed, move recorded)
+    let .Some(_) = early.inner.spawn("peer_a", 0u64) else { assert false; return }
+    let .Some(_) = early.inner.spawn("peer_b", 0u64) else { assert false; return }
+    assert run_until_idle(mut early) { _id, mut _det => .Finish } is .Done
+    assert early.inner.guided_diverged()
+}
+
+test "det testing: TreeClock clamps overflow, handles i64.MIN skew, and propagates two levels" {
+    let max_time = std.u64.MAX - 1u64
+
+    // root(u64.MAX) and sync_root(u64.MAX) clamp to u64.MAX - 1 so advance never underflows.
+    let tc_max = std.rt.TreeClock.root(std.u64.MAX)
+    assert tc_max.root_now_ns() == max_time
+    assert tc_max.advance(100u64) == max_time
+
+    let tc_sync = std.rt.TreeClock.root(10u64)
+    tc_sync.sync_root(std.u64.MAX)
+    assert tc_sync.root_now_ns() == max_time
+    assert tc_sync.advance(1u64) == max_time
+
+    // Scaling overflow clamps to u64.MAX - 1 without trapping; wide intermediate fits when ratio <= 1.5.
+    let tc_scale = std.rt.TreeClock.root(std.u64.MAX - 10u64)
+    let ovf_mul = tc_scale.add_child(0u64, 0i64, 3u64, 1u64)
+    let ovf_add = tc_scale.add_child(0u64, 1000i64, 1u64, 1u64)
+    assert tc_scale.now_ns(ovf_mul) == max_time
+    assert tc_scale.now_ns(ovf_add) == max_time
+
+    let tc_exact_max = std.rt.TreeClock.root(max_time)
+    let hits_u64_max = tc_exact_max.add_child(0u64, 0i64, std.u64.MAX, max_time)
+    assert tc_exact_max.now_ns(hits_u64_max) == max_time
+
+    let tc_wide = std.rt.TreeClock.root(1u64 << 63u64)
+    let wide_exact = tc_wide.add_child(0u64, 0i64, 3u64, 2u64)
+    assert tc_wide.now_ns(wide_exact) == 0xC000_0000_0000_0000u64
+
+    // i64.MIN skew never traps on negation and subtracts 2^63 accurately.
+    let tc_min_clamp = std.rt.TreeClock.root(100u64)
+    let min_zero = tc_min_clamp.add_child(0u64, std.i64.MIN, 1u64, 1u64)
+    assert tc_min_clamp.now_ns(min_zero) == 0u64
+
+    let tc_min_exact = std.rt.TreeClock.root(0x8000_0000_0000_0005u64)
+    let min_five = tc_min_exact.add_child(0u64, std.i64.MIN, 1u64, 1u64)
+    assert tc_min_exact.now_ns(min_five) == 5u64
+
+    // 2-level (root -> parent -> child) propagation across advance and set_offset.
+    let tc_hier = std.rt.TreeClock.root(100u64)
+    let parent = tc_hier.add_child(0u64, 50i64, 2u64, 1u64)
+    let child = tc_hier.add_child(parent, -30i64, 3u64, 2u64)
+    assert tc_hier.now_ns(parent) == 250u64
+    assert tc_hier.now_ns(child) == 345u64
+    let _ = tc_hier.advance(20u64)
+    assert tc_hier.now_ns(0u64) == 120u64
+    assert tc_hier.now_ns(parent) == 290u64
+    assert tc_hier.now_ns(child) == 405u64
+    tc_hier.set_offset(parent, 10i64)
+    assert tc_hier.now_ns(parent) == 250u64
+    assert tc_hier.now_ns(child) == 345u64
+}
+
+test "det testing: clock_pause preserves virtual time and clock_advance(0) wakes due timers" {
+    let t = DetTest.with_seed(17u64)
+    clock_pause(mut t)
+    assert clock_advance(mut t, 5_000_000u64) == 5_000_000u64
+    assert t.now_ns(0u64) == 5_000_000u64
+    let .Some(tid) = t.inner.spawn("zero_sleeper", 0u64) else { assert false; return }
+    let slept = false
+    let observed_now: u64 = 0u64
+    assert run_until_idle(mut t) { id, mut det =>
+        if id == tid && !slept {
+            observed_now = det.clock_now_ns(0u64)
+            slept = true
+            return .Sleep { dur_ns: 0u64 }
+        }
+        .Finish
+    } is .Idle
+    assert observed_now == 5_000_000u64
+    assert t.now_ns(0u64) == 5_000_000u64
+    assert clock_advance(mut t, 0u64) == 5_000_000u64
+    assert run_until_idle(mut t) { _id, mut _det => .Finish } is .Done
+}
+
+test "det testing: cancel_spin_limit == 1 allows clean finish and traps on spin" {
+    let clean = DetTest.with_seed(19u64)
+    clean.inner.set_cancel_spin_limit(1u64)
+    let .Some(graceful) = clean.inner.spawn("graceful_worker", 0u64) else { assert false; return }
+    clean.inner.cancel_task(graceful)
+    let clean_turns: u64 = 0u64
+    let clean_out = run_until_idle(mut clean) { id, mut det =>
+        clean_turns = clean_turns + 1u64
+        if det.is_cancelled(id) { return .Finish }
+        .Yield
+    }
+    assert clean_out is .Done
+    assert clean_turns == 1u64
+
+    let spin = DetTest.with_seed(23u64)
+    spin.inner.set_cancel_spin_limit(1u64)
+    let .Some(stuck) = spin.inner.spawn("one_turn_spinner", 0u64) else { assert false; return }
+    spin.inner.cancel_task(stuck)
+    let spin_out = run_until_idle(mut spin) { _id, mut _det => .Yield }
+    match spin_out {
+        .CancelledSpin { report } => {
+            assert report.contains("cancelled_spin")
+            assert report.contains("one_turn_spinner")
+            assert report.contains("cancel_turns=1")
+        },
+        _ => assert false,
+    }
+}
+
+test "det testing: assert_clean passes on Done/Idle and writes diagnostics before trapping" {
+    assert_clean(std.rt.DetIdleOutcome.Done)
+    assert_clean(std.rt.DetIdleOutcome.Idle)
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (dl_status, dl_msg): (i32, str) = std.test.child_report(|| {
+            let t = DetTest.with_seed(29u64)
+            let .Some(_) = t.inner.spawn("trapped_waiter", 0u64) else { return }
+            let out = run_until_idle(mut t) { _id, mut _det => .Park { key: 7u64, deadline_ns: .None } }
+            assert_clean(out)
+        })?
+        assert std.sys.wait_exit(dl_status) is .Code(code) && code.to_i32() == 101i32
+        assert dl_msg.contains("stask det deadlock")
+        assert dl_msg.contains("trapped_waiter")
+        assert dl_msg.contains("blood trap:")
+        assert dl_msg.contains("deadlock")
+
+        let (spin_status, spin_msg): (i32, str) = std.test.child_report(|| {
+            let t = DetTest.with_seed(31u64)
+            t.inner.set_cancel_spin_limit(1u64)
+            let .Some(s) = t.inner.spawn("trapped_spinner", 0u64) else { return }
+            t.inner.cancel_task(s)
+            let out = run_until_idle(mut t) { _id, mut _det => .Yield }
+            assert_clean(out)
+        })?
+        assert std.sys.wait_exit(spin_status) is .Code(code) && code.to_i32() == 101i32
+        assert spin_msg.contains("stask det cancelled_spin")
+        assert spin_msg.contains("trapped_spinner")
+        assert spin_msg.contains("blood trap:")
+        assert spin_msg.contains("deadlock")
+    }
+}

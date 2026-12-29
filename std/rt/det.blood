@@ -749,6 +749,51 @@ priv fn next_finite_deadline(s: DetSchedCore) -> Option<u64> {
     earliest
 }
 
+/// Reports whether any task is waiting on a finite deadline (`< std.u64.MAX`).
+pub fn DetSchedCore.has_finite_timer(s: DetSchedCore) -> bool {
+    next_finite_deadline(s) is .Some(_)
+}
+
+/// Advances the virtual clock by `delta_ns` (clamped to `std.u64.MAX - 1`) and wakes every
+/// sleeping or timed-parked task with a finite deadline due at or before the target timestamp in
+/// canonical ascending slot-index order, including timers already due when `delta_ns == 0`.
+pub fn DetSchedCore.advance_clock_by(mut s: DetSchedCore, delta_ns: u64) -> u64 {
+    let max_time = std.u64.MAX - 1u64
+    let target = if s.now_ns >= max_time || delta_ns >= max_time - s.now_ns {
+        max_time
+    } else {
+        s.now_ns + delta_ns
+    }
+    let due: Vec<u32> = []
+    for i in 0..s.timers.len() {
+        let slot = s.timers[i]
+        if slot_deadline(s.slots[slot.to_u64()].state) is .Some(d) && d < std.u64.MAX && d <= target {
+            due.push(slot)
+        }
+    }
+    if target == s.now_ns && due.len() == 0u64 { return s.now_ns }
+    sort_u32_vec(mut due)
+    s.now_ns = target
+    record_event(mut s, DET_NO_TASK, .ClockJump, target)
+    for i in 0..due.len() {
+        let slot = due[i]
+        timer_remove(mut s, slot)
+        let si = slot.to_u64()
+        let detail: u64 = match s.slots[si].state {
+            .Parked { key, .. } => {
+                bucket_remove(mut s, key, slot)
+                key
+            },
+            _ => target,
+        }
+        s.slots[si].state = .Runnable
+        ready_push(mut s, slot)
+        let id = DetTaskId { slot, gen: s.slots[si].gen }
+        record_event(mut s, id, .Timeout, detail)
+    }
+    s.now_ns
+}
+
 /// Advances the virtual clock to the earliest finite pending deadline (`< std.u64.MAX`) when no
 /// task is runnable, waking every task due at or before that timestamp in canonical ascending
 /// slot-index order. Saturated `std.u64.MAX` deadlines are treated as never-due sentinels and

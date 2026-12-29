@@ -1,0 +1,401 @@
+/// Single-scheduler deterministic test driver (`StaskDet`) and hierarchical virtual clock
+/// (`TreeClock`) built on `DetSchedCore`. Works identically on Linux, macOS, and Wasm32.
+namespace std.rt;
+
+/// Default maximum consecutive turns a cancelled task may run without finishing before trapping.
+pub const STASK_DET_DEFAULT_CANCEL_SPIN: u64 = 64u64
+
+/// Largest finite virtual timestamp representable in `TreeClock` (`std.u64.MAX` is reserved as an
+/// infinite deadline sentinel in `DetSchedCore`).
+priv const TREE_CLOCK_MAX_NS: u64 = std.u64.MAX - 1u64
+
+/// One node in a `TreeClock` hierarchy. Node 0 is the root clock.
+@derive(Copy, Eq, Show)
+pub struct TreeClockNode {
+    /// Parent node index (`0` for the root itself).
+    pub parent: u64,
+    /// Signed offset in nanoseconds relative to the scaled parent time.
+    pub offset_ns: i64,
+    /// Drift numerator applied to parent time (`1` for normal rate).
+    pub rate_num: u64,
+    /// Drift denominator applied to parent time (`1` for normal rate).
+    pub rate_den: u64,
+}
+
+/// Hierarchical per-subtree virtual clock supporting pause, explicit advance, and peer skew/drift.
+pub struct TreeClock {
+    priv root_ns: u64,
+    priv paused: bool,
+    priv nodes: Vec<TreeClockNode>,
+}
+
+/// Creates a new `TreeClock` rooted at `start_ns` (clamped to `std.u64.MAX - 1`, node `0`).
+pub fn TreeClock.root(start_ns: u64) -> TreeClock {
+    let nodes: Vec<TreeClockNode> = [TreeClockNode {
+        parent: 0u64,
+        offset_ns: 0i64,
+        rate_num: 1u64,
+        rate_den: 1u64,
+    }]
+    let clamped = if start_ns > TREE_CLOCK_MAX_NS { TREE_CLOCK_MAX_NS } else { start_ns }
+    TreeClock { root_ns: clamped, paused: false, nodes }
+}
+
+/// Adds a child clock under `parent` with signed skew `offset_ns` and drift `rate_num / rate_den`.
+pub fn TreeClock.add_child(
+    mut tc: TreeClock,
+    parent: u64,
+    offset_ns: i64,
+    rate_num: u64,
+    rate_den: u64,
+) -> u64 {
+    let safe_parent = if parent < tc.nodes.len() { parent } else { 0u64 }
+    let num = if rate_num == 0u64 { 1u64 } else { rate_num }
+    let den = if rate_den == 0u64 { 1u64 } else { rate_den }
+    let id = tc.nodes.len()
+    tc.nodes.push(TreeClockNode {
+        parent: safe_parent,
+        offset_ns,
+        rate_num: num,
+        rate_den: den,
+    })
+    id
+}
+
+/// Updates the signed nanosecond skew of `node` (ignored for root `0` or out-of-range ids).
+pub fn TreeClock.set_offset(mut tc: TreeClock, node: u64, offset_ns: i64) {
+    if node == 0u64 || node >= tc.nodes.len() { return }
+    tc.nodes[node].offset_ns = offset_ns
+}
+
+/// Pauses automatic clock jumps.
+pub fn TreeClock.pause(mut tc: TreeClock) { tc.paused = true }
+
+/// Resumes automatic clock jumps.
+pub fn TreeClock.resume(mut tc: TreeClock) { tc.paused = false }
+
+/// Reports whether the clock is paused.
+pub fn TreeClock.is_paused(tc: TreeClock) -> bool { tc.paused }
+
+/// Advances the root virtual clock by `delta_ns` and returns the new root time.
+pub fn TreeClock.advance(mut tc: TreeClock, delta_ns: u64) -> u64 {
+    tc.root_ns = if tc.root_ns >= TREE_CLOCK_MAX_NS || delta_ns >= TREE_CLOCK_MAX_NS - tc.root_ns {
+        TREE_CLOCK_MAX_NS
+    } else {
+        tc.root_ns + delta_ns
+    }
+    tc.root_ns
+}
+
+/// Sets the root virtual clock to `now_ns` (clamped to `std.u64.MAX - 1`) when it moves forward.
+pub fn TreeClock.sync_root(mut tc: TreeClock, now_ns: u64) {
+    let clamped = if now_ns > TREE_CLOCK_MAX_NS { TREE_CLOCK_MAX_NS } else { now_ns }
+    if clamped > tc.root_ns { tc.root_ns = clamped }
+}
+
+/// Returns the root virtual time in nanoseconds.
+pub fn TreeClock.root_now_ns(tc: TreeClock) -> u64 { tc.root_ns }
+
+/// Scales `t` by `num / den` via exact 128-bit arithmetic, clamping overflow to `TREE_CLOCK_MAX_NS`.
+priv fn scale_u64_clamped(t: u64, num: u64, den: u64) -> u64 {
+    let wide = std.u64.mul_wide(t, num)
+    let (q, _) = std.u64.div_rem_wide(wide, den) catch {
+        std.DivByZero {} | std.Overflow {} => return TREE_CLOCK_MAX_NS
+    }
+    if q > TREE_CLOCK_MAX_NS { TREE_CLOCK_MAX_NS } else { q }
+}
+
+/// Computes the virtual time of `node` in nanoseconds, clamping negative skew at `0` and overflow
+/// at `std.u64.MAX - 1`.
+pub fn TreeClock.now_ns(tc: TreeClock, node: u64) -> u64 {
+    if node == 0u64 || node >= tc.nodes.len() { return tc.root_ns }
+    let chain: Vec<u64> = []
+    let cur = node
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < tc.nodes.len() {
+        chain.push(cur)
+        cur = tc.nodes[cur].parent
+        guard = guard + 1u64
+    }
+    let t = tc.root_ns
+    let idx = chain.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let n = tc.nodes[chain[idx]]
+        let scaled = scale_u64_clamped(t, n.rate_num, n.rate_den)
+        t = if n.offset_ns >= 0i64 {
+            let add = n.offset_ns.to_u64()
+            if add >= TREE_CLOCK_MAX_NS - scaled { TREE_CLOCK_MAX_NS } else { scaled + add }
+        } else {
+            let sub = if n.offset_ns == std.i64.MIN {
+                0x8000_0000_0000_0000u64
+            } else {
+                (0i64 - n.offset_ns).to_u64()
+            }
+            if sub >= scaled { 0u64 } else { scaled - sub }
+        }
+    }
+    t
+}
+
+/// Action returned by one deterministic task step callback.
+@derive(Copy, Eq, Show)
+pub enum DetTaskStep {
+    /// Task yields control back to the scheduler.
+    Yield,
+    /// Task parks on `key` with an optional finite deadline in root virtual nanoseconds.
+    Park { key: u64, deadline_ns: Option<u64> },
+    /// Task sleeps for `dur_ns` virtual nanoseconds.
+    Sleep { dur_ns: u64 },
+    /// Task finished and exits.
+    Finish,
+}
+
+/// Outcome of `StaskDet.run_until_idle`.
+@derive(Eq, Show)
+pub enum DetIdleOutcome {
+    /// All tasks finished cleanly.
+    Done,
+    /// No runnable tasks remain; clock is paused with pending timers waiting for `clock_advance`.
+    Idle,
+    /// Active tasks remain with no runnable work and no advanceable timer.
+    Deadlock { report: str },
+    /// A cancelled task exceeded the spin limit without finishing.
+    CancelledSpin { report: str },
+}
+
+priv struct StaskDetMeta {
+    id: DetTaskId,
+    label: str,
+    clock_node: u64,
+    cancelled: bool,
+    cancelled_turns: u64,
+    alive: bool,
+}
+
+/// Single-scheduler deterministic test driver combining `DetSchedCore` and `TreeClock`.
+pub struct StaskDet {
+    priv core: DetSchedCore,
+    priv clock: TreeClock,
+    priv tasks: Vec<StaskDetMeta>,
+    priv cancel_spin_limit: u64,
+}
+
+/// Creates a seeded `StaskDet` with choice recording enabled.
+pub fn StaskDet.with_seed(seed: u64) -> StaskDet {
+    let core = DetSchedCore.with_seed(seed)
+    core.set_recording(true)
+    StaskDet {
+        core,
+        clock: TreeClock.root(0u64),
+        tasks: [],
+        cancel_spin_limit: STASK_DET_DEFAULT_CANCEL_SPIN,
+    }
+}
+
+/// Creates a replay `StaskDet` guided by previously recorded choices.
+pub fn StaskDet.with_replay(seed: u64, move choices: Vec<DetChoice>) -> StaskDet {
+    let core = DetSchedCore.with_seed(seed)
+    core.set_guided(move choices)
+    StaskDet {
+        core,
+        clock: TreeClock.root(0u64),
+        tasks: [],
+        cancel_spin_limit: STASK_DET_DEFAULT_CANCEL_SPIN,
+    }
+}
+
+/// Pauses the virtual clock so timers only fire after `clock_advance`.
+pub fn StaskDet.clock_pause(mut d: StaskDet) {
+    d.clock.pause()
+}
+
+/// Resumes automatic virtual clock jumps to pending deadlines.
+pub fn StaskDet.clock_resume(mut d: StaskDet) {
+    d.clock.resume()
+}
+
+/// Reports whether the virtual clock is currently paused.
+pub fn StaskDet.is_clock_paused(d: StaskDet) -> bool { d.clock.is_paused() }
+
+/// Advances the virtual clock by `delta_ns`, waking any tasks whose deadlines expired.
+pub fn StaskDet.clock_advance(mut d: StaskDet, delta_ns: u64) -> u64 {
+    let now = d.core.advance_clock_by(delta_ns)
+    d.clock.sync_root(now)
+    now
+}
+
+/// Adds a child `TreeClock` node with controllable skew and drift rate.
+pub fn StaskDet.add_peer_clock(
+    mut d: StaskDet,
+    parent: u64,
+    offset_ns: i64,
+    rate_num: u64,
+    rate_den: u64,
+) -> u64 {
+    d.clock.add_child(parent, offset_ns, rate_num, rate_den)
+}
+
+/// Adjusts the signed nanosecond skew of `node`.
+pub fn StaskDet.set_peer_skew(mut d: StaskDet, node: u64, offset_ns: i64) {
+    d.clock.set_offset(node, offset_ns)
+}
+
+/// Returns the virtual time in nanoseconds for `clock_node` (`0` for root).
+pub fn StaskDet.clock_now_ns(d: StaskDet, clock_node: u64) -> u64 {
+    d.clock.now_ns(clock_node)
+}
+
+/// Sets the maximum consecutive turns a cancelled task may run before trapping.
+pub fn StaskDet.set_cancel_spin_limit(mut d: StaskDet, limit: u64) {
+    d.cancel_spin_limit = if limit == 0u64 { 1u64 } else { limit }
+}
+
+/// Spawns a labelled deterministic task attached to `clock_node`.
+pub fn StaskDet.spawn(mut d: StaskDet, label: str, clock_node: u64) -> Option<DetTaskId> {
+    let .Some(id) = d.core.spawn() else { return .None }
+    let idx = id.slot.to_u64()
+    let need = idx + 1u64
+    if d.tasks.len() < need {
+        d.tasks.reserve(need - d.tasks.len())
+        while d.tasks.len() < need {
+            d.tasks.push(StaskDetMeta {
+                id: DET_NO_TASK,
+                label: "",
+                clock_node: 0u64,
+                cancelled: false,
+                cancelled_turns: 0u64,
+                alive: false,
+            })
+        }
+    }
+    d.tasks[idx] = StaskDetMeta {
+        id,
+        label: label.clone(),
+        clock_node,
+        cancelled: false,
+        cancelled_turns: 0u64,
+        alive: true,
+    }
+    .Some(id)
+}
+
+/// Marks task `id` as cancelled.
+pub fn StaskDet.cancel_task(mut d: StaskDet, id: DetTaskId) {
+    let idx = id.slot.to_u64()
+    if idx < d.tasks.len() && d.tasks[idx].alive && d.tasks[idx].id == id {
+        d.tasks[idx].cancelled = true
+    }
+}
+
+/// Reports whether task `id` has been marked cancelled.
+pub fn StaskDet.is_cancelled(d: StaskDet, id: DetTaskId) -> bool {
+    let idx = id.slot.to_u64()
+    idx < d.tasks.len() && d.tasks[idx].alive && d.tasks[idx].id == id && d.tasks[idx].cancelled
+}
+
+/// Wakes one task parked on `key`.
+pub fn StaskDet.wake_one(mut d: StaskDet, key: u64) -> Option<DetTaskId> {
+    d.core.wake_one(key)
+}
+
+/// Wakes all tasks parked on `key`.
+pub fn StaskDet.wake_all(mut d: StaskDet, key: u64) -> u64 {
+    d.core.wake_all(key)
+}
+
+/// Returns the deterministic schedule digest combining trace and virtual clock state.
+@overflow(wrap)
+pub fn StaskDet.digest(d: StaskDet) -> u64 {
+    let h = d.core.trace_digest()
+    let mixed = h ^ (d.clock.root_now_ns() * 0x9E37_79B9_7F4A_7C15u64)
+    mixed ^ (mixed >> 33u64)
+}
+
+/// Returns the recorded scheduling choices for replay.
+pub fn StaskDet.recorded_choices(d: StaskDet) -> Vec<DetChoice> {
+    d.core.recorded_choices()
+}
+
+/// Reports whether guided replay diverged from the recorded schedule.
+pub fn StaskDet.guided_diverged(d: StaskDet) -> bool {
+    d.core.guided_diverged()
+}
+
+/// Formats a human-readable diagnostic report listing every live task and its clock state.
+pub fn StaskDet.format_diagnostics(d: StaskDet, reason: str) -> str {
+    let out = "stask det ${reason}: root_ns=${d.clock.root_now_ns()} active=${d.core.active_count()} digest=${d.digest()}\n"
+    for i in 0u64..d.tasks.len() {
+        let meta = d.tasks[i]
+        if meta.alive {
+            let local_ns = d.clock.now_ns(meta.clock_node)
+            out = "${out}  task slot=${meta.id.slot} label=${meta.label} cancelled=${meta.cancelled} cancel_turns=${meta.cancelled_turns} clock=${meta.clock_node} now_ns=${local_ns}\n"
+        }
+    }
+    out
+}
+
+/// Runs runnable tasks until all finish, the paused clock waits on timers, or a fault occurs.
+pub fn StaskDet.run_until_idle(
+    mut d: StaskDet,
+    step: |DetTaskId, mut StaskDet| -> DetTaskStep from {},
+) -> DetIdleOutcome {
+    loop {
+        if d.core.runnable_count() == 0u64 && d.clock.is_paused() && d.core.has_finite_timer() {
+            return .Idle
+        }
+        match d.core.next_runnable() {
+            .AllDone => return .Done,
+            .Deadlock(_) => {
+                if d.clock.is_paused() && d.core.has_finite_timer() { return .Idle }
+                return .Deadlock { report: d.format_diagnostics("deadlock") }
+            },
+            .Livelock { .. } => {
+                return .CancelledSpin { report: d.format_diagnostics("livelock") }
+            },
+            .Run(id) => {
+                d.clock.sync_root(d.core.now_ns())
+                let idx = id.slot.to_u64()
+                let was_cancelled = idx < d.tasks.len() && d.tasks[idx].alive && d.tasks[idx].cancelled
+                let finished = match step(id, mut d) {
+                    .Yield => { let _ = d.core.yield_now(id); false },
+                    .Park { key, deadline_ns } => { let _ = d.core.park(id, key, deadline_ns); false },
+                    .Sleep { dur_ns } => { let _ = d.core.sleep_for(id, dur_ns); false },
+                    .Finish => {
+                        let _ = d.core.finish(id)
+                        if idx < d.tasks.len() { d.tasks[idx].alive = false }
+                        true
+                    },
+                }
+                if !finished && was_cancelled {
+                    d.tasks[idx].cancelled_turns = d.tasks[idx].cancelled_turns + 1u64
+                    if d.tasks[idx].cancelled_turns >= d.cancel_spin_limit {
+                        return .CancelledSpin { report: d.format_diagnostics("cancelled_spin") }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn stask_det_write_stderr(msg: str) {
+    let (ptr, len, _): (u64, u64, u64) = rt_str_parts(msg)
+    if len == 0u64 || ptr == 0u64 { return }
+    if std.os.target_os() < 2u8 {
+        let _ = prof_write_all(2i32, ptr, len)
+    } else if std.os.target_os() == 2u8 {
+        blood_rt_diag_write(ptr, len)
+    }
+}
+
+/// Writes the diagnostic report to stderr and traps with `TRAP_DEADLOCK` if `outcome` is
+/// `Deadlock` or `CancelledSpin`.
+pub fn stask_det_trap_on_fault(outcome: DetIdleOutcome) {
+    match outcome {
+        .Done | .Idle => {},
+        .Deadlock { report } | .CancelledSpin { report } => {
+            stask_det_write_stderr(report)
+            rt_trap(TRAP_DEADLOCK | TRAP_FLAG_FATAL, 0u64)
+        },
+    }
+}

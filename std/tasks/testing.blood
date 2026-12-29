@@ -1,0 +1,61 @@
+/// Ergonomic deterministic task-testing helpers (`clock_pause`, `clock_advance`,
+/// `run_until_idle`, `DetTest`, `TreeClock`) backed by `std.rt.StaskDet`.
+namespace std.tasks;
+
+/// Deterministic single-scheduler test harness with virtual `TreeClock` and record/replay.
+pub struct DetTest {
+    /// Underlying deterministic scheduler driver.
+    pub inner: std.rt.StaskDet,
+}
+
+/// Creates a seeded deterministic test harness with choice recording enabled.
+pub fn DetTest.with_seed(seed: u64) -> DetTest {
+    DetTest { inner: std.rt.StaskDet.with_seed(seed) }
+}
+
+/// Creates a deterministic test harness replaying `choices`.
+pub fn DetTest.with_replay(seed: u64, move choices: Vec<std.rt.DetChoice>) -> DetTest {
+    DetTest { inner: std.rt.StaskDet.with_replay(seed, move choices) }
+}
+
+/// Pauses the virtual clock of `t` so timers wait for `clock_advance`.
+pub fn clock_pause(mut t: DetTest) { t.inner.clock_pause() }
+
+/// Resumes automatic virtual clock jumps in `t`.
+pub fn clock_resume(mut t: DetTest) { t.inner.clock_resume() }
+
+/// Advances the virtual clock of `t` by `delta_ns` nanoseconds, waking due timers.
+pub fn clock_advance(mut t: DetTest, delta_ns: u64) -> u64 { t.inner.clock_advance(delta_ns) }
+
+/// Runs all runnable tasks in `t` until done, idle under a paused clock, or faulted.
+pub fn run_until_idle(
+    mut t: DetTest,
+    step: |std.rt.DetTaskId, mut std.rt.StaskDet| -> std.rt.DetTaskStep from {},
+) -> std.rt.DetIdleOutcome {
+    t.inner.run_until_idle(step)
+}
+
+/// Adds a child `TreeClock` subtree under `parent` with skew `offset_ns` and drift `rate_num/rate_den`.
+pub fn DetTest.add_peer_clock(
+    mut t: DetTest,
+    parent: u64,
+    offset_ns: i64,
+    rate_num: u64,
+    rate_den: u64,
+) -> u64 {
+    t.inner.add_peer_clock(parent, offset_ns, rate_num, rate_den)
+}
+
+/// Returns the virtual time in nanoseconds for `clock_node`.
+pub fn DetTest.now_ns(t: DetTest, clock_node: u64) -> u64 { t.inner.clock_now_ns(clock_node) }
+
+/// Returns the deterministic schedule digest for `t`.
+pub fn DetTest.digest(t: DetTest) -> u64 { t.inner.digest() }
+
+/// Returns recorded scheduling choices for replay.
+pub fn DetTest.recorded_choices(t: DetTest) -> Vec<std.rt.DetChoice> { t.inner.recorded_choices() }
+
+/// Writes the diagnostic report to stderr and traps on `Deadlock` or `CancelledSpin`.
+pub fn assert_clean(outcome: std.rt.DetIdleOutcome) {
+    std.rt.stask_det_trap_on_fault(outcome)
+}
