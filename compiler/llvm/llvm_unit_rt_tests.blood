@@ -1563,3 +1563,111 @@ test "ELF PIE module flags attach only to ELF Program and HostExport and lower T
         }
     }
 }
+
+test "stackful program runtime uses fresh TLS addresses, pins @__blood_dead_drain, and saves x86-64 FP control words" {
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+        for prefix in [
+            "define private fastcc void @__blood_dead_drain(",
+            "define hidden void @__blood_schedule_drop(",
+            "define hidden void @__blood_cell_drop(",
+            "define hidden noalias nonnull ptr @__blood_cell_alloc(",
+            "define hidden void @__blood_arena_link_drop(",
+            "define hidden void @__blood_arena_restore(",
+            "define hidden void @__blood_arena_scratch_reset(",
+            "define hidden void @__blood_arena_foreign_exit(",
+            "define hidden void @__blood_export_enter(",
+            "define hidden void @__blood_export_leave(",
+            "define hidden i64 @__blood_rt_state_get(",
+            "define hidden void @__blood_rt_state_set(",
+        ] {
+            let fn_ir = extract_ir_fn(ir, prefix)
+            assert fn_ir.len() > 0u64
+            assert !fn_ir.contains("call ptr @llvm.threadlocal.address.p0(")
+        }
+        let drain_ir = extract_ir_fn(ir, "define private fastcc void @__blood_dead_drain(")
+        assert drain_ir.contains("i64 ${std.rt.TLS_TASK_PIN}")
+        assert drain_ir.contains("%pin_up = add i64 %pin_n, 1")
+        assert drain_ir.contains("%pin_out = sub i64 %pin_dn, 1")
+        let restore_ir = extract_ir_fn(ir, "define hidden void @__blood_arena_restore(")
+        let loop_pos = restore_ir.find("loop:")?
+        let done_pos = restore_ir.find("done:")?
+        assert restore_ir[loop_pos..done_pos].contains("@__blood_arena_drops")
+        assert restore_ir[done_pos..restore_ir.len()].contains("@__blood_arena_wm")
+    }
+    let stackless = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Stackless })?
+    let sl_drain = extract_ir_fn(stackless, "define private fastcc void @__blood_dead_drain(")
+    assert sl_drain.len() > 0u64 && !sl_drain.contains("i64 ${std.rt.TLS_TASK_PIN}")
+
+    let lx = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+    let sw = extract_ir_fn(lx, "define private void @blood_rt_task_switch(")
+    assert sw.contains("stmxcsr (%rsp)") && sw.contains("fnstcw 4(%rsp)")
+    assert sw.contains("ldmxcsr (%rsp)") && sw.contains("fldcw 4(%rsp)")
+    let init = extract_ir_fn(lx, "define hidden i64 @blood_rt_task_init(")
+    assert init.contains("store i32 8064, ptr %fp, align 4")
+    assert init.contains("store i16 895, ptr %fcwp, align 2")
+}
+
+test "@__blood_dead_drain pins TLS_TASK_PIN across disposer execution and restores it on return" {
+    if std.os.target_os() >= 2u8 { return }
+    let (triple, target): (str, LlvmTarget) = if std.os.linux() {
+        match std.os.host_cpu() {
+            std.os.CpuArch.Aarch64 => ("aarch64-unknown-linux-gnu", LlvmTarget.Aarch64Linux),
+            std.os.CpuArch.X86_64 => ("x86_64-unknown-linux-gnu", LlvmTarget.X86_64Linux),
+        }
+    } else {
+        ("aarch64-apple-darwin", LlvmTarget.Aarch64MacOs)
+    }
+    let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+    // Expose `@__blood_schedule_drop`, `@__blood_draining`, and `@__blood_rt_tls` to the C probe.
+    let probe_ir = rt_ir.clone()
+    let tls_rt = rt_tls_addr_call(RtMode.Program, target, "@__blood_rt_tls")
+    let tls_dr = rt_tls_addr_call(RtMode.Program, target, "@__blood_draining")
+    probe_ir.push("\ndefine void @c_probe_schedule_drop(ptr %hdr, ptr %disp) nounwind {\nentry:\n  call void @__blood_schedule_drop(ptr nonnull %hdr, ptr nonnull %disp)\n  ret void\n}\n")
+    probe_ir.push("define i64 @c_probe_get_pin() nounwind {\nentry:\n  %tp = ${tls_rt}\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n  %v = load i64, ptr %pp, align 8\n  ret i64 %v\n}\n")
+    probe_ir.push("define i8 @c_probe_get_draining() nounwind {\nentry:\n  %dp = ${tls_dr}\n  %v = load i1, ptr %dp, align 1\n  %z = zext i1 %v to i8\n  ret i8 %z\n}\n")
+    let c_drv: str = "#include <stdint.h>\n#include <stdio.h>\n"
+    c_drv.push("typedef struct { void *p; uint64_t l; uint64_t c; } DropHdr;\n")
+    c_drv.push("extern void c_probe_schedule_drop(DropHdr *hdr, void (*disp)(DropHdr *));\n")
+    c_drv.push("extern uint64_t c_probe_get_pin(void);\n")
+    c_drv.push("extern uint8_t c_probe_get_draining(void);\n")
+    c_drv.push("static uint64_t g_pin_inside = 99, g_nested_pin = 99;\n")
+    c_drv.push("static uint8_t g_draining_inside = 99;\n")
+    c_drv.push("static int g_calls = 0;\n")
+    c_drv.push("static void nested_disposer(DropHdr *h) { (void)h; g_calls++; g_nested_pin = c_probe_get_pin(); }\n")
+    c_drv.push("static void root_disposer(DropHdr *h) {\n")
+    c_drv.push("  (void)h; g_calls++;\n")
+    c_drv.push("  g_pin_inside = c_probe_get_pin();\n")
+    c_drv.push("  g_draining_inside = c_probe_get_draining();\n")
+    c_drv.push("  DropHdr child = { (void*)0x1000, 1, 2 };\n")
+    c_drv.push("  c_probe_schedule_drop(&child, nested_disposer);\n")
+    c_drv.push("}\n")
+    c_drv.push("int main(void) {\n")
+    c_drv.push("  if (c_probe_get_pin() != 0 || c_probe_get_draining() != 0) return 1;\n")
+    c_drv.push("  DropHdr root = { (void*)0x2000, 3, 4 };\n")
+    c_drv.push("  c_probe_schedule_drop(&root, root_disposer);\n")
+    c_drv.push("  if (g_calls != 2 || g_pin_inside != 1 || g_nested_pin != 1 || g_draining_inside != 1) return 2;\n")
+    c_drv.push("  if (c_probe_get_pin() != 0 || c_probe_get_draining() != 0) return 3;\n")
+    c_drv.push("  return 0;\n}\n")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        if cc == "" { cc = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.find_clang() } }
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-drain-pin")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/rt.ll", probe_ir)?
+        shard_test_write("$dir/drv.c", c_drv)?
+        let bld = provide { std.sys.SystemProcess } {
+            let cmd = std.sys.command(cc)
+            for arg in ["-Wno-override-module", "-O2", "$dir/rt.ll", "$dir/drv.c", "-o", "$dir/run", "-lm"] {
+                std.sys.arg(mut cmd, arg)
+            }
+            std.sys.Process.run_status(cmd)?
+        }
+        assert bld.status is std.sys.Exit.Code { code: 0 }
+        let res = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.command("$dir/run"))?
+        }
+        assert res.status is std.sys.Exit.Code { code: 0 }
+    }
+}

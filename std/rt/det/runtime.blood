@@ -519,6 +519,7 @@ pub fn det_locked_run(run: u64, hook: (u64, u64, u64)) -> u8 {
         let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 }
         provide { JobSys } { JobSys.run(hook.0, at) }
         let _ = std.u64.black_box(hook.1)
+        tls = rt_tls_addr<RtTls>()
         let raw_trap = rt_load_u64(tls, TLS_JOB_TRAP_CODE)
         rt_store_u64(tls, TLS_JOB_TRAP_CODE, prev_trap)
         rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
@@ -701,8 +702,10 @@ pub fn det_worker_run(rec: u64) {
         if trap == 0u32 {
             let job_env = rt_load_u64(run, DET_RUN_JOB_ENV)
             let job_at: u64 = if rt_load_u64(run, DET_RUN_JOB_PAY) == 0u64 { 0u64 } else { job_env }
+            tls = rt_tls_addr<RtTls>()
             rt_store_u64(tls, TLS_DET_SCHED, slot_a)
             trap = rt_job_run_uncounted(rt_load_u64(run, DET_RUN_JOB_CODE), job_at)
+            tls = rt_tls_addr<RtTls>()
             rt_store_u64(tls, TLS_DET_SCHED, 0u64)
         }
         let _ = std.u64.black_box(slot_a)
@@ -788,6 +791,7 @@ pub fn det_hook_run(op: u64, run: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     let poison = std.rt.atomic_load_at<u32>(run + DET_RUN_POISON, std.sync.Ordering.Acquire)
     let answer: u64 = if trap == 0u8 && poison == 0u32 { rt_load_u64(out_a, DET_ANSWER_VALUE) } else { 0u64 }
     let _ = std.u64.black_box(out_a)
+    tls = rt_tls_addr<RtTls>()
     rt_store_u64(tls, TLS_DET_SCHED, slot_a)
     answer
 }

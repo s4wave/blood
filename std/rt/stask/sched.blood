@@ -70,7 +70,11 @@ priv const S_POLL_FD: u64 = 800u64
 priv const S_POLL_TABLE: u64 = 808u64
 priv const S_POLL_DATA: u64 = 816u64
 /// End of core scheduler fields; stats/histograms (`S_COARSE_MS..`) occupy `832..1407` (`stats.blood`).
-priv const S_BYTES: u64 = 1408u64
+/// Whether [[task_fault_handler]] should chain `SIGSEGV` / `SIGBUS` to `@__blood_crash_handler`
+/// (`1`) or re-raise under `SIG_DFL` (`0`).
+priv const S_FAULT_SEGV_CHAIN: u64 = 1408u64
+priv const S_FAULT_BUS_CHAIN: u64 = 1416u64
+priv const S_BYTES: u64 = 1424u64
 
 /// A spare thread's node: the next one, the word it sleeps on, and the block it was given.
 priv const SP_NEXT: u64 = 0u64
@@ -582,6 +586,7 @@ priv fn worker_glance(s: u64, w: u64) -> u64 {
 priv fn worker_run(first: u64) {
     let s = rt_load_u64(first, W_SCHED)
     provide { ThreadSys } { ThreadSys.thread_init() }
+    task_altstack_ensure()
     let w = first
     while true {
         tls_set(TLS_TASK_WORKER, w)
@@ -1238,6 +1243,7 @@ priv fn task_sched_make() -> u64 {
     // Worker threads allocate, so settle how a foreign free reaches its owner first.
     rt_latch_slow_free()
     stask_install_sigquit()
+    task_fault_install(s)
     s
 }
 

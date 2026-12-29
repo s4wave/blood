@@ -627,3 +627,98 @@ test "tasks that hold every worker leave room for others and for their timers" {
         }
     }
 }
+
+@target(os: "linux")
+priv shareable extern service StackFenvSys {
+    fn fegetround() -> i32 = "fegetround";
+    fn fesetround(round: i32) -> i32 = "fesetround";
+}
+
+priv enum StackDropTree {
+    Leaf(u64),
+    Branch(Box<StackDropTree>, Box<StackDropTree>),
+}
+
+priv fn stack_make_drop_tree(depth: u64, seed: u64) -> StackDropTree {
+    if depth == 0u64 { return StackDropTree.Leaf(seed) }
+    StackDropTree.Branch(
+        Box.new(stack_make_drop_tree(depth - 1u64, seed)),
+        Box.new(stack_make_drop_tree(depth - 1u64, seed + 1u64)),
+    )
+}
+
+test "x86-64 stackful task switches preserve mxcsr and x87 control word across waits" {
+    if std.rt.fibers_active() || !std.os.linux() { return }
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    // glibc/musl x86-64 `<fenv.h>`: FE_TONEAREST=0, FE_DOWNWARD=0x400, FE_UPWARD=0x800.
+    let fe_nearest: i32 = 0i32
+    let fe_down: i32 = 0x400i32
+    let fe_up: i32 = 0x800i32
+    provide { StackTasks } {
+        let ab = std.sync.Channel.new<f64>(0)
+        let ba = std.sync.Channel.new<f64>(0)
+        scope {
+            let fresh = fork {
+                provide { StackFenvSys } { StackFenvSys.fegetround() }
+            }
+            assert Task.join_ok(move fresh) == fe_nearest
+
+            let ta = fork {
+                provide { StackFenvSys } {
+                    assert StackFenvSys.fesetround(fe_up) == 0i32
+                    defer { let _ = StackFenvSys.fesetround(fe_nearest) }
+                    for _ in 0u64..200u64 {
+                        let a_val = std.f64.black_box(1.0) / std.f64.black_box(3.0)
+                        ab.send(a_val)
+                        let .Ok(b_val) = try ba.recv() else { assert false; break }
+                        assert StackFenvSys.fegetround() == fe_up
+                        let a_after = std.f64.black_box(1.0) / std.f64.black_box(3.0)
+                        assert a_after > b_val
+                    }
+                }
+            }
+            let tb = fork {
+                provide { StackFenvSys } {
+                    assert StackFenvSys.fesetround(fe_down) == 0i32
+                    defer { let _ = StackFenvSys.fesetround(fe_nearest) }
+                    for _ in 0u64..200u64 {
+                        let .Ok(a_val) = try ab.recv() else { assert false; break }
+                        assert StackFenvSys.fegetround() == fe_down
+                        let b_val = std.f64.black_box(1.0) / std.f64.black_box(3.0)
+                        assert a_val > b_val
+                        ba.send(b_val)
+                    }
+                }
+            }
+            Task.join_ok(move ta)
+            Task.join_ok(move tb)
+        }
+        std.sync.Channel.release(move ab)
+        std.sync.Channel.release(move ba)
+    }
+}
+
+test "stackful tasks drain deep recursive cell drops pinned without leaking TLS_TASK_PIN" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        let ch = std.sync.Channel.new<u64>(4)
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for i in 0u64..8u64 {
+                kids.push_linear(fork {
+                    for r in 0u64..10u64 {
+                        {
+                            let tree = stack_make_drop_tree(10u64, i + r)
+                            let _ = std.u64.black_box(if tree is .Branch(_, _) { i + r } else { 0u64 })
+                        }
+                        assert std.rt.tls_get(std.rt.TLS_TASK_PIN) == 0u64
+                        ch.send(i + r)
+                        let .Ok(_) = try ch.recv() else { assert false; break }
+                    }
+                })
+            }
+            stack_join_all(move kids)
+        }
+        std.sync.Channel.release(move ch)
+    }
+}

@@ -301,3 +301,33 @@ test "SIGQUIT writes a live task dump to stderr without terminating the process"
         assert stask_test_contains(text, "stask dump:")
     }
 }
+
+@inline(never)
+priv fn stask_overflow_recurse(n: u64) -> u64 {
+    let pad: [u8; 4096] = [0u8; 4096]
+    pad[0] = (n & 0xFFu64).to_u8()
+    let keep = std.u64.black_box(pad[0].to_u64())
+    if n == 0u64 { return keep }
+    keep + stask_overflow_recurse(n + 1u64)
+}
+
+test "a stackful task hitting its 64 KiB guard page prints a stack overflow diagnostic on SIGSEGV" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    assert TASK_GUARD_BYTES == 65536u64
+    assert TASK_STACK_BYTES == 262144u64 + 65536u64
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_STATE), std.sync.Ordering.Acquire) != TASK_STATE_OFF { return }
+    let (status, stderr) = provide { std.test.TrapChild, std.os.Libc } {
+        std.test.child_report(|| -> () {
+            provide { std.tasks.StackTasks } {
+                scope {
+                    let t = fork { stask_overflow_recurse(1u64) }
+                    let _ = std.tasks.Task.join_ok(move t)
+                }
+            }
+        })?
+    }
+    let sig: i32 = status & 127i32
+    let sigbus: i32 = if std.os.target() is .MacOs { 10i32 } else { 7i32 }
+    assert sig == 11i32 || sig == sigbus
+    assert stderr.contains("blood: stack overflow in task (hit 64 KiB guard page)")
+}

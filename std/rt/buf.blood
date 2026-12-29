@@ -1251,6 +1251,7 @@ pub fn pool_env_run_linux(slot_a: u64, hook: (u64, u64, u64), flags: i32) -> i32
     let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 };
     provide { JobSys } { JobSys.run(hook.0, at) };
     let _ = std.u64.black_box(hook.1);
+    tls = rt_tls_addr<RtTls>();
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
@@ -1290,6 +1291,7 @@ pub fn pool_env_run_darwin(slot_a: u64, hook: (u64, u64, u64), alloc_len: u64) -
     let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 };
     provide { JobSys } { JobSys.run(hook.0, at) };
     let _ = std.u64.black_box(hook.1);
+    tls = rt_tls_addr<RtTls>();
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);

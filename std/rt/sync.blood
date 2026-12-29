@@ -1440,6 +1440,7 @@ pub fn rt_try_run_masked(code: u64, at: u64, add_mask: u64, prev_mask: u64) {
     // Direct intrinsics avoid counted helper calls around `JobSys.run`; bits 34..37 never touch bit 32.
     rt_store_u64(tls, TLS_FLAGS, rt_load_u64(tls, TLS_FLAGS) | add_mask);
     provide { JobSys } { JobSys.run(code, at) };
+    tls = rt_tls_addr<RtTls>();
     let cur_flags: u64 = rt_load_u64(tls, TLS_FLAGS);
     rt_store_u64(tls, TLS_FLAGS, (cur_flags & (TLS_FLAG_UNWIND_LOCKS_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_mask)
 }
@@ -1460,6 +1461,7 @@ pub fn rt_job_run_uncounted(code: u64, env: u64) -> u32 {
     rt_store_u64(tls, TLS_PENDING_BOX, 0)
     rt_store_u64(tls, TLS_PENDING_DROP, 0)
     provide { JobSys } { JobSys.run(code, env) }
+    tls = rt_tls_addr<RtTls>()
     let trap = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7F).to_u32()
     rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0)
     rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
@@ -3288,6 +3290,7 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
     // A trap caught here must leave a caller that holds the spawn lock its lock.
     rt_try_run_masked(parts.0, at, UNWIND_LOCK_SPAWN, rt_load_u64(tls, TLS_FLAGS) & TLS_FLAG_UNWIND_LOCKS_MASK);
     let _ = std.u64.black_box(parts.1);
+    tls = rt_tls_addr<RtTls>();
     if rt_load_u64(tls, TLS_JOB_TRAP_CODE) != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
     rt_store_u64(tls, TLS_PENDING_DROP, prev_pd);
@@ -6235,6 +6238,7 @@ pub fn pool_start_commit_with(
         provide { JobSys } { JobSys.run(parts.0, at) };
         let _ = std.u64.black_box(parts.1)
     };
+    tls = rt_tls_addr<RtTls>();
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     let trap: u8 = (raw_trap & 0x7Fu64).to_u8();

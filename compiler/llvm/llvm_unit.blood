@@ -18,12 +18,14 @@ pub fn emit_rt_arena_release_decl(mut out: str, rt: RtInput) -> Option<UnitSym> 
 /// When `arena_release` is `None` (an arena-free image), emits no external call. This is
 /// everything an `@export` on a foreign thread gives back between calls under `--cdylib`, and the
 /// first half of giving the block itself back ([[write_arena_foreign_exit]]).
-pub fn write_arena_scratch_reset(mut out: str, link: str, arena_release: Option<UnitSym>) {
+pub fn write_arena_scratch_reset(mut out: str, link: str, mode: RtMode, target: LlvmTarget, arena_release: Option<UnitSym>) {
     let release_call: str = match arena_release {
         Option.Some { value: rel } => "  call fastcc i8 ${rel.raw}()\n"
         Option.None => ""
     }
-    out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${release_call}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
+    let base_call = rt_tls_addr_call(mode, target, "@__blood_arena_base")
+    let wm_call = rt_tls_addr_call(mode, target, "@__blood_arena_wm")
+    out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = ${base_call}\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${release_call}  %wm_p = ${wm_call}\n  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
 /// 64-byte size-prefix header ahead of each Linux/Android `mmap`-backed per-thread arena block
@@ -58,9 +60,10 @@ pub fn arena_block_free_ir(ptr_reg: str, target: LlvmTarget) -> str {
 /// thread's base reads empty. Stays arena-only so callback, `@c_fn`, and `@export` returns keep
 /// the thread's warm buffer cache; `std.rt.buf_flush` runs only from
 /// `@__blood_arena_thread_dtor` and `@blood_thread_leave`.
-pub fn write_arena_foreign_exit(mut out: str, link: str, pal: u64, target: LlvmTarget) {
+pub fn write_arena_foreign_exit(mut out: str, link: str, mode: RtMode, pal: u64, target: LlvmTarget) {
     let free_ir: str = arena_block_free_ir("%base", target)
-    out.push("define ${link}void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @__blood_arena_scratch_reset()\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %free_block\n")
+    let base_call = rt_tls_addr_call(mode, target, "@__blood_arena_base")
+    out.push("define ${link}void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @__blood_arena_scratch_reset()\n  %base_p = ${base_call}\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %free_block\n")
     out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n")
     out.push("${free_ir}  br label %done\ndone:\n  ret void\n}\n\n")
 }

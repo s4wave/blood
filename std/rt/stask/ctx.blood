@@ -87,13 +87,13 @@ priv const TASK_ACT_YIELD: u64 = 0u64
 priv const TASK_ACT_PARK: u64 = 1u64
 pub const TASK_ACT_DONE: u64 = 2u64
 
-/// Address space each task's stack reserves. Pages are committed as a task first touches them.
-///
-/// A WebAssembly task keeps only the values whose address is taken here, and the engine the rest. All of
-/// its memory lies within 4 GiB, so 10,000 tasks must fit there.
-pub const TASK_STACK_BYTES: u64 = if std.os.target_os() == 3u8 { 65536u64 } else { 262144u64 }
-/// The unmapped bytes at the low end of each stack: one page on every supported host.
-priv const TASK_GUARD_BYTES: u64 = 16384u64
+/// The unmapped bytes at the low end of each native stack: 64 KiB so large C frames hit the guard
+/// instead of stepping into a neighbour stack.
+priv const TASK_GUARD_BYTES: u64 = 65536u64
+/// Address space each task's stack reserves: 256 KiB usable plus [[TASK_GUARD_BYTES]] on native
+/// hosts, and 64 KiB on WebAssembly (where linear memory is 4 GiB and the engine owns the call
+/// stack). Pages are committed as a task first touches them.
+pub const TASK_STACK_BYTES: u64 = if std.os.target_os() == 3u8 { 65536u64 } else { 262144u64 + TASK_GUARD_BYTES }
 /// Stacks are mapped this many at a time, so 100,000 tasks stay far below Linux's limit of 65,530
 /// mappings.
 priv const TASK_SLAB_STACKS: u64 = if std.os.target_os() == 3u8 { 16u64 } else { 64u64 }
@@ -149,6 +149,163 @@ priv fn task_stack_release(t: u64) {
                 std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_FIXED | std.rt.MAP_NORESERVE, -1, 0u64,
             )
         }
+    }
+}
+
+/// Size of the per-worker alternate signal stack (64 KiB, matching `CRASH_ALTSTACK_BYTES`).
+priv const TASK_ALTSTACK_BYTES: u64 = 65536u64
+/// POSIX `SS_DISABLE` (`2` on Linux, `4` on Darwin).
+priv const TASK_SS_DISABLE: i32 = if std.os.linux() { 2i32 } else { 4i32 }
+/// Byte offsets of `ss_size` and `ss_flags` inside POSIX `stack_t` (24 bytes).
+priv const TASK_ST_SIZE_OFF: u64 = if std.os.linux() { 16u64 } else { 8u64 }
+priv const TASK_ST_FLAGS_OFF: u64 = if std.os.linux() { 8u64 } else { 16u64 }
+/// POSIX `SIGSEGV` (`11`) and `SIGBUS` (`7` on Linux, `10` on Darwin).
+priv const TASK_SIGSEGV: i32 = 11i32
+priv const TASK_SIGBUS: i32 = if std.os.linux() { 7i32 } else { 10i32 }
+/// Byte offset of `si_addr` inside POSIX `siginfo_t` (`16` on Linux, `24` on Darwin).
+priv const TASK_SI_ADDR_OFF: u64 = if std.os.linux() { 16u64 } else { 24u64 }
+/// `SA_ONSTACK | SA_SIGINFO | SA_RESETHAND`, matching `compiler/llvm/llvm_crash_unwind.blood`.
+priv const TASK_SA_FLAGS: i32 = if std.os.linux() { -2013265916i32 } else { 69i32 }
+
+@target(os: "linux", os: "macos")
+priv shareable extern service TaskFaultSys {
+    fn sigaltstack(ss: std.Option<ThreadPtr>, old: std.Option<ThreadPtr>) -> i32 = "sigaltstack";
+    fn crash_handler(sig: i32, info: Option<TePtr>, uc: Option<TePtr>) = "__blood_crash_handler";
+    @c_symbol("__blood_crash_handler") fn crash_handler_sym() -> std.ffi.CFn<fn(i32, Option<TePtr>, Option<TePtr>)>;
+    @c_symbol("blood_rt_task_fault") fn on_fault() -> std.ffi.CFn<fn(i32, u64, u64)>;
+}
+
+/// Ensures the calling worker thread has a 64 KiB alternate signal stack even when
+/// `BLOOD_BACKTRACE=0` skipped `@__blood_rt_thread_init`, so hitting a task guard page delivers
+/// `SIGSEGV` / `SIGBUS` onto the altstack instead of silently killing the process.
+@cold
+@overflow(wrap)
+priv fn task_altstack_ensure() {
+    if std.os.target_os() >= 2u8 { return }
+    let cur = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 }
+    let cur_a = job_env_addr(cur)
+    let ok = provide { TaskFaultSys } {
+        TaskFaultSys.sigaltstack(.None, .Some(ThreadPtr.Raw { addr: cur_a })) == 0i32
+    }
+    let cur_sz = rt_load_u64(cur_a, TASK_ST_SIZE_OFF)
+    let cur_fl = std.rt.atomic_load_at<u32>(cur_a + TASK_ST_FLAGS_OFF, std.sync.Ordering.Relaxed).to_i32()
+    let _ = std.u64.black_box(cur_a)
+    if ok && (cur_fl & TASK_SS_DISABLE) == 0i32 && cur_sz >= 16384u64 { return }
+    let base = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0u64, TASK_ALTSTACK_BYTES, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64,
+        )
+    }
+    if base == std.rt.MAP_FAILED || base == 0u64 { return }
+    let ss = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 }
+    let ss_a = job_env_addr(ss)
+    rt_store_u64(ss_a, 0u64, base)
+    rt_store_u64(ss_a, TASK_ST_SIZE_OFF, TASK_ALTSTACK_BYTES)
+    std.rt.atomic_store_at<u32>(ss_a + TASK_ST_FLAGS_OFF, 0u32, std.sync.Ordering.Relaxed)
+    let installed = provide { TaskFaultSys } {
+        TaskFaultSys.sigaltstack(.Some(ThreadPtr.Raw { addr: ss_a }), .None) == 0i32
+    }
+    let _ = std.u64.black_box(ss_a)
+    if !installed {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(base, TASK_ALTSTACK_BYTES) }
+    }
+}
+
+/// Async-signal-safe `SIGSEGV` / `SIGBUS` handler for stackful tasks. When the faulting address
+/// lands in the running task's 64 KiB guard region, writes a stack-overflow diagnostic to stderr,
+/// then chains to `@__blood_crash_handler` when it was previously installed or unblocks and
+/// re-raises the signal under `SIG_DFL` (restored by `SA_RESETHAND`).
+@target(os: "linux", os: "macos")
+@c_fn("blood_rt_task_fault", signal_safe: true)
+@overflow(wrap)
+pub fn task_fault_handler(sig: i32, info: u64, uc: u64) needs { TermExitSigSys, RtDiag, TaskFaultSys } {
+    if std.os.target_os() >= 2u8 { return }
+    if info != 0u64 {
+        let addr = rt_load_u64(info, TASK_SI_ADDR_OFF)
+        let t = rt_load_u64(rt_tls_addr<RtTls>(), TLS_TASK)
+        if t != 0u64 {
+            let guard_lo = t + TASK_REC_BYTES - TASK_STACK_BYTES
+            let guard_hi = guard_lo + TASK_GUARD_BYTES
+            if addr >= guard_lo && addr < guard_hi {
+                let _ = RtDiag.write(2i32, b"blood: stack overflow in task (hit 64 KiB guard page)\n")
+            }
+        }
+    }
+    let s = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_TASK_SCHED, std.sync.Ordering.Acquire)
+    if s != 0u64 {
+        let off = if sig == TASK_SIGSEGV { S_FAULT_SEGV_CHAIN } else { S_FAULT_BUS_CHAIN }
+        let chain = std.rt.atomic_load_at<u64>(s + off, std.sync.Ordering.Acquire)
+        if chain != 0u64 {
+            TaskFaultSys.crash_handler(sig, te_opt_ptr(info), te_opt_ptr(uc))
+            return
+        }
+    }
+    let dummy: std.sys.SigSet = te_sigset_empty()
+    let _ = TermExitSigSys.pthread_sigmask(std.os.SIG_UNBLOCK, te_sigset_single(sig), mut dummy)
+    let _ = TermExitSigSys.raise(sig)
+    TermExitSigSys.exit_now(128i32 + sig)
+}
+
+/// Wraps `sig` with `handler` (`SA_ONSTACK | SA_SIGINFO | SA_RESETHAND`) when its current handler
+/// is `SIG_DFL` or `@__blood_crash_handler` (`crash_addr`), recording in `s + slot_off` whether
+/// [[task_fault_handler]] should chain to `@__blood_crash_handler`. Leaves custom user handlers
+/// untouched.
+@cold
+@overflow(wrap)
+priv fn task_fault_install_sig(s: u64, sig: i32, slot_off: u64, handler: u64, crash_addr: u64) {
+    if std.os.linux() {
+        let abi = linux_sigaction_abi()
+        if abi == LINUX_SA_ABI_UNKNOWN { return }
+        let bionic = abi == LINUX_SA_ABI_BIONIC
+        let cur_raw = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let qrc = provide { TermExitSigSys } { TermExitSigSys.linux_sigaction(sig, .None, mut cur_raw) }
+        if qrc != 0i32 { return }
+        let cur = linux_sigaction_decode(bionic, cur_raw)
+        if cur.handler != std.os.SIG_DFL && cur.handler != crash_addr { return }
+        let chain = if cur.handler == crash_addr && crash_addr != 0u64 { 1u64 } else { 0u64 }
+        std.rt.atomic_store_at<u64>(s + slot_off, chain, std.sync.Ordering.Release)
+        let want = std.os.LinuxSigaction { handler, mask: [0u64; 16], flags: TASK_SA_FLAGS, pad: 0i32, restorer: 0u64 }
+        let enc = linux_sigaction_encode(bionic, .Some(want))
+        let prev_raw = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let rc = provide { TermExitSigSys } { TermExitSigSys.linux_sigaction(sig, enc, mut prev_raw) }
+        if rc == 0i32 {
+            let prev = linux_sigaction_decode(bionic, prev_raw)
+            if prev.handler == crash_addr && crash_addr != 0u64 {
+                std.rt.atomic_store_at<u64>(s + slot_off, 1u64, std.sync.Ordering.Release)
+            }
+        }
+        return
+    }
+    if std.os.target() is .MacOs {
+        let cur = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        let qrc = provide { TermExitSigSys } { TermExitSigSys.darwin_sigaction(sig, .None, mut cur) }
+        if qrc != 0i32 { return }
+        if cur.handler != std.os.SIG_DFL && cur.handler != crash_addr { return }
+        let chain = if cur.handler == crash_addr && crash_addr != 0u64 { 1u64 } else { 0u64 }
+        std.rt.atomic_store_at<u64>(s + slot_off, chain, std.sync.Ordering.Release)
+        let act = std.os.DarwinSigaction { handler, mask: 0u32, flags: TASK_SA_FLAGS }
+        let prev = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        let rc = provide { TermExitSigSys } { TermExitSigSys.darwin_sigaction(sig, .Some(act), mut prev) }
+        if rc == 0i32 && prev.handler == crash_addr && crash_addr != 0u64 {
+            std.rt.atomic_store_at<u64>(s + slot_off, 1u64, std.sync.Ordering.Release)
+        }
+    }
+}
+
+/// Installs [[task_fault_handler]] on `SIGSEGV` (and `SIGBUS` on macOS) once when the stackful-task
+/// scheduler starts.
+@cold
+@overflow(wrap)
+priv fn task_fault_install(s: u64) {
+    if std.os.target_os() >= 2u8 { return }
+    if false { provide { TermExitSigSys, RtDiag, TaskFaultSys } { task_fault_handler(0i32, 0u64, 0u64) } }
+    let handler = std.ffi.CFn.raw(provide { TaskFaultSys } { TaskFaultSys.on_fault() })
+    let crash_addr = std.ffi.CFn.raw(provide { TaskFaultSys } { TaskFaultSys.crash_handler_sym() })
+    if handler == 0u64 { return }
+    task_fault_install_sig(s, TASK_SIGSEGV, S_FAULT_SEGV_CHAIN, handler, crash_addr)
+    if std.os.target() is .MacOs {
+        task_fault_install_sig(s, TASK_SIGBUS, S_FAULT_BUS_CHAIN, handler, crash_addr)
     }
 }
 

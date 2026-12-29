@@ -442,7 +442,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
-    let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
+    let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook, mode }
     push_state_helpers(mut out, link, state_cells(), state_opts, target)
     push_fail_report(mut out, link)
     let names = trap_names()
@@ -452,14 +452,14 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     write_cell_runtime(mut out, link, mode, target, pal)
     write_arena_drop_runtime(mut out, link, mode, target, pal)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
-    write_arena_scratch_reset(mut out, link, arena_release)
+    write_arena_scratch_reset(mut out, link, mode, target, arena_release)
     let buf_flush: Option<UnitSym> = if exit_hook && rt.buf_flush_sym is .Some(bf) {
         ensure_rt_decl(mut out, bf.raw, "declare hidden fastcc i8 ${bf.raw}() #0")
         .Some(bf.clone())
     } else {
         .None
     }
-    write_arena_foreign_exit(mut out, link, pal, target)
+    write_arena_foreign_exit(mut out, link, mode, pal, target)
     write_export_frame_runtime(mut out, link, export_frame_mode(mode), target)
     // Every native runtime-owning image registers the thread-exit hook so C-started threads drain
     // their arena and buffer cache on exit; only `--cdylib` adds the trap-guard and host C API.

@@ -240,10 +240,10 @@ pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
 /// `@lang("rt_root")`/`@lang("rt_tls")` blocks instead.
 pub struct StateCell { slot: u8, symbol: str, tls: bool, read_only: bool, width: u64, owner: StateOwner }
 
-/// A cell's address as `%c<i>`, through `llvm.threadlocal.address` when it is thread-local.
-pub fn push_state_cell(mut out: str, c: StateCell, i: u64) {
+/// A cell's address as `%c<i>`, through [[rt_tls_addr_call]] when it is thread-local.
+pub fn push_state_cell(mut out: str, c: StateCell, i: u64, mode: RtMode, target: LlvmTarget) {
     if c.tls {
-        out.push("  %c$i = call ptr @llvm.threadlocal.address.p0(ptr ${c.symbol})\n")
+        out.push("  %c$i = ${rt_tls_addr_call(mode, target, c.symbol)}\n")
     } else {
         out.push("  %c$i = getelementptr inbounds i8, ptr ${c.symbol}, i64 0\n")
     }
@@ -259,6 +259,8 @@ priv struct StateHelperOptions {
     /// Emit `@__blood_arena_thread_attach()` on a non-zero write to `STATE_ARENA_BASE`, only when
     /// `with_set` is also true.
     attach_arena: bool
+    /// Runtime image mode, controlling how thread-local addresses are loaded.
+    mode: RtMode = RtMode.Library
 }
 
 priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts: StateHelperOptions, target: LlvmTarget) {
@@ -288,7 +290,7 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
             } else { "@environ" }
             get_arms.push("  %env = load volatile ptr, ptr $cell, align $pal\n  %env_addr = ptrtoint ptr %env to i64\n  ret i64 %env_addr\n")
         } else {
-            push_state_cell(mut get_arms, c, i)
+            push_state_cell(mut get_arms, c, i, opts.mode, target)
             if c.width == 0 {
                 if split_ptr32 { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w32_$i = ptrtoint ptr %v$i to i32\n  %w$i = zext i32 %w32_$i to i64\n  ret i64 %w$i\n") }
                 else { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w$i = ptrtoint ptr %v$i to i64\n  ret i64 %w$i\n") }
@@ -302,7 +304,7 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                 if sets.len() > 0 { sets.push(" ") }
                 sets.push("i8 $i, label %s$i")
                 set_arms.push("s$i:\n")
-                push_state_cell(mut set_arms, c, i)
+                push_state_cell(mut set_arms, c, i, opts.mode, target)
                 if c.width == 0 {
                     if split_ptr32 { set_arms.push("  %n32_$i = trunc i64 %value to i32\n  %n$i = inttoptr i32 %n32_$i to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }
                     else { set_arms.push("  %n$i = inttoptr i64 %value to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }

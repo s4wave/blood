@@ -66,7 +66,7 @@ priv fn preempt_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) -> str fai
     let off_s = ir_id("", PREEMPT_TLS_PTR_OFF)
     let out_ssa = "%pmp_ptr_$n"
 
-    out.push("  %pmp_tp_$n = call ptr @llvm.threadlocal.address.p0(ptr ${rc.sym})\n")
+    out.push("  %pmp_tp_$n = ${rt_tls_addr_call(c.rt_mode, c.target, rc.sym)}\n")
     out.push("  %pmp_pp_$n = getelementptr inbounds i8, ptr %pmp_tp_$n, i64 $off_s\n")
     out.push("  %pmp_raw_$n = load ptr, ptr %pmp_pp_$n, align 8\n")
     out.push("  %pmp_nn_$n = icmp ne ptr %pmp_raw_$n, null\n")

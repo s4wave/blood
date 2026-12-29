@@ -321,7 +321,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let needs_tls_ctx = ctx_mode is CbCtxMode.Tls && (cb.captures > 0 || is_fallible)
     if cb.captures > 0 || is_fallible {
         if needs_tls_ctx {
-            head.push("  %ctxp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cbctx_$suffix)\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
+            head.push("  %ctxp = ${rt_tls_addr_call(rt_mode, target, "@__blood_cbctx_$suffix")}\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
         }
         head.push("  %ctxnull = icmp eq ptr $ctx_val, null\n")
         tramp_trap_if(mut head, t, mut traps, "callback_off_thread", "%ctxnull", "ctxok")

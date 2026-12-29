@@ -800,9 +800,10 @@ pub fn c_capture(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
     if !has_ctx {
         let pal = ptr_bytes(memo.abi.ptr)
         let slot: str = "@__blood_cbctx_$hash"
-        emit_ir2(mut out, fe, "  %cbslot_~n = call ptr @llvm.threadlocal.address.p0(ptr ~0)\n  %cbold_~n = load ptr, ptr %cbslot_~n, align ~p\n  store ptr ~1, ptr %cbslot_~n, align ~p\n", n, slot, ctx)
+        let slot_call = rt_tls_addr_call(c.rt_mode, c.target, slot)
+        emit_ir2(mut out, fe, "  %cbslot_~n = ~0\n  %cbold_~n = load ptr, ptr %cbslot_~n, align ~p\n  store ptr ~1, ptr %cbslot_~n, align ~p\n", n, slot_call, ctx)
         // Ahead of any `mut [T]` tag check already queued, so a trap there leaves the slot restored.
-        let back: str = "  store ptr %cbold_$n, ptr %cbslot_$n, align $pal\n"
+        let back: str = "  %cbslot_r_$n = ${slot_call}\n  store ptr %cbold_$n, ptr %cbslot_r_$n, align $pal\n"
         // A trap `_longjmp`s past that restore, so the slot also links a node in this frame that
         // `@__blood_export_unwind` replays (`@__blood_ctx_restore_head`, unlinked with the restore).
         if cbctx_chain(c) {
