@@ -1605,3 +1605,270 @@ test "Uring: live open matches kernel IORING_FEAT_NO_IOWAIT and enters cleanly" 
         }
     }
 }
+
+/// Runs one `StackTasks` migration round on `ring`: waits on a channel handoff to let the task
+/// move across workers, then performs a multishot recv and a ring-owned send on `server_nat`.
+priv fn ut_stask_uring_round(
+    mut ring: std.sys.Uring,
+    server_nat: std.sys.NativeSocketFd,
+    client_fd: std.os.Fd,
+    round: u64,
+) -> bool needs { std.sys.Net } {
+    // Send from client so the multishot recv on server_nat completes while the task parks.
+    if (try std.sys.Net.send(client_fd, b"ping")) is .Err(_) { return false }
+    let recv_cqe: std.sys.UringCqe = ut_wait_one_cqe(mut ring);
+    if !recv_cqe.ok || recv_cqe.user_data != 41u64 || recv_cqe.res != 4i32 { return false }
+    if (recv_cqe.flags & std.sys.URING_CQE_F_BUFFER) == 0u32 { return false }
+    let bid: u16 = (recv_cqe.flags >> 16u32).to_u16();
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+    ring.copy_buf_into(bid, 4u32, mut rx);
+    ring.recycle_buf(bid);
+    if !std.bytes.eq(rx.view_of(), b"ping") { return false }
+
+    // Queue an echo send back through the same ring across migrations and reclaim its buffer.
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+    tx.push_bytes(b"pong");
+    match ring.push_send(server_nat, move tx, 0u64, 1000u64 + round) {
+        .Queued => (),
+        .Empty { buf } => { let _ = move buf; return false },
+        .Full { buf } => { let _ = move buf; return false },
+    }
+    let send_cqe: std.sys.UringCqe = ut_wait_one_cqe(mut ring);
+    if !send_cqe.ok || send_cqe.user_data != 1000u64 + round || send_cqe.res != 4i32 || !send_cqe.has_send_buf {
+        return false
+    }
+    let reclaimed: std.bytes.Bytes = ring.take_send_buf();
+    if !std.bytes.eq(reclaimed.view_of(), b"pong") { return false }
+
+    let echo: std.bytes.Bytes = std.bytes.Bytes.new();
+    let got: u64 = try { std.sys.Net.recv_upto(client_fd, mut echo, 4u64)? } catch { std.sys.IoError { .. } => 0u64 };
+    got == 4u64 && std.bytes.eq(echo.view_of(), b"pong")
+}
+
+priv fn ut_stask_uring_driver(
+    server: std.os.Fd,
+    client: std.os.Fd,
+    go_ch: std.sync.Channel<u64>,
+    done_ch: std.sync.Channel<u64>,
+) -> bool needs { std.sys.Net } {
+    assert std.rt.task_polls_here()
+    let nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(server) {
+        .Some { value: n } => n,
+        .None => return false,
+    };
+    let ring: std.sys.Uring = match std.sys.Uring.open(nat) {
+        .Some { value: u } => u,
+        .None => return false,
+    };
+    defer { std.sys.Uring.close(move ring) }
+
+    // Rings opened on StackTasks omit thread-bound setup flags.
+    if ring.single_issuer || ring.defer_taskrun { return false }
+    if !ring.push_recv_mshot(nat, 41u64) { return false }
+    if ring.submit_and_wait(0u32) < 0i32 { return false }
+
+    let all_ok: bool = true;
+    for r in 0u64..48u64 {
+        // Bounce across a channel handshake with sibling tasks to induce migration.
+        let _ = go_ch.send(r);
+        let ack: u64 = match (try done_ch.recv()) {
+            .Ok(v) => v,
+            .Err(_) => { all_ok = false; break },
+        };
+        if ack != r || !ut_stask_uring_round(mut ring, nat, client, r) {
+            all_ok = false;
+            break
+        }
+    }
+    let _ = go_ch.send(9999u64);
+    all_ok
+}
+
+priv fn ut_stask_uring_waiter(
+    nat: std.sys.NativeSocketFd,
+    wk: std.sys.UringWake,
+    i: u64,
+    count: u64,
+    armed: std.sync.Atomic<u64>,
+    woken: std.sync.Atomic<u64>,
+    all_armed: std.sync.WaitFlag,
+) -> bool needs { std.sys.Net } {
+    if !std.rt.task_polls_here() { return false }
+    let ring: std.sys.Uring = match std.sys.Uring.open(nat) {
+        .Some { value: u } => u,
+        .None => return false,
+    };
+    defer { std.sys.Uring.close(move ring) }
+    if ring.single_issuer || ring.defer_taskrun { return false }
+    if !ring.push_poll_wake(wk, 500u64 + i) { return false }
+    if ring.submit_and_wait(0u32) < 0i32 { return false }
+    if armed.fetch_add(1u64, .SeqCst) + 1u64 == count {
+        all_armed.notify_all();
+    }
+    let cqe: std.sys.UringCqe = ut_wait_one_cqe(mut ring);
+    if cqe.user_data != 500u64 + i || cqe.res <= 0i32 { return false }
+    let _ = woken.fetch_add(1u64, .SeqCst);
+    true
+}
+
+priv fn ut_stask_uring_cancel_waiter(
+    nat: std.sys.NativeSocketFd,
+    wk_idle: std.sys.UringWake,
+    entered: std.sync.Atomic<u32>,
+) -> i32 needs { std.sys.Net } {
+    let ring: std.sys.Uring = match std.sys.Uring.open(nat) {
+        .Some { value: u } => u,
+        .None => return -1i32,
+    };
+    defer { std.sys.Uring.close(move ring) }
+    if !ring.push_poll_wake(wk_idle, 601u64) { return -2i32 }
+    entered.store(1u32, .Release);
+    ring.submit_and_wait(1u32)
+}
+
+@timeout(ms: 15000)
+test "Uring: StackTasks omits single-issuer flags and works across task migrations" {
+    if !std.os.linux() || !ut_uring_available() { return }
+    provide { std.sys.Net.Live, std.tasks.StackTasks } {
+        // Warm up multiple workers before opening the ring so tasks can migrate freely.
+        let warm = std.sync.Atomic.new(0u64);
+        scope {
+            let kids = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>();
+            for _ in 0u64..16u64 {
+                kids.push_linear(fork {
+                    let _ = warm.fetch_add(1u64, .SeqCst);
+                    std.rt.task_yield()
+                })
+            }
+            kids.drain_with { move t => t.join_ok() }
+        }
+        assert std.sync.Atomic.into_inner(move warm) == 16u64
+
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?;
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?;
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+        defer { std.sys.Net.close(move client) ?? () }
+        let server: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer { std.sys.Net.close(move server) ?? () }
+
+        let go_ch = std.sync.Channel.new<u64>(1u64);
+        let done_ch = std.sync.Channel.new<u64>(1u64);
+        let ok: bool = scope {
+            let driver = fork { ut_stask_uring_driver(server, client, go_ch, done_ch) };
+            let hopper = fork {
+                loop {
+                    match (try go_ch.recv()) {
+                        .Ok(v) => {
+                            if v == 9999u64 { break }
+                            std.rt.task_yield();
+                            let _ = done_ch.send(v);
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            };
+            let res: bool = driver.join_ok();
+            hopper.join_ok();
+            res
+        };
+        std.sync.Channel.close(go_ch);
+        std.sync.Channel.close(done_ch);
+        std.sync.Channel.release(move go_ch);
+        std.sync.Channel.release(move done_ch);
+        assert ok
+    }
+}
+
+@timeout(ms: 15000)
+test "Uring: StackTasks parks many waiting rings via poll.blood without holding worker threads" {
+    if !std.os.linux() || !ut_uring_available() { return }
+    provide { std.sys.Net.Live, std.tasks.StackTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?;
+        defer { std.sys.Net.close(move listener) ?? () }
+        let nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(listener) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+
+        // Park 24 rings (well above CPU core count) on one shared UringWake; if any ring held a
+        // worker thread in io_uring_enter, sibling tasks would starve or stall.
+        let wk: std.sys.UringWake = match std.sys.UringWake.open(nat) {
+            .Some { value: w } => w,
+            .None => { assert false; return },
+        };
+        defer { std.sys.UringWake.close(move wk) }
+
+        let count: u64 = 24u64;
+        let armed = std.sync.Atomic.new(0u64);
+        let woken = std.sync.Atomic.new(0u64);
+        let all_armed = std.sync.WaitFlag.new();
+        defer { all_armed.close() }
+
+        let all_ok: bool = scope {
+            let tasks = std.Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>();
+            for i in 0u64..count {
+                tasks.push_linear(fork { ut_stask_uring_waiter(nat, wk, i, count, armed, woken, all_armed) })
+            }
+
+            // Wait until all 24 rings have submitted and entered poll.blood park.
+            while armed.load(.Acquire) < count {
+                let _ = all_armed.wait_timeout(1_000_000_000u64);
+            }
+
+            // Prove worker threads remain free by running a 64-round channel ping-pong while all
+            // 24 Uring tasks stay parked.
+            let p_ch = std.sync.Channel.new<u64>(1u64);
+            let q_ch = std.sync.Channel.new<u64>(1u64);
+            scope {
+                let a = fork {
+                    for r in 0u64..64u64 {
+                        let _ = p_ch.send(r);
+                        assert (try q_ch.recv()).ok() == .Some(r)
+                    }
+                };
+                let b = fork {
+                    for r in 0u64..64u64 {
+                        assert (try p_ch.recv()).ok() == .Some(r)
+                        let _ = q_ch.send(r);
+                    }
+                };
+                a.join_ok();
+                b.join_ok();
+            }
+            std.sync.Channel.close(p_ch);
+            std.sync.Channel.close(q_ch);
+            std.sync.Channel.release(move p_ch);
+            std.sync.Channel.release(move q_ch);
+
+            // Wake all 24 parked rings simultaneously and join them.
+            wk.signal();
+            let ok_all: bool = true;
+            tasks.drain_with { move t => if !t.join_ok() { ok_all = false } }
+            ok_all
+        };
+        assert all_ok
+        assert std.sync.Atomic.into_inner(move armed) == count
+        assert std.sync.Atomic.into_inner(move woken) == count
+
+        // Verify scope cancellation wakes a StackTasks Uring wait promptly with -EINTR.
+        let wk_idle: std.sys.UringWake = match std.sys.UringWake.open(nat) {
+            .Some { value: w } => w,
+            .None => { assert false; return },
+        };
+        defer { std.sys.UringWake.close(move wk_idle) }
+        let entered = std.sync.Atomic.new(0u32);
+        let cancel_rc: i32 = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token();
+            let waiter = fork { ut_stask_uring_cancel_waiter(nat, wk_idle, entered) };
+            while entered.load(.Acquire) == 0u32 {
+                let _ = tok.wait_timeout(1_000_000u64);
+            }
+            let _ = tok.wait_timeout(15_000_000u64);
+            tok.cancel();
+            waiter.join_ok()
+        };
+        let _ = std.sync.Atomic.into_inner(move entered);
+        assert cancel_rc == -std.os.EINTR
+    }
+}

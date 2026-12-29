@@ -1,7 +1,9 @@
 /// Linux `io_uring` submission/completion ring with a registered provided-buffer ring
 /// (`IORING_REGISTER_PBUF_RING`) for zero-syscall-per-socket multishot `recv`, batched `send`,
-/// and `accept`. Single-threaded by design (uses `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN`
-/// when supported, falling back to `COOP_TASKRUN` and plain `CQSIZE`).
+/// and `accept`. Uses `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN` (falling back to
+/// `COOP_TASKRUN`) on dedicated threads, and omits those thread-bound flags when opened under
+/// [[std.tasks.StackTasks]] so tasks can migrate freely across workers while parking on the ring
+/// descriptor through `poll.blood`.
 ///
 /// On non-Linux hosts, under non-native [[std.sys.Net]] layers (virtual/simulated/mocked
 /// descriptors), or whenever `io_uring_setup` is blocked (e.g. default Docker seccomp `EPERM`,
@@ -490,6 +492,7 @@ pub linear struct std.sys.Uring {
     priv ts_scratch_sz: u64 = 0,
     priv pbuf_registered: bool = false,
     priv pbuf_resv: u64 = 0u64,
+    priv single_issuer: bool = false,
     priv defer_taskrun: bool = false,
     priv iowait: UringIoWait = .Default,
     priv has_submitted: bool = false,
@@ -604,15 +607,25 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
     };
     if scratch == 0u64 || scratch == std.rt.MAP_FAILED { return std.Option.None }
 
-    // SINGLE_ISSUER and IORING_RECV_MULTISHOT both landed in Linux 6.0; requiring SINGLE_ISSUER
-    // (plus PBUF_RING registration below) ensures older kernels (e.g. 5.19) fall back to epoll.
-    let base_flags: u32 = URING_SETUP_SINGLE_ISSUER | URING_SETUP_SUBMIT_ALL | URING_SETUP_CQSIZE;
-    let defer_taskrun: bool = true;
-    let fd: i32 = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_DEFER_TASKRUN);
-    if fd == -std.os.EINVAL {
-        defer_taskrun = false;
-        fd = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_COOP_TASKRUN | URING_SETUP_TASKRUN_FLAG);
-    }
+    // Under StackTasks, tasks migrate across worker threads, so omit SINGLE_ISSUER, DEFER_TASKRUN,
+    // and COOP_TASKRUN and wait through poll.blood instead of blocking a worker in io_uring_enter.
+    // On dedicated threads, SINGLE_ISSUER and IORING_RECV_MULTISHOT both landed in Linux 6.0;
+    // requiring SINGLE_ISSUER (plus PBUF_RING registration below) ensures older kernels fall back.
+    let migratable: bool = std.rt.tasks_hooked();
+    let single_issuer: bool = !migratable;
+    let defer_taskrun: bool = !migratable;
+    let fd: i32 = if migratable {
+        uring_try_setup(scratch, requested_sq, URING_SETUP_SUBMIT_ALL | URING_SETUP_CQSIZE)
+    } else {
+        let base_flags: u32 = URING_SETUP_SINGLE_ISSUER | URING_SETUP_SUBMIT_ALL | URING_SETUP_CQSIZE;
+        let got: i32 = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_DEFER_TASKRUN);
+        if got == -std.os.EINVAL {
+            defer_taskrun = false;
+            uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_COOP_TASKRUN | URING_SETUP_TASKRUN_FLAG)
+        } else {
+            got
+        }
+    };
     if fd < 0 {
         uring_unmap_if(scratch, URING_PAGE_SIZE);
         return std.Option.None
@@ -706,6 +719,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
         pbuf_ring, pbuf_ring_sz, pbuf_pool, pbuf_pool_sz,
         scratch_page: scratch,
         ts_scratch, ts_scratch_sz,
+        single_issuer,
         defer_taskrun,
         iowait,
     };
@@ -1818,6 +1832,125 @@ priv fn std.sys.Uring.submit_and_wait_blocking(mut u: std.sys.Uring, min_complet
     u.submit_and_wait_loop(min_complete, caller_to_submit, flags, 0u64, init_wake_cqes)
 }
 
+/// Parks a stackful task on `poll.blood`'s counter `at` while it still holds `seen`, for at most
+/// `timeout_ns` (`0` for no limit), registering with a live trackable cancel scope so cancellation
+/// wakes the task immediately without holding a worker thread.
+priv fn uring_task_park(at: u64, seen: u32, timeout_ns: u64, scope_state: u8) {
+    if scope_state == std.rt.CANCEL_SCOPE_LIVE && std.rt.cancel_poll_trackable() {
+        let node = std.rt.cancel_wait_futex_node(at);
+        if !std.rt.cancel_poll_arm(node) { return }
+        defer std.rt.cancel_wait_unregister(node);
+        if timeout_ns == 0u64 {
+            std.rt.park_u32(at, seen);
+        } else {
+            std.rt.park_u32_timeout(at, seen, timeout_ns);
+        }
+        return
+    }
+    let eff_timeout: u64 = if scope_state == std.rt.CANCEL_SCOPE_LIVE {
+        if timeout_ns == 0u64 || CANCEL_POLL_SLICE_NS < timeout_ns { CANCEL_POLL_SLICE_NS } else { timeout_ns }
+    } else {
+        timeout_ns
+    };
+    if eff_timeout == 0u64 {
+        std.rt.park_u32(at, seen);
+    } else {
+        std.rt.park_u32_timeout(at, seen, eff_timeout);
+    }
+}
+
+/// Submits queued SQEs without waiting and parks the running `StackTasks` task on `u.fd` via
+/// `poll.blood` until at least `min_complete` CQEs are ready or the scope cancels. Returns `None`
+/// only before submitting if `poll.blood` cannot watch `u.fd`.
+@overflow(wrap)
+priv fn std.sys.Uring.submit_and_wait_task(
+    mut u: std.sys.Uring,
+    min_complete: u32,
+    caller_to_submit: u32,
+) -> std.Option<i32> {
+    // Verify poll.blood can watch this ring descriptor before submitting so fallback stays clean.
+    let at: u64 = std.rt.task_poll_word(u.fd, std.rt.TASK_POLL_READ);
+    if at == 0u64 { return std.Option.None }
+
+    // Submit any queued SQEs without blocking the worker thread.
+    let cq_cap: u32 = if u.cq_mask != 0u32 { u.cq_mask + 1u32 } else { 0u32 };
+    let eff_min: u32 = if cq_cap != 0u32 && min_complete > cq_cap { cq_cap } else { min_complete };
+    let caller_submitted: u32 = 0u32;
+    if caller_to_submit > 0u32 {
+        std.rt.atomic_store_at<u32>(u.sq_tail_ptr, u.sq_tail_local, std.sync.Ordering.Release);
+        let (sub_rc, sub_total): (i32, u32) = loop (rem: u32 = u.sq_pending, acc: u32 = 0u32) {
+            let sq_flags: u32 = if u.sq_flags_ptr != 0u64 {
+                std.rt.atomic_load_at<u32>(u.sq_flags_ptr, std.sync.Ordering.Acquire)
+            } else {
+                0u32
+            };
+            let sub_flags: u32 = if (sq_flags & URING_SQ_CQ_OVERFLOW) != 0u32 {
+                URING_ENTER_GETEVENTS
+            } else {
+                0u32
+            };
+            let (got, consumed): (i32, u32) = u.enter_once(rem, 0u32, sub_flags, 0u64);
+            let next_acc: u32 = acc + consumed;
+            if got == -std.os.EINTR { continue(u.sq_pending, next_acc) }
+            break (got, next_acc)
+        };
+        caller_submitted = std.num.min<u32>(sub_total, caller_to_submit);
+        if sub_rc < 0 { return std.Option.Some { value: sub_rc } }
+    }
+
+    // Park on the ring descriptor via poll.blood until enough CQEs arrive or cancellation fires.
+    let rc: i32 = loop (waited: bool = false) {
+        if u.sq_flags_ptr != 0u64
+            && (std.rt.atomic_load_at<u32>(u.sq_flags_ptr, std.sync.Ordering.Acquire) & URING_SQ_CQ_OVERFLOW) != 0u32
+        {
+            let _ = u.flush_cq_events();
+        }
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+        let ready: u32 = u.cq_tail_cached - u.cq_head_local;
+        let cq_full: bool = cq_cap != 0u32 && ready >= cq_cap;
+        if ready >= eff_min || cq_full { break caller_submitted.to_i32() }
+
+        let cur_state: u8 = std.rt.cancel_scope_state();
+        if cur_state == std.rt.CANCEL_SCOPE_CANCELLED {
+            if waited { break -std.os.EINTR }
+            if ready == 0u32 {
+                let seen: u32 = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst);
+                if std.rt.task_poll_arm(u.fd, std.rt.TASK_POLL_READ) {
+                    std.rt.park_u32_timeout(at, seen, CANCEL_POLL_SLICE_NS);
+                    continue(true)
+                }
+            }
+            let now: u64 = std.rt.monotonic_ns();
+            if now != 0u64 { let _ = std.rt.task_sleep_until(now + CANCEL_POLL_SLICE_NS) }
+            continue(true)
+        }
+
+        if ready == 0u32 {
+            let seen: u32 = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst);
+            if !std.rt.task_poll_arm(u.fd, std.rt.TASK_POLL_READ) {
+                let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+                defer std.rt.exit_blocking(tok);
+                let blk: i32 = u.submit_and_wait_blocking(min_complete, u.sq_pending, URING_ENTER_GETEVENTS, cur_state);
+                break if blk >= 0 { caller_submitted.to_i32() + blk } else { blk }
+            }
+            u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+            let now_ready: u32 = u.cq_tail_cached - u.cq_head_local;
+            if now_ready >= eff_min || (cq_cap != 0u32 && now_ready >= cq_cap) {
+                break caller_submitted.to_i32()
+            }
+            uring_task_park(at, seen, 0u64, cur_state);
+            continue(true)
+        }
+
+        // Some CQEs are already present (0 < ready < eff_min), so u.fd is already level-triggered
+        // readable in epoll. Sleep a short slice off-worker instead of spinning on epoll_ctl.
+        let now: u64 = std.rt.monotonic_ns();
+        if now != 0u64 { let _ = std.rt.task_sleep_until(now + 200_000u64) }
+        continue(true)
+    };
+    std.Option.Some { value: rc }
+}
+
 /// Publishes all recycled provided buffers and queued SQEs, calls `io_uring_enter` waiting for at
 /// least `min_complete` CQEs, and refreshes the cached CQ tail. Adds `IORING_ENTER_NO_IOWAIT` to
 /// `GETEVENTS` calls whenever the kernel advertises `IORING_FEAT_NO_IOWAIT` so idle reactor waits
@@ -1872,6 +2005,12 @@ pub fn std.sys.Uring.submit_and_wait(mut u: std.sys.Uring, min_complete: u32) ->
         };
         u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
         return rc
+    }
+    if !u.single_issuer && std.rt.task_polls_here() {
+        match u.submit_and_wait_task(min_complete, to_submit) {
+            .Some { value: rc } => return rc,
+            .None => (),
+        }
     }
     let init_state: u8 = std.rt.cancel_scope_state();
     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);

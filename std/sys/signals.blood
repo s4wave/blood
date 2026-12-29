@@ -471,6 +471,8 @@ pub linear struct std.sys.SignalWatcher {
     priv owner_tid: u64,
     /// Heap-pinned 48-byte `[u64; 6]` per-signal sequence cursor on Windows (`0` on POSIX/mock).
     priv win_cursor: u64,
+    /// Underlying Linux `signalfd` watched inside `fd` (`epoll` fd), or `-1` on non-Linux/mock.
+    priv linux_sfd: i32 = -1i32,
 }
 
 /// Private tape-only constructor (`id >= 1`, `fd = None`), sealed to this file so external code
@@ -484,7 +486,7 @@ priv fn mock_signal_watcher(id: u64, mask: u8) -> std.sys.SignalWatcher requires
 /// (`Signals.Test` holds no `Process` capability and fails `Invalid` on a mislayered OS watcher).
 priv fn consume_mock_signal_watcher(move w: std.sys.SignalWatcher) -> (u64, bool) {
     match w {
-        std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor } => {
+        std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor, linux_sfd } => {
             let _ = mask;
             let _ = owner_tid;
             let had_os_fd: bool = match fd {
@@ -492,7 +494,7 @@ priv fn consume_mock_signal_watcher(move w: std.sys.SignalWatcher) -> (u64, bool
                     let _ = std.os.into_raw(move f);
                     true
                 },
-                std.Option.None {} => win_cursor != 0u64,
+                std.Option.None {} => win_cursor != 0u64 || linux_sfd >= 0i32,
             };
             (mock_id, had_os_fd)
         }
@@ -643,7 +645,7 @@ pub fn std.sys.SigpipeGuard.owned(g: std.sys.SigpipeGuard) -> bool {
 pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
     fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
         if std.os.linux() {
-            provide { std.os.EpollSys, std.sys.ProcSys } { linux_open(signals)? }
+            provide { std.os.EpollSys, std.os.Libc, std.sys.ProcSys } { linux_open(signals)? }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys, std.sys.ProcSys, std.os.Libc } { darwin_open(signals)? }
         } else if std.os.target() is .Windows {
@@ -674,7 +676,7 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
             std.Option.None {} => fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher"),
         };
         if std.os.linux() {
-            provide { std.os.EpollSys } { linux_try_recv(raw)? }
+            provide { std.os.EpollSys } { linux_try_recv_watcher(raw, w.linux_sfd, w.mask)? }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys } { darwin_try_recv(raw)? }
         } else {
@@ -696,7 +698,7 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
             std.Option.None {} => fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher"),
         };
         if std.os.linux() {
-            provide { std.os.EpollSys, std.os.Libc } { signal_linux_wait(raw, timeout_ns)? }
+            provide { std.os.EpollSys, std.os.Libc } { signal_linux_wait_watcher(raw, w.linux_sfd, w.mask, timeout_ns)? }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys } { signal_darwin_wait(raw, timeout_ns)? }
         } else {
@@ -705,7 +707,7 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
     }
     fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
         match w {
-            std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor } => {
+            std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor, linux_sfd } => {
                 if mock_id != 0u64 {
                     match fd {
                         std.Option.Some { value: f } => { let _ = std.os.into_raw(move f); },
@@ -715,7 +717,7 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
                 };
                 if std.os.linux() {
                     provide { std.os.Libc, std.sys.ProcSys } {
-                        linux_close(move fd, mask, owner_tid)
+                        linux_close(move fd, mask, owner_tid, linux_sfd)
                     }
                 } else if std.os.target() is .MacOs {
                     provide { std.os.Libc, std.sys.ProcSys } {

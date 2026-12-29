@@ -1,0 +1,439 @@
+/// Process-wide Linux signal catching via a signal-safe handler writing to permanent per-signal
+/// `eventfd` descriptors watched alongside `signalfd` in a per-watcher `epoll` instance.
+///
+/// Under `StackTasks` (or any multithreaded process where worker threads already run before
+/// `Signals.open` is called), Linux `sigprocmask` only blocks signals on the calling thread, so a
+/// process-directed signal delivered to another unmasked worker would run the default action and
+/// terminate the process. Installing `blood_sys_linux_on_signal` via `sigaction(2)` on the
+/// process-wide `0 -> 1` transition catches signals delivered to any unmasked thread and signals
+/// that signal's permanent `eventfd`, while `signalfd` continues to receive deliveries queued to
+/// threads that hold the signal blocked. Each watcher's `epoll` fd watches both its `signalfd`
+/// and the permanent `eventfd`s for its watched signals, so `Signals.poll_fd`, `Signals.wait`,
+/// `std.sys.Poll`, and `poll.blood` wake uniformly from either path.
+namespace std.rt;
+
+/// Linux-only slot inside `SIG_TBL` (`SIG_TBL_SAVED_HANDLER`, offset 32, 8-aligned, unused on
+/// Linux) storing the lazily allocated pointer to the process-wide `LinuxCatchTable`.
+priv const LINUX_CATCH_TBL_OFF: u64 = 32u64;
+/// Offset of `efd_plus_one: [u32; 6]` inside `LinuxCatchTable`.
+priv const LINUX_CATCH_EFD_OFF: u64 = 0u64;
+
+/// Transparent `int *` wrapper returned by `__errno_location` for async-signal-safe errno save.
+@derive(Copy)
+@repr(transparent)
+priv struct LinuxCatchErrnoPtr {
+    priv addr: u64,
+}
+
+/// Async-signal-safe Linux extern calls used strictly by [[linux_on_signal]].
+@target(os = "linux")
+priv shareable extern service LinuxCatchSigSys {
+    fn linux_errno() -> Option<LinuxCatchErrnoPtr> = "__errno_location";
+    fn write_u64(fd: i32, buf: std.os.EventFdBuf, count: u64) -> i64 = "write";
+}
+
+/// Link-time address of [[linux_on_signal]] for Linux `sigaction(2)`.
+@target(os = "linux")
+priv shareable extern service LinuxCatchSym {
+    @c_symbol("blood_sys_linux_on_signal")
+    fn on_signal() -> std.ffi.CFn<fn(i32)>;
+}
+
+/// Async-signal-safe process-wide Linux signal handler. Calls zero shared Blood helpers so it
+/// never pulls in a `@budget(max_steps)` cone or touches Blood TLS, arenas, or trap paths;
+/// preserves `errno` around the non-blocking 8-byte `eventfd` write.
+@target(os = "linux")
+@c_fn("blood_sys_linux_on_signal", signal_safe: true)
+@overflow(wrap)
+priv fn linux_on_signal(signo: i32) needs { LinuxCatchSigSys } {
+    if !std.os.linux() { return }
+    let idx: u64 = if signo == std.os.SIGINT {
+        0u64
+    } else if signo == std.os.SIGTERM {
+        1u64
+    } else if signo == std.os.SIGHUP {
+        2u64
+    } else if signo == std.os.SIGQUIT {
+        3u64
+    } else if signo == std.os.SIGUSR1 {
+        4u64
+    } else if signo == std.os.SIGUSR2 {
+        5u64
+    } else {
+        return
+    };
+    let tbl: u64 = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_SIGNALS_TABLE,
+        std.sync.Ordering.Acquire,
+    );
+    if tbl == 0u64 { return }
+    let catch_tbl: u64 = std.rt.atomic_load_at<u64>(
+        tbl + LINUX_CATCH_TBL_OFF,
+        std.sync.Ordering.Acquire,
+    );
+    if catch_tbl == 0u64 { return }
+    let raw_efd: u32 = std.rt.atomic_load_at<u32>(
+        catch_tbl + LINUX_CATCH_EFD_OFF + (idx * 4u64),
+        std.sync.Ordering.Acquire,
+    );
+    if raw_efd == 0u32 { return }
+    let errno_addr: u64 = match LinuxCatchSigSys.linux_errno() {
+        Option.Some(p) => p.addr,
+        Option.None => 0u64,
+    };
+    let saved_errno: u32 = if errno_addr != 0u64 {
+        std.rt.atomic_load_at<u32>(errno_addr, std.sync.Ordering.Relaxed)
+    } else {
+        0u32
+    };
+    let efd: i32 = (raw_efd - 1u32).to_i32();
+    let _ = LinuxCatchSigSys.write_u64(efd, std.os.EventFdBuf { value: 1u64 }, 8u64);
+    if errno_addr != 0u64 {
+        std.rt.atomic_store_at<u32>(errno_addr, saved_errno, std.sync.Ordering.Relaxed);
+    }
+}
+
+/// Link-time address of [[linux_on_signal]] on Linux (`0` elsewhere).
+priv fn std.sys.linux_catch_handler_addr() -> u64 {
+    if std.os.linux() {
+        if false { provide { LinuxCatchSigSys } { linux_on_signal(0i32) } }
+        return provide { LinuxCatchSym } { std.ffi.CFn.raw(LinuxCatchSym.on_signal()) }
+    }
+    0u64
+}
+
+namespace std.sys;
+
+/// Linux-only slot inside `SIG_TBL` (`SIG_TBL_SAVED_HANDLER`, offset 32, 8-aligned, unused on
+/// Linux) storing the lazily allocated pointer to the process-wide `LinuxCatchTable`.
+priv const SIG_TBL_LINUX_CATCH: u64 = SIG_TBL_SAVED_HANDLER;
+
+/// Layout of `LinuxCatchTable` (8-aligned):
+/// - `0..24`:    `efd_plus_one: [u32; 6]` (permanent `eventfd` fd + 1, or `0` while unopened)
+/// - `24..48`:   `installed: [u32; 6]` (`1` iff `blood_sys_linux_on_signal` is installed, locked)
+/// - `48..1008`: `saved: [160 B; 6]` (full `LinuxSigaction` saved on `0 -> 1`, `SIG_TBL_ACT_*`)
+priv const CATCH_EFD_BASE: u64 = 0u64;
+priv const CATCH_INSTALLED_BASE: u64 = 24u64;
+priv const CATCH_SAVED_BASE: u64 = 48u64;
+priv const LINUX_CATCH_BYTES: u64 = CATCH_SAVED_BASE + (WATCHED_BITS * SIG_TBL_ACT_BYTES);
+priv const LINUX_CATCH_WORDS: u64 = LINUX_CATCH_BYTES / 8u64;
+
+/// Returns the already-published `LinuxCatchTable` pointer, or `0` if none was allocated yet.
+priv fn linux_catch_table_peek(tbl: u64) -> u64 {
+    if !std.os.linux() || tbl == 0u64 { return 0u64 }
+    std.rt.atomic_load_at<u64>(tbl + SIG_TBL_LINUX_CATCH, std.sync.Ordering.Acquire)
+}
+
+/// Returns the `LinuxCatchTable` pointer, allocating and publishing it once under `SIG_TBL_LOCK`.
+priv fn linux_catch_table_get_locked(tbl: u64) -> u64 {
+    let cur: u64 = linux_catch_table_peek(tbl);
+    if cur != 0u64 { return cur }
+    let cell: u64 = std.rt.cell_alloc_aligned(LINUX_CATCH_BYTES, SIG_TBL_ALIGN);
+    sig_check_live(cell != 0u64);
+    for w: u64 in 0u64..LINUX_CATCH_WORDS {
+        std.rt.atomic_store_at<u64>(cell + (w * 8u64), 0u64, std.sync.Ordering.Relaxed);
+    }
+    std.rt.atomic_store_at<u64>(tbl + SIG_TBL_LINUX_CATCH, cell, std.sync.Ordering.Release);
+    cell
+}
+
+/// Returns the permanent `eventfd` descriptor for watched signal `idx`, or `-1` if unopened.
+priv fn linux_catch_efd_get(catch_tbl: u64, idx: u64) -> i32 {
+    let raw: u32 = std.rt.atomic_load_at<u32>(
+        catch_tbl + CATCH_EFD_BASE + (idx * 4u64),
+        std.sync.Ordering.Acquire,
+    );
+    if raw == 0u32 { -1i32 } else { (raw - 1u32).to_i32() }
+}
+
+/// Lazily opens and publishes the permanent `EFD_NONBLOCK | EFD_CLOEXEC` `eventfd` for signal
+/// `idx` under `SIG_TBL_LOCK`. Once published, the descriptor stays open for the lifetime of the
+/// process so an in-flight signal handler can never write to a reused descriptor.
+priv fn linux_catch_ensure_efd_locked(catch_tbl: u64, idx: u64) -> i32 fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } }
+    let existing: i32 = linux_catch_efd_get(catch_tbl, idx);
+    if existing >= 0i32 { return existing }
+    let efd: i32 = provide { std.os.EpollSys } {
+        loop {
+            match (try std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)) {
+                .Ok(fd) => break fd,
+                .Err(err) => if err.code != std.os.EINTR { fail err },
+            }
+        }
+    };
+    std.rt.atomic_store_at<u32>(
+        catch_tbl + CATCH_EFD_BASE + (idx * 4u64),
+        (efd + 1i32).to_u32(),
+        std.sync.Ordering.Release,
+    );
+    efd
+}
+
+priv fn linux_catch_installed_get(catch_tbl: u64, idx: u64) -> bool {
+    std.rt.atomic_load_at<u32>(
+        catch_tbl + CATCH_INSTALLED_BASE + (idx * 4u64),
+        std.sync.Ordering.Relaxed,
+    ) != 0u32
+}
+
+priv fn linux_catch_installed_set(catch_tbl: u64, idx: u64, on: bool) {
+    std.rt.atomic_store_at<u32>(
+        catch_tbl + CATCH_INSTALLED_BASE + (idx * 4u64),
+        if on { 1u32 } else { 0u32 },
+        std.sync.Ordering.Relaxed,
+    );
+}
+
+priv fn linux_catch_saved_base(catch_tbl: u64, idx: u64) -> u64 {
+    catch_tbl + CATCH_SAVED_BASE + (idx * SIG_TBL_ACT_BYTES)
+}
+
+/// Drains the permanent `eventfd` for signal `idx` without blocking, returning `true` if a
+/// pending signal counter was consumed.
+priv fn linux_catch_drain_efd(catch_tbl: u64, idx: u64) -> bool {
+    if !std.os.linux() || catch_tbl == 0u64 { return false }
+    let efd: i32 = linux_catch_efd_get(catch_tbl, idx);
+    if efd < 0i32 { return false }
+    provide { std.os.EpollSys } { linux_drain_eventfd(efd) }
+}
+
+/// Ensures `catch_tbl` and every permanent `eventfd` needed by `mask` exist under `SIG_TBL_LOCK`.
+priv fn linux_catch_prepare_locked(tbl: u64, mask: u8) -> u64 fails { std.os.Errno } {
+    if mask == 0u8 { return linux_catch_table_peek(tbl) }
+    let catch_tbl: u64 = linux_catch_table_get_locked(tbl);
+    for i in 0..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0u8 {
+            let _ = linux_catch_ensure_efd_locked(catch_tbl, i)?;
+        }
+    }
+    catch_tbl
+}
+
+/// Adds `fd` with `EPOLLIN` and user datum `tag` to watcher epoll instance `ep`, retrying `EINTR`.
+priv fn linux_catch_ep_add(ep: i32, fd: i32, tag: u32) -> i32 needs { std.os.EpollSys } {
+    if !std.os.linux() { return std.os.ENOSYS }
+    let words: [u32; 4] = [0u32; 4];
+    words[0] = std.os.EPOLLIN;
+    words[std.os.epoll_layout(std.os.host_cpu()).data_at] = tag;
+    let entry: std.os.EpollEntry = std.os.EpollEntry { words };
+    loop {
+        let code: i32 = try {
+            std.os.EpollSys.epoll_ctl(ep, std.os.EPOLL_CTL_ADD, fd, entry)?;
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        if code != std.os.EINTR { break code }
+    }
+}
+
+/// Opens a close-on-exec `epoll` fd watching both `sfd` (`signalfd`) and every permanent
+/// `eventfd` for the signals in `mask`.
+priv fn linux_catch_ep_open(
+    sfd: i32,
+    catch_tbl: u64,
+    mask: u8,
+) -> i32 needs { std.os.EpollSys, std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } }
+    let ep: i32 = loop {
+        match (try std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)) {
+            .Ok(fd) => break fd,
+            .Err(err) => if err.code != std.os.EINTR { fail err },
+        }
+    };
+    let sfd_err: i32 = linux_catch_ep_add(ep, sfd, 0u32);
+    if sfd_err != 0i32 {
+        std.os.close_quiet(move std.os.from_raw(ep));
+        fail std.os.Errno { code: sfd_err }
+    }
+    if mask != 0u8 && catch_tbl != 0u64 {
+        for i in 0..WATCHED_BITS {
+            if (mask & (1u64 << i).to_u8()) != 0u8 {
+                let efd: i32 = linux_catch_efd_get(catch_tbl, i);
+                if efd >= 0i32 {
+                    let efd_err: i32 = linux_catch_ep_add(ep, efd, (i + 1u64).to_u32());
+                    if efd_err != 0i32 {
+                        std.os.close_quiet(move std.os.from_raw(ep));
+                        fail std.os.Errno { code: efd_err }
+                    }
+                }
+            }
+        }
+    }
+    ep
+}
+
+/// Restores any handlers in `installed_mask` installed during a failed `linux_open` attempt.
+priv fn linux_catch_rollback_locked(catch_tbl: u64, installed_mask: u8) {
+    if !std.os.linux() || catch_tbl == 0u64 || installed_mask == 0u8 { return }
+    let handler_addr: u64 = linux_catch_handler_addr();
+    let empty: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+    };
+    for i in 0..WATCHED_BITS {
+        if (installed_mask & (1u64 << i).to_u8()) != 0u8 {
+            linux_catch_installed_set(catch_tbl, i, false);
+            let num: i32 = signal_number_at(i);
+            let cur: std.os.LinuxSigaction = empty;
+            if linux_sigaction_retry(num, .None, mut cur) == 0i32 && cur.handler == handler_addr {
+                let saved: std.os.LinuxSigaction = sig_tbl_saved_linux_get(linux_catch_saved_base(catch_tbl, i));
+                let dummy: std.os.LinuxSigaction = empty;
+                let _ = linux_sigaction_retry(num, .Some(saved), mut dummy);
+            }
+            let _ = linux_catch_drain_efd(catch_tbl, i);
+        }
+    }
+}
+
+/// Installs [[linux_on_signal]] (with `SA_RESTART`) for every bit in `mask` whose process-wide
+/// `linux_counts` is currently `0` (`0 -> 1` transition), skipping signals already set to
+/// `SIG_IGN` so inherited ignores (such as `nohup`) stay intact for both this process and spawned
+/// children. Rolls back on error. Caller holds `SIG_TBL_LOCK`.
+priv fn linux_catch_install_mask_locked(tbl: u64, catch_tbl: u64, mask: u8) fails { std.os.Errno } {
+    if !std.os.linux() || mask == 0u8 || catch_tbl == 0u64 { return }
+    let handler_addr: u64 = linux_catch_handler_addr();
+    if handler_addr == 0u64 { fail std.os.Errno { code: std.os.ENOSYS } }
+    let empty: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+    };
+    let act: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: handler_addr,
+        mask: [0u64; 16],
+        flags: std.rt.TH_SA_RESTART,
+        pad: 0i32,
+        restorer: 0u64,
+    };
+    let installed_now: u8 = 0u8;
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (mask & bit) != 0u8 && linux_sig_count_get(tbl, i) == 0u32 {
+            let num: i32 = signal_number_at(i);
+            let cur: std.os.LinuxSigaction = empty;
+            let qerr: i32 = linux_sigaction_retry(num, .None, mut cur);
+            if qerr != 0i32 {
+                linux_catch_rollback_locked(catch_tbl, installed_now);
+                fail std.os.Errno { code: qerr }
+            }
+            if cur.handler == std.os.SIG_IGN {
+                linux_catch_installed_set(catch_tbl, i, false);
+            } else {
+                // Wipe any late write from a prior closed generation before installing.
+                let _ = linux_catch_drain_efd(catch_tbl, i);
+                let prev: std.os.LinuxSigaction = empty;
+                let serr: i32 = linux_sigaction_retry(num, .Some(act), mut prev);
+                if serr != 0i32 {
+                    linux_catch_rollback_locked(catch_tbl, installed_now);
+                    fail std.os.Errno { code: serr }
+                }
+                sig_tbl_saved_linux_set(linux_catch_saved_base(catch_tbl, i), prev);
+                linux_catch_installed_set(catch_tbl, i, true);
+                installed_now = installed_now | bit;
+            }
+        }
+    }
+}
+
+/// Releases process-wide catching for signal `idx` on the `1 -> 0` watcher transition under
+/// `SIG_TBL_LOCK`. When `need_unblock` is `true`, temporarily installs `SIG_IGN` across
+/// `SIG_UNBLOCK` on the calling thread before restoring the `0 -> 1` saved `sigaction` so pending
+/// signals cannot trigger `SIG_DFL`. Always drains the permanent `eventfd` after restoring.
+priv fn linux_catch_release_one_locked(
+    tbl: u64,
+    idx: u64,
+    need_unblock: bool,
+) -> bool needs { std.sys.ProcSys } {
+    if !std.os.linux() { return !need_unblock }
+    let num: i32 = signal_number_at(idx);
+    let catch_tbl: u64 = linux_catch_table_peek(tbl);
+    if catch_tbl == 0u64 || !linux_catch_installed_get(catch_tbl, idx) {
+        return if need_unblock { linux_unblock_quiet(num) } else { true }
+    }
+    linux_catch_installed_set(catch_tbl, idx, false);
+    let handler_addr: u64 = linux_catch_handler_addr();
+    let empty: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+    };
+    let cur: std.os.LinuxSigaction = empty;
+    let is_ours: bool = linux_sigaction_retry(num, .None, mut cur) == 0i32 && cur.handler == handler_addr;
+    let saved: std.os.LinuxSigaction = sig_tbl_saved_linux_get(linux_catch_saved_base(catch_tbl, idx));
+    let unblocked_ok: bool = if need_unblock {
+        if is_ours {
+            let ign: std.os.LinuxSigaction = std.os.LinuxSigaction {
+                handler: std.os.SIG_IGN, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+            };
+            let dummy: std.os.LinuxSigaction = empty;
+            if linux_sigaction_retry(num, .Some(ign), mut dummy) != 0i32 {
+                let _ = linux_sigaction_retry(num, .Some(saved), mut dummy);
+                false
+            } else {
+                let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+                set.words[0] = 1u64 << (num - 1).to_u64();
+                let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+                let rc: i32 = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut set, mut was);
+                let _ = linux_sigaction_retry(num, .Some(saved), mut dummy);
+                rc == 0i32
+            }
+        } else {
+            linux_unblock_quiet(num)
+        }
+    } else {
+        if is_ours {
+            let dummy: std.os.LinuxSigaction = empty;
+            let _ = linux_sigaction_retry(num, .Some(saved), mut dummy);
+        }
+        true
+    };
+    let _ = linux_catch_drain_efd(catch_tbl, idx);
+    unblocked_ok
+}
+
+/// Checks the permanent per-signal `eventfd`s for every signal in `mask` and consumes the first
+/// readable one, or returns `None`.
+priv fn linux_catch_try_recv(mask: u8) -> std.Option<std.sys.Signal> needs { std.os.EpollSys } {
+    if !std.os.linux() || mask == 0u8 { return std.Option.None }
+    let tbl: u64 = std.rt.atomic_load_at<u64>(
+        std.rt.root_at(std.rt.ROOT_SIGNALS_TABLE),
+        std.sync.Ordering.Acquire,
+    );
+    let catch_tbl: u64 = linux_catch_table_peek(tbl);
+    if catch_tbl == 0u64 { return std.Option.None }
+    for i in 0..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0u8 {
+            let efd: i32 = linux_catch_efd_get(catch_tbl, i);
+            if efd >= 0i32 && linux_drain_eventfd(efd) {
+                return std.Option.Some { value: std.sys.WATCHED_SIGNALS[i] }
+            }
+        }
+    }
+    std.Option.None
+}
+
+/// Refreshes watcher epoll instance `ep` with a zero-timeout `epoll_wait` after a signal is
+/// consumed so any outer `Poll` or `poll.blood` watching `ep` settles immediately once empty.
+priv fn linux_catch_ep_refresh(ep: i32) -> bool needs { std.os.EpollSys } {
+    if !std.os.linux() || ep < 0i32 { return false }
+    let batch: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] };
+    loop {
+        let code: i32 = try {
+            let _ = std.os.EpollSys.epoll_wait(ep, mut batch, 8i32, 0i32)?;
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        if code != std.os.EINTR { break code == 0i32 }
+    }
+}
+
+/// Unmasks all six [[std.sys.WATCHED_SIGNALS]] on the calling Linux thread. Called at the start
+/// of newly spawned `StackTasks` worker threads so they never inherit a caller's `SIG_BLOCK` and
+/// instead route process-directed deliveries through [[linux_on_signal]] whenever a watcher is
+/// open.
+pub fn std.sys.linux_worker_unmask_watched() {
+    if !std.os.linux() { return }
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    set.words[0] = signal_set_word(0x3Fu8);
+    let old: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    provide { std.sys.ProcSys } {
+        let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut set, mut old);
+    }
+}

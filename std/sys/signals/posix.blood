@@ -314,18 +314,36 @@ priv fn linux_signalfd_retry(set: std.sys.SigSet) -> i32 needs { std.os.EpollSys
     }
 }
 
-/// A Linux watcher: blocks the watched signals in the calling thread's mask and opens a
-/// non-blocking `signalfd`. Each watcher records its calling thread's `tid`, the table counts the
-/// process's live watchers (both total and per signal), and each thread's own opens are counted
-/// too, so a close unblocks a signal only on a thread that did not already block it once both its
-/// own count and the process-wide count for that signal reach zero.
-priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.os.EpollSys, std.sys.ProcSys } fails { std.sys.IoError } {
+/// Unblocks every signal bit in `undo_bits` on the calling thread when a `linux_open` step fails.
+priv fn linux_undo_mask_bits(undo_bits: u64) needs { std.sys.ProcSys } {
+    if undo_bits == 0u64 { return }
+    let uset: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    uset.words[0] = undo_bits;
+    let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut uset, mut was);
+}
+
+/// A Linux watcher: watches the named signals through both a per-watcher `signalfd` (for signals
+/// queued to threads that hold them blocked) and a process-wide signal-safe handler writing to
+/// permanent per-signal `eventfd`s (for process-directed signals delivered to any unmasked worker
+/// thread), multiplexed under one close-on-exec `epoll` descriptor returned by `poll_fd`.
+///
+/// On dedicated OS threads (`!task_polls_here()`), `open` also blocks the watched signals in the
+/// calling thread's mask and tracks `owner_tid` so `close` puts the mask back once both this
+/// thread's count and the process-wide count reach zero. On a migrating `StackTasks` task
+/// (`task_polls_here()`), `open` leaves worker thread signal masks untouched (`owner_tid == 0`)
+/// and relies on the process-wide handler and permanent `eventfd`s (plus `signalfd` for any
+/// pre-blocked signals).
+priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.os.EpollSys, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
     let mask: u8 = signal_mask_of(signals);
     let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
     set.words[0] = signal_set_word(mask);
     let tbl: u64 = sig_table_get();
-    let tid: u64 = if mask != 0u8 {
+    let on_task: bool = std.rt.task_polls_here();
+    let tid: u64 = if on_task {
+        0u64
+    } else if mask != 0u8 {
         try { linux_tid_assign(tbl)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     } else {
         linux_tid_lookup(tbl)
@@ -333,33 +351,69 @@ priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher ne
     sig_table_lock(tbl);
     defer sig_table_unlock(tbl);
     let old_mask: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
-    let blocked: i32 = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old_mask);
-    if blocked != 0 {
-        fail std.sys.io(std.sys.IoKind.Invalid, "signal mask")
+    if !on_task {
+        let blocked: i32 = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old_mask);
+        if blocked != 0 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "signal mask")
+        };
     };
-    let fd: i32 = try {
+    let undo_bits: u64 = if on_task { 0u64 } else { set.words[0] & (~old_mask.words[0]) };
+    let sfd: i32 = try {
         linux_signalfd_retry(set)?
     } catch {
         std.os.Errno { code } => {
-            // Unblock every bit THIS call newly blocked on THIS thread (absent from old_mask),
-            // regardless of whether another thread holds a watcher for the same signal.
-            let undo: u64 = set.words[0] & (~old_mask.words[0]);
-            if undo != 0u64 {
-                let uset: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
-                uset.words[0] = undo;
-                let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
-                let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut uset, mut was);
-            };
+            linux_undo_mask_bits(undo_bits);
             fail std.sys.io_of(code, "")
         },
     };
-    // This thread's own counts and the process-wide per-signal Linux counts, recorded after
-    // `sigmask` and `signalfd` succeed so a failed open never bumps either count. An empty watch
-    // list claims no entry and moves no count, so a watcher for no signal costs no table space.
-    let _ = linux_tid_retain(tbl, tid, mask, old_mask.words[0]);
+    let catch_tbl: u64 = try {
+        linux_catch_prepare_locked(tbl, mask)?
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move std.os.from_raw(sfd));
+            linux_undo_mask_bits(undo_bits);
+            fail std.sys.io_of(code, "")
+        },
+    };
+    let ep: i32 = try {
+        linux_catch_ep_open(sfd, catch_tbl, mask)?
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move std.os.from_raw(sfd));
+            linux_undo_mask_bits(undo_bits);
+            fail std.sys.io_of(code, "")
+        },
+    };
+    try {
+        linux_catch_install_mask_locked(tbl, catch_tbl, mask)?
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move std.os.from_raw(ep));
+            std.os.close_quiet(move std.os.from_raw(sfd));
+            linux_undo_mask_bits(undo_bits);
+            fail std.sys.io_of(code, "")
+        },
+    };
+    // Record counts only after signalfd, epoll, and process-wide handler installation succeed.
+    if on_task {
+        for i in 0..WATCHED_BITS {
+            if (mask & (1u64 << i).to_u8()) != 0u8 {
+                linux_sig_count_set(tbl, i, linux_sig_count_get(tbl, i) + 1u32);
+            }
+        };
+    } else {
+        let _ = linux_tid_retain(tbl, tid, mask, old_mask.words[0]);
+    };
     if mask != 0u8 { linux_live_watchers_inc(tbl) };
     if tid != 0u64 { let _ = linux_flush_deferred_locked(tbl, tid, 0u8) };
-    std.sys.SignalWatcher { fd: std.Option.Some { value: std.os.from_raw(fd) }, mask, mock_id: 0u64, owner_tid: tid, win_cursor: 0u64 }
+    std.sys.SignalWatcher {
+        fd: std.Option.Some { value: std.os.from_raw(ep) },
+        mask,
+        mock_id: 0u64,
+        owner_tid: tid,
+        win_cursor: 0u64,
+        linux_sfd: sfd,
+    }
 }
 
 /// One `signalfd_siginfo` off `fd` as the signal it names: `None` when none is pending
@@ -388,28 +442,161 @@ priv fn linux_try_recv(fd: i32) -> std.Option<std.sys.Signal> needs { std.os.Epo
     }
 }
 
-/// One pending Linux signal, waiting at most `timeout_ns` for one: a signal that already arrived
-/// is read without a syscall, and a timeout or a signal that ended the wait early answers `None`
-/// for the caller to wait again.
-priv fn signal_linux_wait(fd: i32, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> needs { std.os.EpollSys, std.os.Libc } fails { std.sys.IoError } {
+/// Receives one pending Linux signal from either the watcher's `signalfd` or the process-wide
+/// permanent per-signal `eventfd`s, refreshing `ep` on both `Some` and `None` so nested pollers
+/// and `poll.blood` settle immediately even when a sibling watcher drained the shared `eventfd`.
+priv fn linux_try_recv_watcher(
+    ep: i32,
+    sfd: i32,
+    mask: u8,
+) -> std.Option<std.sys.Signal> needs { std.os.EpollSys } fails { std.sys.IoError } {
     if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
-    match linux_try_recv(fd)? {
-        std.Option.Some { value } => std.Option.Some { value },
-        std.Option.None {} => signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
-            let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLIN);
-            let rc: i32 = try {
-                std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(step))?
-            } catch {
-                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
-            };
-            if rc > 0 {
-                .Done { value: linux_try_recv(fd)? }
-            } else if rc != 0 {
-                .Done { value: std.Option.None }
+    if sfd >= 0i32 {
+        match linux_try_recv(sfd)? {
+            std.Option.Some { value } => {
+                let _ = linux_catch_ep_refresh(ep);
+                return std.Option.Some { value }
+            },
+            std.Option.None {} => (),
+        };
+    };
+    match linux_catch_try_recv(mask) {
+        std.Option.Some { value } => {
+            let _ = linux_catch_ep_refresh(ep);
+            std.Option.Some { value }
+        },
+        std.Option.None {} => {
+            let _ = linux_catch_ep_refresh(ep);
+            std.Option.None
+        },
+    }
+}
+
+/// Parks a stackful task on `poll.blood`'s counter `at` for at most `left_ns` (`0` for no limit),
+/// waking immediately on scope cancellation when trackable.
+priv fn signal_task_park(at: u64, seen: u32, left_ns: u64, scope_state: u8) {
+    if scope_state == std.rt.CANCEL_SCOPE_LIVE && std.rt.cancel_poll_trackable() {
+        let node = std.rt.cancel_wait_futex_node(at);
+        if !std.rt.cancel_poll_arm(node) { return }
+        defer std.rt.cancel_wait_unregister(node);
+        if left_ns == 0u64 {
+            std.rt.park_u32(at, seen);
+        } else {
+            std.rt.park_u32_timeout(at, seen, left_ns);
+        }
+        return
+    };
+    let eff_ns: u64 = if scope_state == std.rt.CANCEL_SCOPE_LIVE {
+        if left_ns == 0u64 || CANCEL_POLL_SLICE_NS < left_ns { CANCEL_POLL_SLICE_NS } else { left_ns }
+    } else {
+        left_ns
+    };
+    if eff_ns == 0u64 {
+        std.rt.park_u32(at, seen);
+    } else {
+        std.rt.park_u32_timeout(at, seen, eff_ns);
+    }
+}
+
+/// Waits for one Linux signal on a `StackTasks` task by parking on `ep` through `poll.blood`
+/// instead of holding a worker thread in `poll(2)`. Returns `None` if `poll.blood` cannot watch
+/// `ep` so the caller falls back to `signal_wait_sliced`.
+priv fn signal_linux_wait_task(
+    ep: i32,
+    sfd: i32,
+    mask: u8,
+    timeout_ns: std.Option<u64>,
+) -> std.Option<std.Option<std.sys.Signal>> needs { std.os.EpollSys } fails { std.sys.IoError } {
+    let at: u64 = std.rt.task_poll_word(ep, std.rt.TASK_POLL_READ);
+    if at == 0u64 { return std.Option.None };
+    let start: u64 = std.rt.monotonic_ns();
+    let end_ns: u64 = match timeout_ns {
+        std.Option.Some { value: ns } => {
+            if start == 0u64 {
+                0u64
+            } else if ns > std.u64.MAX - start {
+                std.u64.MAX
             } else {
-                .Retry
+                start + ns
             }
-        })?,
+        },
+        std.Option.None {} => 0u64,
+    };
+    loop {
+        let seen: u32 = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst);
+        if !std.rt.task_poll_arm(ep, std.rt.TASK_POLL_READ) { return std.Option.None };
+        match linux_try_recv_watcher(ep, sfd, mask)? {
+            std.Option.Some { value } => break std.Option.Some { value: std.Option.Some { value } },
+            std.Option.None {} => (),
+        };
+        let state: u8 = std.rt.cancel_scope_state();
+        if state == std.rt.CANCEL_SCOPE_CANCELLED {
+            break std.Option.Some { value: std.Option.None }
+        };
+        let left_ns: u64 = match timeout_ns {
+            std.Option.Some { value: ns } => {
+                if end_ns != 0u64 {
+                    let now: u64 = std.rt.monotonic_ns();
+                    if now >= end_ns { break std.Option.Some { value: std.Option.None } };
+                    end_ns - now
+                } else {
+                    ns
+                }
+            },
+            std.Option.None {} => 0u64,
+        };
+        signal_task_park(at, seen, left_ns, state);
+        match linux_try_recv_watcher(ep, sfd, mask)? {
+            std.Option.Some { value } => break std.Option.Some { value: std.Option.Some { value } },
+            std.Option.None {} => (),
+        };
+        if end_ns != 0u64 && std.rt.monotonic_ns() >= end_ns {
+            break std.Option.Some { value: std.Option.None }
+        };
+        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+            break std.Option.Some { value: std.Option.None }
+        };
+        if timeout_ns is std.Option.Some { .. } && end_ns == 0u64 {
+            break std.Option.Some { value: std.Option.None }
+        };
+    }
+}
+
+/// One pending Linux signal, waiting at most `timeout_ns` for one: checks both `signalfd` and
+/// the permanent per-signal `eventfd`s without blocking first, parks via `poll.blood` when running
+/// on a `StackTasks` task, and otherwise waits on `ep` through `signal_wait_sliced`.
+priv fn signal_linux_wait_watcher(
+    ep: i32,
+    sfd: i32,
+    mask: u8,
+    timeout_ns: std.Option<u64>,
+) -> std.Option<std.sys.Signal> needs { std.os.EpollSys, std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
+    match linux_try_recv_watcher(ep, sfd, mask)? {
+        std.Option.Some { value } => std.Option.Some { value },
+        std.Option.None {} => {
+            if timeout_ns is std.Option.Some { value: 0u64 } { return std.Option.None };
+            if std.rt.task_polls_here() {
+                if signal_linux_wait_task(ep, sfd, mask, timeout_ns)? is std.Option.Some { value } {
+                    return value
+                };
+            };
+            signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
+                let fds: std.os.PollBatch = std.os.poll_batch(ep, std.os.POLLIN);
+                let rc: i32 = try {
+                    std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(step))?
+                } catch {
+                    std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+                };
+                if rc > 0 {
+                    .Done { value: linux_try_recv_watcher(ep, sfd, mask)? }
+                } else if rc != 0 {
+                    .Done { value: std.Option.None }
+                } else {
+                    .Retry
+                }
+            })?
+        },
     }
 }
 
@@ -490,33 +677,76 @@ priv fn linux_flush_deferred_locked(tbl: u64, tid: u64, skip: u8) -> u8 needs { 
 /// (which would expose the closing thread to process-directed delivery) may run. Any previously
 /// deferred bits on the calling thread whose process-wide count is now zero are flushed before
 /// returning.
-priv fn linux_close(move fd: std.Option<std.os.Fd>, mask: u8, w_owner_tid: u64) needs { std.os.Libc, std.sys.ProcSys } {
+priv fn linux_close(
+    move fd: std.Option<std.os.Fd>,
+    mask: u8,
+    w_owner_tid: u64,
+    linux_sfd: i32 = -1i32,
+) needs { std.os.Libc, std.sys.ProcSys } {
     match fd {
         std.Option.Some { value: f } => std.os.close_quiet(move f),
         std.Option.None {} => (),
     };
+    if linux_sfd >= 0i32 {
+        std.os.close_quiet(move std.os.from_raw(linux_sfd));
+    };
     if !std.os.linux() { return () };
     let tbl: u64 = sig_table_get();
     let cur_tid: u64 = linux_tid_lookup(tbl);
-    let same_thread: bool = cur_tid != 0u64 && cur_tid == w_owner_tid;
+    let same_thread: bool = w_owner_tid != 0u64 && cur_tid != 0u64 && cur_tid == w_owner_tid;
     sig_table_lock(tbl);
     defer sig_table_unlock(tbl);
     let skip_flush: u8 = 0u8;
     if mask != 0u8 {
-        if linux_tid_slot_find(tbl, w_owner_tid) is std.Option.Some { value: at } {
-            let due: u8 = linux_tid_release_at(tbl, at, mask, !same_thread);
-            if same_thread && due != 0u8 {
+        let zeroed: u8 = 0u8;
+        let due: u8 = 0u8;
+        let owner_at: u64 = 0u64;
+        if w_owner_tid != 0u64 {
+            if linux_tid_slot_find(tbl, w_owner_tid) is std.Option.Some { value: at } {
+                owner_at = at;
+                let was_one: u8 = 0u8;
                 for i in 0..WATCHED_BITS {
                     let bit: u8 = (1u64 << i).to_u8();
-                    if (due & bit) != 0u8 && !linux_unblock_quiet(signal_number_at(i)) {
-                        skip_flush = skip_flush | bit
+                    if (mask & bit) != 0u8 && linux_sig_count_get(tbl, i) == 1u32 {
+                        was_one = was_one | bit
                     }
                 };
-                if skip_flush != 0u8 {
-                    linux_tid_add_deferred_at(tbl, at, skip_flush)
+                due = linux_tid_release_at(tbl, at, mask, !same_thread);
+                for i in 0..WATCHED_BITS {
+                    let bit: u8 = (1u64 << i).to_u8();
+                    if (was_one & bit) != 0u8 && linux_sig_count_get(tbl, i) == 0u32 {
+                        zeroed = zeroed | bit
+                    }
+                };
+            };
+        } else {
+            for i in 0..WATCHED_BITS {
+                let bit: u8 = (1u64 << i).to_u8();
+                if (mask & bit) != 0u8 {
+                    let g: u32 = linux_sig_count_get(tbl, i);
+                    if g > 0u32 {
+                        linux_sig_count_set(tbl, i, g - 1u32);
+                        if g == 1u32 { zeroed = zeroed | bit }
+                    }
                 }
             };
-            linux_tid_slot_maybe_reset(at)
+        };
+        for i in 0..WATCHED_BITS {
+            let bit: u8 = (1u64 << i).to_u8();
+            let need_unblock: bool = same_thread && (due & bit) != 0u8;
+            if (zeroed & bit) != 0u8 {
+                if !linux_catch_release_one_locked(tbl, i, need_unblock) && need_unblock {
+                    skip_flush = skip_flush | bit
+                }
+            } else if need_unblock && !linux_unblock_quiet(signal_number_at(i)) {
+                skip_flush = skip_flush | bit
+            }
+        };
+        if owner_at != 0u64 {
+            if skip_flush != 0u8 {
+                linux_tid_add_deferred_at(tbl, owner_at, skip_flush)
+            };
+            linux_tid_slot_maybe_reset(owner_at)
         };
         linux_live_watchers_dec(tbl)
     };

@@ -2333,3 +2333,432 @@ test "SigpipeGuard.reraise returns after permanent Process.ignore_sigpipe" {
         assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 9i32
     }
 }
+
+priv fn stask_signal_self(sig: std.sys.Signal) needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.number(sig))?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+priv fn stask_pair_has(one: Option<std.sys.Signal>, two: Option<std.sys.Signal>, sig: std.sys.Signal) -> bool {
+    one == Option.Some(sig) || two == Option.Some(sig)
+}
+
+priv fn stask_signal_catcher(
+    ready: std.sync.WaitFlag,
+    round_ack: std.sync.Atomic<u64>,
+    ack_flag: std.sync.WaitFlag,
+) -> (u64, u64, bool) needs { std.sys.Signals } {
+    assert std.rt.task_polls_here()
+    // Confirm StackTasks worker threads keep watched signals unmasked so process-directed
+    // deliveries flow through the process-wide handler and permanent per-signal eventfds.
+    let worker_mask: std.sys.SigSet = provide { std.sys.ProcSys } { signals_thread_mask() }
+    assert (worker_mask.words[0] & signal_set_word(0x3Fu8)) == 0u64
+    let w: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Usr1])?
+    } catch {
+        std.sys.IoError { .. } => {
+            ready.notify_all()
+            return (0u64, 0u64, false)
+        },
+    }
+    defer { std.sys.Signals.close(move w) ?? () }
+    ready.notify_all()
+
+    let terms: u64 = 0u64
+    let usr1s: u64 = 0u64
+    for round in 0u64..3u64 {
+        let s1: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, Option.Some(3_000_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let s2: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, Option.Some(3_000_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if stask_pair_has(s1, s2, std.sys.Signal.Term) { terms += 1u64 }
+        if stask_pair_has(s1, s2, std.sys.Signal.Usr1) { usr1s += 1u64 }
+        round_ack.store(round + 1u64, .Release)
+        ack_flag.notify_all()
+    }
+    let empty_after: bool = (try std.sys.Signals.try_recv(w)).ok() == Option.Some(Option.None)
+    (terms, usr1s, empty_after)
+}
+
+priv fn stask_signal_poll_roundtrip(
+    ready: std.sync.WaitFlag,
+) -> bool needs { std.sys.Signals, std.sys.Poll } {
+    let p: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            ready.notify_all()
+            return false
+        },
+    }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let w: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Usr1])?
+    } catch {
+        std.sys.IoError { .. } => {
+            ready.notify_all()
+            return false
+        },
+    }
+    defer { std.sys.Signals.close(move w) ?? () }
+    let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let fd: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(w)
+    if fd is Option.Some(value) {
+        if (try std.sys.Poll.register_fd(mut p, value, std.sys.Token { raw: 91u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            ready.notify_all()
+            return false
+        }
+        ready.notify_all()
+        // On StackTasks, `Poll.wait` may return early and empty (0) on a spurious/interrupted
+        // wake, so retry until the watcher reports readable or the retry budget ends.
+        let woke: u64 = loop (tries: u64 = 0u64) {
+            if tries >= 64u64 { break 0u64 }
+            let n: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(200_000_000u64))? } catch { std.sys.IoError { .. } => break 0u64 }
+            if n > 0u64 { break n }
+            continue(tries + 1u64)
+        }
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { std.sys.IoError { .. } => Option.None }
+        let settled: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(0u64))? } catch { std.sys.IoError { .. } => 99u64 }
+        let _ = try std.sys.Poll.deregister_fd(mut p, value)
+        woke == 1u64
+            && got == Option.Some(std.sys.Signal.Usr1)
+            && settled == 0u64
+            && out.len() == 0u64
+    } else {
+        ready.notify_all()
+        false
+    }
+}
+
+@timeout(ms: 15000)
+test "multi-worker StackTasks catches SIGTERM and SIGUSR1 opened after worker startup without terminating" {
+    if !std.os.linux() { return }
+    let term_bit: u64 = 1u64 << (std.os.SIGTERM - 1).to_u64()
+    let usr1_bit: u64 = 1u64 << (std.os.SIGUSR1 - 1).to_u64()
+    let both_bits: u64 = term_bit | usr1_bit
+    let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: std.os.SIG_DFL,
+        mask: [0u64; 16],
+        flags: 0i32,
+        pad: 0i32,
+        restorer: 0u64,
+    }
+    let orig_term: std.os.LinuxSigaction = dfl
+    let orig_usr1: std.os.LinuxSigaction = dfl
+    let _ = linux_sigaction_retry(std.os.SIGTERM, .Some(dfl), mut orig_term)
+    let _ = linux_sigaction_retry(std.os.SIGUSR1, .Some(dfl), mut orig_usr1)
+    defer {
+        let dummy: std.os.LinuxSigaction = dfl
+        let _ = linux_sigaction_retry(std.os.SIGTERM, .Some(orig_term), mut dummy)
+        let _ = linux_sigaction_retry(std.os.SIGUSR1, .Some(orig_usr1), mut dummy)
+    }
+    let clear: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    clear.words[0] = both_bits
+    let had: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut clear, mut had) }
+    defer {
+        let back: std.sys.SigSet = had
+        let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut back, mut was) }
+    }
+
+    provide { std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.StackTasks } {
+        // Step 1: start and exercise multiple StackTasks worker threads BEFORE any watcher opens.
+        let started = std.sync.Atomic.new(0u64)
+        let release = std.sync.WaitFlag.new()
+        defer { release.close() }
+        scope {
+            let warmers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..16u64 {
+                warmers.push_linear(fork {
+                    if started.fetch_add(1u64, .SeqCst) + 1u64 == 16u64 {
+                        release.notify_all()
+                    }
+                    let _ = release.wait_timeout(2_000_000_000u64)
+                })
+            }
+            warmers.drain_with { move t => t.join_ok() }
+        }
+        assert std.sync.Atomic.into_inner(move started) == 16u64
+
+        // Step 2: open a [Term, Usr1] watcher inside a StackTasks task while sibling worker tasks
+        // stay active, then send multiple process-directed SIGTERM and SIGUSR1 deliveries.
+        let ready = std.sync.WaitFlag.new()
+        let round_ack = std.sync.Atomic.new(0u64)
+        let ack_flag = std.sync.WaitFlag.new()
+        let stop_bg = std.sync.Atomic.new(0u32)
+        defer { ack_flag.close() }
+        defer { ready.close() }
+
+        let (got_terms, got_usr1s, clean_end): (u64, u64, bool) = scope {
+            let bg = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..8u64 {
+                bg.push_linear(fork {
+                    while stop_bg.load(.Acquire) == 0u32 {
+                        std.rt.task_yield()
+                    }
+                })
+            }
+
+            let catcher = fork { stask_signal_catcher(ready, round_ack, ack_flag) }
+
+            let _ = ready.wait_timeout(3_000_000_000u64)
+            let sent_ok: bool = true
+            for round in 0u64..3u64 {
+                if (try stask_signal_self(std.sys.Signal.Term)) is .Err(_) { sent_ok = false; break }
+                if (try stask_signal_self(std.sys.Signal.Usr1)) is .Err(_) { sent_ok = false; break }
+                while round_ack.load(.Acquire) < round + 1u64 {
+                    let _ = ack_flag.wait_timeout(1_000_000_000u64)
+                }
+            }
+            stop_bg.store(1u32, .Release)
+            let (t_cnt, u_cnt, e_ok) = catcher.join_ok()
+            bg.drain_with { move t => t.join_ok() }
+            (t_cnt, u_cnt, sent_ok && e_ok)
+        }
+        let _ = std.sync.Atomic.into_inner(move round_ack)
+        let _ = std.sync.Atomic.into_inner(move stop_bg)
+        assert got_terms == 3u64 && got_usr1s == 3u64 && clean_end
+
+        // Step 3: also verify opening on the main thread after workers are already running.
+        let stop_bg2 = std.sync.Atomic.new(0u32)
+        let main_ok: bool = scope {
+            let bg2 = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..4u64 {
+                bg2.push_linear(fork {
+                    while stop_bg2.load(.Acquire) == 0u32 {
+                        std.rt.task_yield()
+                    }
+                })
+            }
+            let step3_ok: bool = try {
+                let w_main: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Usr1])?
+                defer { std.sys.Signals.close(move w_main) ?? () }
+                stask_signal_self(std.sys.Signal.Term)?
+                stask_signal_self(std.sys.Signal.Usr1)?
+                let m1: Option<std.sys.Signal> = std.sys.Signals.wait(w_main, Option.Some(3_000_000_000u64))?
+                let m2: Option<std.sys.Signal> = std.sys.Signals.wait(w_main, Option.Some(3_000_000_000u64))?
+                let empty: bool = std.sys.Signals.try_recv(w_main)? is Option.None
+                stask_pair_has(m1, m2, std.sys.Signal.Term)
+                    && stask_pair_has(m1, m2, std.sys.Signal.Usr1)
+                    && empty
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            stop_bg2.store(1u32, .Release)
+            bg2.drain_with { move t => t.join_ok() }
+            step3_ok
+        }
+        let _ = std.sync.Atomic.into_inner(move stop_bg2)
+        assert main_ok
+    }
+
+    // Step 4: once all watchers close, both SIGTERM and SIGUSR1 restore SIG_DFL and zero counts.
+    let cur_term: std.os.LinuxSigaction = dfl
+    let cur_usr1: std.os.LinuxSigaction = dfl
+    let _ = linux_sigaction_retry(std.os.SIGTERM, .None, mut cur_term)
+    let _ = linux_sigaction_retry(std.os.SIGUSR1, .None, mut cur_usr1)
+    assert cur_term.handler == std.os.SIG_DFL
+    assert cur_usr1.handler == std.os.SIG_DFL
+    let tbl: u64 = sig_table_get()
+    sig_table_lock(tbl);
+    let term_cnt: u32 = linux_sig_count_get(tbl, linux_sig_index(std.sys.Signal.Term))
+    let usr1_cnt: u32 = linux_sig_count_get(tbl, linux_sig_index(std.sys.Signal.Usr1))
+    sig_table_unlock(tbl);
+    assert term_cnt == 0u32 && usr1_cnt == 0u32
+}
+
+@timeout(ms: 15000)
+test "StackTasks watcher wakes Poll.Live on process-directed SIGUSR1 and settles after try_recv" {
+    if !std.os.linux() { return }
+    let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: std.os.SIG_DFL,
+        mask: [0u64; 16],
+        flags: 0i32,
+        pad: 0i32,
+        restorer: 0u64,
+    }
+    let orig_usr1: std.os.LinuxSigaction = dfl
+    let _ = linux_sigaction_retry(std.os.SIGUSR1, .Some(dfl), mut orig_usr1)
+    defer {
+        let dummy: std.os.LinuxSigaction = dfl
+        let _ = linux_sigaction_retry(std.os.SIGUSR1, .Some(orig_usr1), mut dummy)
+    }
+    let ready = std.sync.WaitFlag.new()
+    let done_flag = std.sync.WaitFlag.new()
+    let done = std.sync.Atomic.new(0u32)
+    defer { done_flag.close() }
+    defer { ready.close() }
+    provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Poll.Live, std.tasks.StackTasks } {
+        let ok: bool = scope {
+            let t = fork {
+                let res = stask_signal_poll_roundtrip(ready)
+                done.store(1u32, .Release)
+                done_flag.notify_all()
+                res
+            }
+            let _ = ready.wait_timeout(3_000_000_000u64)
+            let sent: bool = (try stask_signal_self(std.sys.Signal.Usr1)).is_ok()
+            while done.load(.Acquire) == 0u32 {
+                // Keep main responsive so TSan delivers pending signals if routed to main.
+                let _ = done_flag.wait_timeout(10_000_000u64)
+                std.rt.task_yield()
+            }
+            t.join_ok() && sent
+        }
+        assert ok
+    }
+    let _ = std.sync.Atomic.into_inner(move done)
+}
+
+priv fn stask_shared_signal_settle(
+    ready: std.sync.WaitFlag,
+) -> bool needs { std.sys.Signals, std.sys.Poll } {
+    let p: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            ready.notify_all()
+            return false
+        },
+    }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let w1: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Usr1])?
+    } catch {
+        std.sys.IoError { .. } => {
+            ready.notify_all()
+            return false
+        },
+    }
+    defer { std.sys.Signals.close(move w1) ?? () }
+    let w2: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Usr1])?
+    } catch {
+        std.sys.IoError { .. } => {
+            ready.notify_all()
+            return false
+        },
+    }
+    defer { std.sys.Signals.close(move w2) ?? () }
+
+    let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let fd2: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(w2)
+    if fd2 is Option.Some(value) {
+        let w2_raw: i32 = value.raw_fd()
+        if (try std.sys.Poll.register_fd(mut p, value, std.sys.Token { raw: 92u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            ready.notify_all()
+            return false
+        }
+        ready.notify_all()
+
+        // First watcher drains the shared SIGUSR1 eventfd while w2's epoll still holds stale readiness.
+        let got1: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w1, Option.Some(3_000_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if got1 != Option.Some(std.sys.Signal.Usr1) {
+            let _ = try std.sys.Poll.deregister_fd(mut p, value)
+            return false
+        }
+
+        // w2 gets None and must refresh its epoll so Poll.Live settles immediately.
+        let got2: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w2)?
+        } catch {
+            std.sys.IoError { .. } => Option.Some(std.sys.Signal.Usr1),
+        }
+        let settled: u64 = try {
+            std.sys.Poll.wait(mut p, mut out, Option.Some(0u64))?
+        } catch {
+            std.sys.IoError { .. } => 99u64,
+        }
+        let _ = try std.sys.Poll.deregister_fd(mut p, value)
+
+        // Confirm signal_linux_wait_task parks cleanly on w2 without spinning poll.blood.
+        let word: u64 = std.rt.task_poll_word(w2_raw, std.rt.TASK_POLL_READ)
+        let before_ev: u32 = if word != 0u64 {
+            std.rt.atomic_load_at<u32>(word, .Acquire)
+        } else {
+            0u32
+        }
+        let waited: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w2, Option.Some(60_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.Some(std.sys.Signal.Usr1),
+        }
+        let after_ev: u32 = if word != 0u64 {
+            std.rt.atomic_load_at<u32>(word, .Acquire)
+        } else {
+            0u32
+        }
+        let delta_ev: u32 = after_ev - before_ev
+
+        got2 is Option.None
+            && settled == 0u64
+            && out.len() == 0u64
+            && waited is Option.None
+            && word != 0u64
+            && delta_ev <= 2u32
+    } else {
+        ready.notify_all()
+        false
+    }
+}
+
+@timeout(ms: 15000)
+test "StackTasks shared-signal watcher settles after sibling drains eventfd without spinning" {
+    if !std.os.linux() { return }
+    let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: std.os.SIG_DFL,
+        mask: [0u64; 16],
+        flags: 0i32,
+        pad: 0i32,
+        restorer: 0u64,
+    }
+    let orig_usr1: std.os.LinuxSigaction = dfl
+    let _ = linux_sigaction_retry(std.os.SIGUSR1, .Some(dfl), mut orig_usr1)
+    defer {
+        let dummy: std.os.LinuxSigaction = dfl
+        let _ = linux_sigaction_retry(std.os.SIGUSR1, .Some(orig_usr1), mut dummy)
+    }
+    let clear: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    clear.words[0] = 1u64 << (std.os.SIGUSR1 - 1).to_u64()
+    let had: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut clear, mut had) }
+    defer {
+        let back: std.sys.SigSet = had
+        let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut back, mut was) }
+    }
+    let ready = std.sync.WaitFlag.new()
+    let done_flag = std.sync.WaitFlag.new()
+    let done = std.sync.Atomic.new(0u32)
+    defer { done_flag.close() }
+    defer { ready.close() }
+    provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Poll.Live, std.tasks.StackTasks } {
+        let ok: bool = scope {
+            let t = fork {
+                let res = stask_shared_signal_settle(ready)
+                done.store(1u32, .Release)
+                done_flag.notify_all()
+                res
+            }
+            let _ = ready.wait_timeout(3_000_000_000u64)
+            let sent: bool = (try stask_signal_self(std.sys.Signal.Usr1)).is_ok()
+            while done.load(.Acquire) == 0u32 {
+                let _ = done_flag.wait_timeout(10_000_000u64)
+                std.rt.task_yield()
+            }
+            t.join_ok() && sent
+        }
+        assert ok
+    }
+    let _ = std.sync.Atomic.into_inner(move done)
+}

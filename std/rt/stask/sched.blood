@@ -768,6 +768,7 @@ priv fn guard_count_moved(s: u64) -> u64 {
 /// that waits for descriptors ([[POLL_ARG]]). All live as long as the process.
 @c_fn("blood_rt_task_worker")
 pub fn task_worker_entry(w: u64) -> u64 {
+    if std.os.linux() { std.sys.linux_worker_unmask_watched() }
     if (w & GUARD_ARG) != 0u64 { guard_run(w - GUARD_ARG) }
     else if (w & POLL_ARG) != 0u64 { poll_run(w - POLL_ARG) }
     else { worker_run(w) }
