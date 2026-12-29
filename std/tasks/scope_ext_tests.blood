@@ -1,0 +1,483 @@
+/// Tests for stack-allocated deadlines (`with_deadline`, `with_deadline_cut`), external cancel
+/// carriers (`with_cancel`, `with_cancel_cut`), `shielded`, `checkpoint`, cooperative `W_BUDGET`
+/// yielding, four stack size classes with `on_stack(kib)`, and live parked-stack trimming.
+namespace std.tasks;
+
+priv fn ext_join_all(move tasks: Vec<Task<(), NoError>>) needs { Tasks } {
+    Vec.drain_with(move tasks) { move t => Task.join_ok(move t) }
+}
+
+/// Touches roughly 64 KiB of stack via a local buffer before returning to a shallow caller frame.
+@inline(never)
+priv fn ext_touch_64k(seed: u64) -> u64 {
+    let buf: [u64; 8192] = [0u64; 8192]
+    let sum = 0u64
+    let i = 0u64
+    while i < 8192u64 {
+        buf[i] = seed + i
+        sum = sum + std.u64.black_box(buf[i])
+        i = i + 512u64
+    }
+    sum
+}
+
+/// Deep recursion touching ~1.5 KiB per frame; at depth 2000 this uses ~3 MiB of stack, which
+/// overflows a 256 KiB default stack but completes cleanly inside `on_stack(4096)`.
+@inline(never)
+priv fn ext_deep_recurse(depth: u64, acc: u64) -> u64 {
+    let pad: [u64; 192] = [depth; 192]
+    let v = std.u64.black_box(pad[0]) + std.u64.black_box(pad[191])
+    if depth == 0u64 { return acc + v }
+    ext_deep_recurse(depth - 1u64, acc + v)
+}
+
+/// Runs `n` tight `with_deadline_cut` calls under a zero-heap-allocation budget (`max_heap_allocs: 0`).
+@budget(max_heap_allocs: 0)
+priv fn ext_zero_alloc_deadlines(n: u64) -> u64 needs { Tasks } {
+    let sum = 0u64
+    for i in 0u64..n {
+        let (v, cut) = with_deadline_cut(std.time.millis(500)) {
+            i + 1u64
+        }
+        assert !cut
+        sum = sum + v
+    }
+    sum
+}
+
+test "with_deadline and with_deadline_cut complete in time, cut waits on expiry, and handle non-positive durations" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        scope {
+            let t = fork {
+                // Completes before deadline: value delivered, cut == false.
+                let (v1, cut1) = with_deadline_cut(std.time.millis(200)) { 42u64 }
+                assert v1 == 42u64 && !cut1
+
+                // Empty channel wait cut by deadline: Err + cut == true.
+                let ch = std.sync.Channel.new<u64>(0)
+                let (res, cut2) = with_deadline_cut(std.time.millis(15)) { try ch.recv() }
+                assert res is .Err(_) && cut2
+
+                // Non-positive duration: already cancelled, cut == true, ready item still taken.
+                let _ = ch.send(99u64)
+                let (got_ready, cut3) = with_deadline_cut(std.time.millis(0)) { try ch.recv() }
+                assert got_ready is .Ok(99u64) && cut3
+                let (got_empty, cut4) = with_deadline_cut(std.time.millis(-5)) { try ch.recv() }
+                assert got_empty is .Err(_) && cut4
+
+                // Plain with_deadline returns the value directly.
+                let v2 = with_deadline(std.time.millis(200)) { 77u64 }
+                assert v2 == 77u64
+
+                std.sync.Channel.release(move ch)
+            }
+            Task.join_ok(move t)
+        }
+    }
+}
+
+test "with_deadline_cut distinguishes parent cancel from own deadline expiry (TimeoutOnlyWhenCut)" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let cut_seen = std.sync.Atomic.new(0u64)
+        let err_seen = std.sync.Atomic.new(0u64)
+        let ch = std.sync.Channel.new<u64>(0)
+        let parked = std.sync.Latch.new(1)
+        scope {
+            let worker = fork {
+                parked.count_down()
+                let (res, cut) = with_deadline_cut(std.time.millis(5000)) {
+                    try ch.recv()
+                }
+                if res is .Err(_) { err_seen.store(1u64, .SeqCst) }
+                if cut { cut_seen.store(1u64, .SeqCst) }
+            }
+            parked.wait()
+            std.sys.Clock.sleep(std.time.millis(10))
+            // Cancel the enclosing scope long before the 5 s deadline.
+            Task.cancel(move worker)
+        }
+        std.sync.Channel.release(move ch)
+        assert std.sync.Atomic.into_inner(move err_seen) == 1u64
+        assert std.sync.Atomic.into_inner(move cut_seen) == 0u64
+    }
+}
+
+test "with_deadline_cut never drops a channel item racing with deadline expiry (NoDroppedItem)" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        let rounds = 400u64
+        let sent = std.sync.Atomic.new(0u64)
+        let got = std.sync.Atomic.new(0u64)
+        let ch = std.sync.Channel.new<u64>(0)
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            kids.push_linear(fork {
+                for i in 0u64..rounds {
+                    if ch.send(i + 1u64) is .Ok(_) { sent.fetch_add(1u64, .SeqCst); () }
+                    if i % 4u64 == 0u64 { std.rt.task_yield() }
+                }
+            })
+            for _ in 0u64..4u64 {
+                kids.push_linear(fork {
+                    for _ in 0u64..rounds {
+                        let (res, _cut) = with_deadline_cut(std.time.Duration { ns: 50_000i64 }) {
+                            try ch.recv()
+                        }
+                        if res is .Ok(_) { got.fetch_add(1u64, .SeqCst); () }
+                    }
+                })
+            }
+            ext_join_all(move kids)
+        }
+        let left = std.sync.Channel.into_vec(move ch).len()
+        let s = std.sync.Atomic.into_inner(move sent)
+        let g = std.sync.Atomic.into_inner(move got)
+        assert s == rounds && g + left == s
+    }
+}
+
+test "with_deadline_cut stack record allocates zero heap bytes and zero tasks under @budget(max_heap_allocs: 0)" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        scope {
+            let t = fork {
+                // Warm timer heap once so the first heap array allocation is outside the zero-alloc loop.
+                let _ = with_deadline_cut(std.time.millis(50)) { 0u64 }
+                let total = ext_zero_alloc_deadlines(10000u64)
+                assert total == 50005000u64
+            }
+            Task.join_ok(move t)
+        }
+    }
+}
+
+test "with_cancel and with_cancel_cut cascade external CancelSource and distinguish parent cancel" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        // External CancelSource cancels a parked channel recv and reports cut == true.
+        let src = CancelSource.new()
+        let ch = std.sync.Channel.new<u64>(0)
+        let ready = std.sync.Latch.new(1)
+        let saw_cut = std.sync.Atomic.new(0u64)
+        let saw_err = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork {
+                ready.count_down()
+                let (res, cut) = with_cancel_cut(src.token()) { try ch.recv() }
+                if res is .Err(_) { saw_err.store(1u64, .SeqCst) }
+                if cut { saw_cut.store(1u64, .SeqCst) }
+            }
+            ready.wait()
+            std.sys.Clock.sleep(std.time.millis(10))
+            src.cancel()
+            Task.join_ok(move t)
+        }
+        assert std.sync.Atomic.into_inner(move saw_err) == 1u64
+        assert std.sync.Atomic.into_inner(move saw_cut) == 1u64
+
+        // Already-cancelled CancelSource cuts immediately without parking.
+        let (res2, cut2) = with_cancel_cut(src.token()) { try ch.recv() }
+        assert res2 is .Err(_) && cut2
+        CancelSource.close(move src)
+
+        // Parent cancel without external cancel firing reports cut == false.
+        let idle_src = CancelSource.new()
+        let p_cut = std.sync.Atomic.new(0u64)
+        let p_err = std.sync.Atomic.new(0u64)
+        let p_ready = std.sync.Latch.new(1)
+        scope {
+            let t2 = fork {
+                p_ready.count_down()
+                let (res, cut) = with_cancel_cut(idle_src.token()) { try ch.recv() }
+                if res is .Err(_) { p_err.store(1u64, .SeqCst) }
+                if cut { p_cut.store(1u64, .SeqCst) }
+            }
+            p_ready.wait()
+            std.sys.Clock.sleep(std.time.millis(10))
+            Task.cancel(move t2)
+        }
+        assert std.sync.Atomic.into_inner(move p_err) == 1u64
+        assert std.sync.Atomic.into_inner(move p_cut) == 0u64
+        CancelSource.close(move idle_src)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "shielded isolates parent cancel while allowing inner with_deadline_cut and with_cancel_cut to fire" {
+    if std.rt.fibers_active() { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let ch = std.sync.Channel.new<u64>(0)
+        let got_inner_deadline = std.sync.Atomic.new(0u64)
+        let got_inner_ext = std.sync.Atomic.new(0u64)
+        let saw_unshielded = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork {
+                scope {
+                    // Cancel our own scope first.
+                    scope_token().cancel()
+                    assert scope_cancelled()
+
+                    // Inside shielded: parent cancel is hidden, so sleep(10ms) completes cleanly.
+                    shielded() {
+                        assert !scope_cancelled()
+                        saw_unshielded.store(1u64, .SeqCst)
+                        let ok = try { sleep(std.time.millis(10))?; true } catch { Cancelled {} => false }
+                        assert ok
+
+                        // Own inner deadline STILL cancels inside shielded (OwnDeadlineCancelsScope).
+                        let (r1, c1) = with_deadline_cut(std.time.millis(15)) { try ch.recv() }
+                        if r1 is .Err(_) && c1 { got_inner_deadline.store(1u64, .SeqCst) }
+
+                        // Own inner external cancel STILL cancels inside shielded.
+                        let ext = CancelSource.new()
+                        defer CancelSource.close(move ext)
+                        ext.cancel()
+                        let (r2, c2) = with_cancel_cut(ext.token()) { try ch.recv() }
+                        if r2 is .Err(_) && c2 { got_inner_ext.store(1u64, .SeqCst) }
+                    }
+
+                    // After leaving shielded: parent cancel is visible again.
+                    assert scope_cancelled()
+                }
+            }
+            Task.join_ok(move t)
+        }
+        std.sync.Channel.release(move ch)
+        assert std.sync.Atomic.into_inner(move saw_unshielded) == 1u64
+        assert std.sync.Atomic.into_inner(move got_inner_deadline) == 1u64
+        assert std.sync.Atomic.into_inner(move got_inner_ext) == 1u64
+    }
+}
+
+priv fn ext_race_deadline_worker(id: u64, ok_count: std.sync.Atomic<u64>) needs { Tasks } {
+    for r in 0u64..10u64 {
+        let (v, _cut) = with_deadline_cut(std.time.Duration { ns: ((((id + r) % 4u64 + 1u64) * 20_000u64)).to_i64() }) {
+            let acc = 0u64
+            for k in 0u64..200u64 { acc = acc + std.u64.black_box(k) }
+            acc
+        }
+        if v == 19900u64 { ok_count.fetch_add(1u64, .SeqCst); () }
+    }
+}
+
+priv fn ext_race_carrier_worker(ok_count: std.sync.Atomic<u64>) needs { Tasks } {
+    let src = CancelSource.new()
+    scope {
+        let a = fork {
+            for _ in 0u64..16u64 {
+                let (v, _cut) = with_cancel_cut(src.token()) { 7u64 }
+                if v == 7u64 { ok_count.fetch_add(1u64, .SeqCst); () }
+            }
+        }
+        let b = fork {
+            std.rt.task_yield()
+            src.cancel()
+        }
+        Task.join_ok(move a)
+        Task.join_ok(move b)
+    }
+    CancelSource.close(move src)
+}
+
+test "concurrent timer fire vs teardown and carrier fire vs teardown race cleanly under TSan" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        let deadline_ok = std.sync.Atomic.new(0u64)
+        let carrier_ok = std.sync.Atomic.new(0u64)
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            // Race 200 short deadlines against immediate return (exercises S_TIMER_LOCK + D_FIRING pin).
+            for i in 0u64..200u64 {
+                kids.push_linear(fork { ext_race_deadline_worker(i, deadline_ok) })
+            }
+            // Race external CancelSource.cancel against with_cancel_cut teardown (exercises firing pin).
+            for _ in 0u64..60u64 {
+                kids.push_linear(fork { ext_race_carrier_worker(carrier_ok) })
+            }
+            ext_join_all(move kids)
+        }
+        assert std.sync.Atomic.into_inner(move deadline_ok) == 2000u64
+        assert std.sync.Atomic.into_inner(move carrier_ok) == 960u64
+    }
+}
+
+test "with_deadline and with_cancel fall back cleanly under PoolTasks and below @export depth" {
+    if std.rt.fibers_active() { return }
+    // First start StackTasks so process-global `std.rt.tasks_hooked()` is `true`.
+    provide { StackTasks } {
+        scope {
+            let warm = fork { () }
+            Task.join_ok(move warm)
+        }
+    }
+    if std.os.target_os() < 2u8 { assert std.rt.tasks_hooked() }
+
+    // PoolTasks fallback path MUST stay on PoolTasks even when `tasks_hooked()` is true:
+    // `with_deadline_cut` uses its fallback and `on_stack` runs inline on the OS thread (`task_current == 0`).
+    provide { PoolTasks } {
+        assert std.rt.task_current() == 0u64
+        let ch = std.sync.Channel.new<u64>(0)
+        let (res, cut) = with_deadline_cut(std.time.millis(15)) { try ch.recv() }
+        assert res is .Err(_) && cut
+        let (ok_v, ok_cut) = with_deadline_cut(std.time.millis(200)) {
+            if std.rt.task_current() == 0u64 { 123u64 } else { 0u64 }
+        }
+        assert ok_v == 123u64 && !ok_cut
+        let inline_v = on_stack(4096u64) {
+            if std.rt.task_current() == 0u64 { 55u64 } else { 0u64 }
+        }
+        assert inline_v == 55u64
+        std.sync.Channel.release(move ch)
+    }
+
+    // Simulated @export trap depth (`TLS_EXPORT_DEPTH != 0`) fallback on StackTasks.
+    provide { StackTasks } {
+        scope {
+            let t = fork {
+                let prev = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+                std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, prev + 1u64)
+                defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, prev)
+                let ch = std.sync.Channel.new<u64>(0)
+                let (res, cut) = with_deadline_cut(std.time.millis(15)) { try ch.recv() }
+                assert res is .Err(_) && cut
+                let src = CancelSource.new()
+                defer CancelSource.close(move src)
+                src.cancel()
+                let (r2, c2) = with_cancel_cut(src.token()) { try ch.recv() }
+                assert r2 is .Err(_) && c2
+                std.sync.Channel.release(move ch)
+            }
+            Task.join_ok(move t)
+        }
+    }
+}
+
+priv fn ext_drain_and_fork(
+    ch: std.sync.Channel<u64>,
+    drained: std.sync.Atomic<u64>,
+    sibling_saw: std.sync.Atomic<u64>,
+) needs { Tasks } {
+    scope {
+        let sibling = fork {
+            sibling_saw.store(drained.load(.SeqCst), .SeqCst)
+        }
+        for _ in 0u64..4096u64 {
+            let _ = try ch.recv()
+            drained.fetch_add(1u64, .SeqCst)
+        }
+        Task.join_ok(move sibling)
+    }
+}
+
+test "tight channel drain and checkpoint yield fairly via W_BUDGET" {
+    if std.rt.fibers_active() { return }
+    provide { StackTasks } {
+        // Pre-fill a bounded channel with 4096 items so draining never parks.
+        // Fork the sibling from INSIDE the drainer task right before entering the tight drain loop:
+        // on 1 worker (BLOOD_THREADS=1), the sibling can ONLY run once the drainer hits W_BUDGET = 128!
+        let ch = std.sync.Channel.new<u64>(4096)
+        for i in 0u64..4096u64 { let _ = ch.send(i) }
+        let drained = std.sync.Atomic.new(0u64)
+        let sibling_saw = std.sync.Atomic.new(std.u64.MAX)
+        scope {
+            let drainer = fork { ext_drain_and_fork(ch, drained, sibling_saw) }
+            Task.join_ok(move drainer)
+        }
+        std.sync.Channel.release(move ch)
+        // Sibling must have run before drainer finished all 4096 items (on 1 worker: right at ~128!).
+        let saw = std.sync.Atomic.into_inner(move sibling_saw)
+        assert saw < 4096u64
+        if Tasks.width() == 1u64 {
+            assert saw >= 120u64 && saw <= 256u64
+        }
+
+        // checkpoint() fails Cancelled in a cancelled scope and yields in a CPU loop.
+        let cp_cancelled = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork {
+                scope {
+                    for _ in 0u64..300u64 {
+                        try { checkpoint()? } catch { Cancelled {} => { assert false } }
+                    }
+                    scope_token().cancel()
+                    let hit = try { checkpoint()?; false } catch { Cancelled {} => true }
+                    if hit { cp_cancelled.store(1u64, .SeqCst) }
+                }
+            }
+            Task.join_ok(move t)
+        }
+        assert std.sync.Atomic.into_inner(move cp_cancelled) == 1u64
+    }
+}
+
+test "on_stack(4096) completes deep recursion without overflowing a 256 KiB task stack" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { StackTasks } {
+        scope {
+            let t = fork {
+                // Depth 2000 * ~1.5 KiB/frame ~= 3 MiB > 256 KiB default stack.
+                let got = on_stack(4096u64) {
+                    ext_deep_recurse(2000u64, 0u64)
+                }
+                // Sum of 2 * d for d in 0..=2000 is 2 * 2000 * 2001 / 2 = 4002000.
+                assert got == 4002000u64
+
+                // Smaller classes (64 KiB, 256 KiB, 1 MiB) also work cleanly.
+                let small = on_stack(64u64) { 11u64 }
+                let mid = on_stack(1024u64) { ext_deep_recurse(300u64, 0u64) }
+                assert small == 11u64 && mid == 90300u64
+
+                // Nested on_stack(4096) runs inline on the existing 8 MiB stack (same task record).
+                let nested = on_stack(4096u64) {
+                    let outer_t = std.rt.task_current()
+                    let outer_cls = std.rt.task_stack_class_of(outer_t)
+                    let inner_ok = on_stack(4096u64) {
+                        std.rt.task_current() == outer_t && std.rt.task_stack_class_of(std.rt.task_current()) == outer_cls
+                    }
+                    if inner_ok && outer_cls == 3u64 { ext_deep_recurse(2000u64, 0u64) } else { 0u64 }
+                }
+                assert nested == 4002000u64
+            }
+            Task.join_ok(move t)
+        }
+    }
+}
+
+test "live parked stacks trim pages below SP on Linux and resume with intact frames" {
+    if std.rt.fibers_active() || !std.os.linux() { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let n = 256u64
+        let gate = std.sync.WaitFlag.new()
+        let up = std.sync.Latch.new(n)
+        let sum = std.sync.Atomic.new(0u64)
+        let before = std.rt.task_live_trimmed()
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear()
+            for i in 0u64..n {
+                kids.push_linear(fork {
+                    // Touch 64 KiB of stack in a helper frame, then park shallowly on `gate`.
+                    let s = ext_touch_64k(i + 1u64)
+                    up.count_down()
+                    let _ = gate.wait_timeout(30_000_000_000u64)
+                    // Verify our live local `s` survived trimming intact!
+                    sum.fetch_add(s, .SeqCst)
+                    ()
+                })
+            }
+            up.wait()
+            // Wait up to 3 s for the idle keeper's two 250 ms sweeps to trim the parked stacks.
+            let trimmed = for _ in 0u64..30u64 {
+                std.sys.Clock.sleep(std.time.millis(100))
+                let cur = std.rt.task_live_trimmed() - before
+                if cur >= n { break cur }
+            } else { std.rt.task_live_trimmed() - before }
+            assert trimmed >= n
+            gate.notify_all()
+            ext_join_all(move kids)
+        }
+        gate.close()
+        assert std.sync.Atomic.into_inner(move sum) > 0u64
+    }
+}

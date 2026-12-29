@@ -24,8 +24,18 @@ priv const LOT_LOCK: u64 = 0u64
 priv const LOT_COUNT: u64 = 4u64
 priv const LOT_HEAD: u64 = 8u64
 
-/// [[T_TIMER]] of a task whose deadline passed and whose timer is about to look at its bucket.
+/// [[T_TIMER]] (or [[D_SLOT]]) of an entry whose deadline passed and whose timer is currently firing.
 priv const TIMER_FIRING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Bit 0 on a timer-heap entry marks a stack-allocated [[DeadlineRecord]] from `std/tasks/scope_ext.blood`
+/// rather than a task record. Must match `DeadlineRecord`'s `@repr(C)` layout.
+priv const TIMER_DEADLINE_TAG: u64 = 1u64
+priv const D_DEADLINE: u64 = 0u64
+priv const D_SLOT: u64 = 8u64
+priv const D_FIRING: u64 = 16u64
+priv const D_FIRED: u64 = 20u64
+priv const D_CANCEL_CELL: u64 = 24u64
+priv const D_CANCEL_HUB: u64 = 32u64
 
 /// A lock held for a few instructions by threads, never by tasks.
 @inline(always)
@@ -175,57 +185,85 @@ priv fn lot_wake(s: u64, addr: u64, limit: u64) -> u64 {
     woken
 }
 
-// ---- Deadlines: a binary heap of task records, each knowing its own place. ----
+// ---- Deadlines: a binary heap of task records and stack DeadlineRecords, each knowing its place. ----
+
+@inline(always)
+@overflow(wrap)
+priv fn timer_entry_deadline(entry: u64) -> u64 {
+    if (entry & TIMER_DEADLINE_TAG) != 0u64 {
+        rt_load_u64(entry ^ TIMER_DEADLINE_TAG, D_DEADLINE)
+    } else {
+        rt_load_u64(entry, T_DEADLINE)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn timer_entry_slot(entry: u64) -> u64 {
+    if (entry & TIMER_DEADLINE_TAG) != 0u64 {
+        rt_load_u64(entry ^ TIMER_DEADLINE_TAG, D_SLOT)
+    } else {
+        rt_load_u64(entry, T_TIMER)
+    }
+}
 
 @inline
 @overflow(wrap)
-priv fn timer_put(heap: u64, i: u64, t: u64) {
-    rt_store_u64(heap, i * 8u64, t)
-    rt_store_u64(t, T_TIMER, i + 1u64)
+priv fn timer_put(heap: u64, i: u64, entry: u64) {
+    rt_store_u64(heap, i * 8u64, entry)
+    if (entry & TIMER_DEADLINE_TAG) != 0u64 {
+        rt_store_u64(entry ^ TIMER_DEADLINE_TAG, D_SLOT, i + 1u64)
+    } else {
+        rt_store_u64(entry, T_TIMER, i + 1u64)
+    }
 }
 
 @overflow(wrap)
-priv fn timer_up(heap: u64, from: u64, t: u64) {
-    let when = rt_load_u64(t, T_DEADLINE)
+priv fn timer_up(heap: u64, from: u64, entry: u64) {
+    let when = timer_entry_deadline(entry)
     let i = from
     while i > 0u64 {
         let up = (i - 1u64) / 2u64
         let other = rt_load_u64(heap, up * 8u64)
-        if rt_load_u64(other, T_DEADLINE) <= when { break }
+        if timer_entry_deadline(other) <= when { break }
         timer_put(heap, i, other)
         i = up
     }
-    timer_put(heap, i, t)
+    timer_put(heap, i, entry)
 }
 
 @overflow(wrap)
-priv fn timer_down(heap: u64, len: u64, from: u64, t: u64) {
-    let when = rt_load_u64(t, T_DEADLINE)
+priv fn timer_down(heap: u64, len: u64, from: u64, entry: u64) {
+    let when = timer_entry_deadline(entry)
     let i = from
     loop {
         let kid = i * 2u64 + 1u64
         if kid >= len { break }
         let left = rt_load_u64(heap, kid * 8u64)
-        let (at, other): (u64, u64) = if kid + 1u64 < len && rt_load_u64(rt_load_u64(heap, (kid + 1u64) * 8u64), T_DEADLINE) < rt_load_u64(left, T_DEADLINE) {
+        let (at, other): (u64, u64) = if kid + 1u64 < len && timer_entry_deadline(rt_load_u64(heap, (kid + 1u64) * 8u64)) < timer_entry_deadline(left) {
             (kid + 1u64, rt_load_u64(heap, (kid + 1u64) * 8u64))
         } else { (kid, left) }
-        if when <= rt_load_u64(other, T_DEADLINE) { break }
+        if when <= timer_entry_deadline(other) { break }
         timer_put(heap, i, other)
         i = at
     }
-    timer_put(heap, i, t)
+    timer_put(heap, i, entry)
 }
 
 /// Publishes the earliest deadline, which workers read without the lock.
 @overflow(wrap)
 priv fn timer_publish_locked(s: u64) {
-    let first = if rt_load_u64(s, S_TIMER_LEN) == 0u64 { std.u64.MAX } else { rt_load_u64(rt_load_u64(rt_load_u64(s, S_TIMER_HEAP), 0u64), T_DEADLINE) }
+    let first = if rt_load_u64(s, S_TIMER_LEN) == 0u64 {
+        std.u64.MAX
+    } else {
+        timer_entry_deadline(rt_load_u64(rt_load_u64(s, S_TIMER_HEAP), 0u64))
+    }
     std.rt.atomic_store_at<u64>(s + S_TIMER_NEXT, first, std.sync.Ordering.SeqCst)
 }
 
-/// Adds `t` and answers whether it is now the earliest.
+/// Adds `entry` (a task record or tagged deadline record) and answers whether it is now earliest.
 @overflow(wrap)
-priv fn timer_insert(s: u64, t: u64) -> bool {
+priv fn timer_insert_entry(s: u64, entry: u64) -> bool {
     task_spin_lock(s + S_TIMER_LOCK)
     let len = rt_load_u64(s, S_TIMER_LEN)
     let cap = rt_load_u64(s, S_TIMER_CAP)
@@ -242,12 +280,17 @@ priv fn timer_insert(s: u64, t: u64) -> bool {
         rt_store_u64(s, S_TIMER_CAP, next)
     }
     rt_store_u64(s, S_TIMER_LEN, len + 1u64)
-    timer_up(rt_load_u64(s, S_TIMER_HEAP), len, t)
+    timer_up(rt_load_u64(s, S_TIMER_HEAP), len, entry)
     timer_publish_locked(s)
-    let first = rt_load_u64(t, T_TIMER) == 1u64
+    let first = timer_entry_slot(entry) == 1u64
     task_spin_unlock(s + S_TIMER_LOCK)
     first
 }
+
+/// Adds task `t` and answers whether it is now the earliest.
+@inline
+@overflow(wrap)
+priv fn timer_insert(s: u64, t: u64) -> bool { timer_insert_entry(s, t) }
 
 /// Takes the entry at `i` out of the heap.
 @overflow(wrap)
@@ -258,7 +301,7 @@ priv fn timer_remove_locked(s: u64, i: u64) {
     let last = rt_load_u64(heap, len * 8u64)
     if i < len {
         timer_down(heap, len, i, last)
-        let at = rt_load_u64(last, T_TIMER) - 1u64
+        let at = timer_entry_slot(last) - 1u64
         if at == i { timer_up(heap, i, last) }
     }
     timer_publish_locked(s)
@@ -282,7 +325,41 @@ priv fn timer_cancel_slow(s: u64, t: u64) -> bool {
     at != TIMER_FIRING
 }
 
-/// Makes every task whose deadline has passed runnable. Returns whether it woke any.
+/// Arms a stack-allocated [[DeadlineRecord]] at `rec` on the scheduler's timer heap (`BlockDeadline.tla`).
+@overflow(wrap)
+pub fn task_deadline_arm(rec: u64) {
+    let s = task_sched()
+    let steps = task_steps_set(std.u64.MAX)
+    let first = timer_insert_entry(s, rec | TIMER_DEADLINE_TAG)
+    let _ = task_steps_set(steps)
+    if first { sched_retime(s) }
+}
+
+/// Disarms a stack-allocated [[DeadlineRecord]] at `rec` (`BlockDeadline.tla`: `CallerTimerLock`,
+/// `CallerTimerCheckAndUnlock`, `CallerTimerWaitCheck`). If the timer already popped `rec` and holds
+/// the `D_FIRING` pin, parks until `D_FIRING` clears before returning so the caller's stack frame
+/// never unmaps under the timer keeper. Returns `true` iff this deadline actually fired.
+@overflow(wrap)
+pub fn task_deadline_disarm(rec: u64) -> bool {
+    let s = task_sched()
+    let steps = task_steps_set(std.u64.MAX)
+    task_spin_lock(s + S_TIMER_LOCK)
+    let at = rt_load_u64(rec, D_SLOT)
+    let unlinked = at != 0u64 && at != TIMER_FIRING
+    if unlinked {
+        timer_remove_locked(s, at - 1u64)
+        rt_store_u64(rec, D_SLOT, 0u64)
+    }
+    task_spin_unlock(s + S_TIMER_LOCK)
+    let _ = task_steps_set(steps)
+    if unlinked { return false }
+    while std.rt.atomic_load_at<u32>(rec + D_FIRING, std.sync.Ordering.Acquire) != 0u32 {
+        std.rt.park_u32(rec + D_FIRING, 1u32)
+    }
+    std.rt.atomic_load_at<u32>(rec + D_FIRED, std.sync.Ordering.Acquire) != 0u32
+}
+
+/// Makes every task or stack deadline whose expiry has passed fire. Returns whether it fired any.
 @overflow(wrap)
 priv fn timer_fire_due(s: u64) -> bool {
     if std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.Acquire) == std.u64.MAX { return false }
@@ -291,15 +368,39 @@ priv fn timer_fire_due(s: u64) -> bool {
     loop {
         if std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.Acquire) > now { break any }
         task_spin_lock(s + S_TIMER_LOCK)
-        let t = if rt_load_u64(s, S_TIMER_LEN) == 0u64 { 0u64 } else { rt_load_u64(rt_load_u64(s, S_TIMER_HEAP), 0u64) }
-        let due = t != 0u64 && rt_load_u64(t, T_DEADLINE) <= now
+        let entry = if rt_load_u64(s, S_TIMER_LEN) == 0u64 { 0u64 } else { rt_load_u64(rt_load_u64(s, S_TIMER_HEAP), 0u64) }
+        let due = entry != 0u64 && timer_entry_deadline(entry) <= now
         if due {
             timer_remove_locked(s, 0u64)
-            rt_store_u64(t, T_TIMER, TIMER_FIRING)
+            if (entry & TIMER_DEADLINE_TAG) != 0u64 {
+                let rec = entry ^ TIMER_DEADLINE_TAG
+                rt_store_u64(rec, D_SLOT, TIMER_FIRING)
+                std.rt.atomic_store_at<u32>(rec + D_FIRING, 1u32, std.sync.Ordering.Release)
+            } else {
+                rt_store_u64(entry, T_TIMER, TIMER_FIRING)
+            }
         }
         task_spin_unlock(s + S_TIMER_LOCK)
         if !due { break any }
+        if (entry & TIMER_DEADLINE_TAG) != 0u64 {
+            let rec = entry ^ TIMER_DEADLINE_TAG
+            let cell_a = rt_load_u64(rec, D_CANCEL_CELL)
+            let hub_a = rt_load_u64(rec, D_CANCEL_HUB)
+            std.rt.atomic_store_at<u32>(rec + D_FIRED, 1u32, std.sync.Ordering.Release)
+            if cell_a != 0u64 {
+                std.rt.atomic_store_at<u64>(cell_a, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+            }
+            if hub_a != 0u64 {
+                fire_native_tree(hub_a, 0u64)
+            }
+            // Final touch of the stack DeadlineRecord: clear the firing pin and wake teardown.
+            std.rt.atomic_store_at<u32>(rec + D_FIRING, 0u32, std.sync.Ordering.SeqCst)
+            task_wake(s, rec + D_FIRING, std.u64.MAX)
+            any = true
+            continue
+        }
         // Nobody else can make `t` runnable now, so its record stays put until `sched_ready`.
+        let t = entry
         let bucket = lot_bucket(s, rt_load_u64(t, T_ADDR))
         task_spin_lock(bucket)
         if rt_load_u64(t, T_LINKED) != 0u64 { lot_unlink_locked(bucket, t) }

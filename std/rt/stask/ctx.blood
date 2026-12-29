@@ -81,7 +81,30 @@ priv const T_PACKET: u64 = 464u64
 priv const T_PARKED_AT: u64 = 504u64
 /// Monotonic ns timestamp stamped when the task is woken or enqueued while `S_MEASURE != 0`.
 priv const T_ENQUEUED_NS: u64 = 512u64
+/// Stack size class index (`0..STACK_CLASSES`): `0` = 64 KiB, `1` = 256 KiB, `2` = 1 MiB, `3` = 8 MiB.
+priv const T_CLASS: u64 = 520u64
+/// Live parked-stack trim state (`u32`, atomic): a `LIVE_*` constant.
+priv const T_LIVE_STATE: u64 = 528u64
 priv const TASK_REC_BYTES: u64 = 576u64
+
+/// States of [[T_LIVE_STATE]] for live parked-stack page trimming below `SP`.
+priv const LIVE_FREE: u32 = 0u32
+priv const LIVE_RUN: u32 = 1u32
+priv const LIVE_PARKED: u32 = 2u32
+priv const LIVE_IDLE: u32 = 3u32
+priv const LIVE_TRIMMING: u32 = 4u32
+priv const LIVE_TRIMMED: u32 = 5u32
+
+/// Worker-local plain cooperative wait-budget counter offset inside a worker block and its threshold.
+priv const W_BUDGET: u64 = 80u64
+priv const STASK_BUDGET: u64 = 128u64
+
+/// Number of stack size classes (`64 KiB`, `256 KiB`, `1 MiB`, `8 MiB`).
+priv const STACK_CLASSES: u64 = 4u64
+priv const STACK_CLASS_64K: u64 = 0u64
+priv const STACK_CLASS_256K: u64 = 1u64
+priv const STACK_CLASS_1M: u64 = 2u64
+priv const STACK_CLASS_8M: u64 = 3u64
 
 priv const TASK_ACT_YIELD: u64 = 0u64
 priv const TASK_ACT_PARK: u64 = 1u64
@@ -90,17 +113,66 @@ pub const TASK_ACT_DONE: u64 = 2u64
 /// The unmapped bytes at the low end of each native stack: 64 KiB so large C frames hit the guard
 /// instead of stepping into a neighbour stack.
 priv const TASK_GUARD_BYTES: u64 = 65536u64
-/// Address space each task's stack reserves: 256 KiB usable plus [[TASK_GUARD_BYTES]] on native
-/// hosts, and 64 KiB on WebAssembly (where linear memory is 4 GiB and the engine owns the call
-/// stack). Pages are committed as a task first touches them.
+/// Address space each default task's stack reserves: 256 KiB usable plus [[TASK_GUARD_BYTES]] on
+/// native hosts, and 64 KiB on WebAssembly (where linear memory is 4 GiB and the engine owns the
+/// call stack). Pages are committed as a task first touches them.
 pub const TASK_STACK_BYTES: u64 = if std.os.target_os() == 3u8 { 65536u64 } else { 262144u64 + TASK_GUARD_BYTES }
-/// Stacks are mapped this many at a time, so 100,000 tasks stay far below Linux's limit of 65,530
-/// mappings.
+/// Default slab count for 64 KiB and 256 KiB classes, keeping 100,000 tasks far below Linux's limit
+/// of 65,530 mappings.
 priv const TASK_SLAB_STACKS: u64 = if std.os.target_os() == 3u8 { 16u64 } else { 64u64 }
 /// Linux 6.13: makes pages fault without splitting the mapping, as `mprotect` would.
 priv const MADV_GUARD_INSTALL: i32 = 102
 /// Linux: drop the pages now.
 priv const MADV_DONTNEED_LINUX: i32 = 4
+
+/// Default stack size class for ordinary `fork` tasks (`64 KiB` on Wasm, `256 KiB` natively).
+@inline
+priv fn stack_class_default() -> u64 {
+    if std.os.target_os() == 3u8 { STACK_CLASS_64K } else { STACK_CLASS_256K }
+}
+
+/// Usable stack bytes (excluding guard page) for size class `cls`.
+@inline
+priv fn stack_class_usable(cls: u64) -> u64 {
+    if cls == STACK_CLASS_64K { 65536u64 }
+    else if cls == STACK_CLASS_256K { 262144u64 }
+    else if cls == STACK_CLASS_1M { 1048576u64 }
+    else { 8388608u64 }
+}
+
+/// Total virtual stride (usable bytes plus guard page on native hosts) for size class `cls`.
+@inline
+@overflow(wrap)
+priv fn stack_class_stride(cls: u64) -> u64 {
+    let usable = stack_class_usable(cls)
+    if std.os.target_os() == 3u8 { usable } else { usable + TASK_GUARD_BYTES }
+}
+
+/// Number of stacks mapped per slab for size class `cls`.
+@inline
+priv fn stack_class_slab_count(cls: u64) -> u64 {
+    if std.os.target_os() == 3u8 {
+        if cls <= STACK_CLASS_256K { 16u64 } else if cls == STACK_CLASS_1M { 4u64 } else { 1u64 }
+    } else {
+        if cls <= STACK_CLASS_256K { 64u64 } else if cls == STACK_CLASS_1M { 16u64 } else { 4u64 }
+    }
+}
+
+/// Smallest stack size class with at least `kib` KiB of usable stack space (capped at 8 MiB).
+@inline
+pub fn task_stack_class_for_kib(kib: u64) -> u64 {
+    if kib <= 64u64 { STACK_CLASS_64K }
+    else if kib <= 256u64 { STACK_CLASS_256K }
+    else if kib <= 1024u64 { STACK_CLASS_1M }
+    else { STACK_CLASS_8M }
+}
+
+/// Size class index of the running or parked task record `t`.
+@inline
+pub fn task_stack_class_of(t: u64) -> u64 {
+    if t == 0u64 { return STACK_CLASS_8M }
+    rt_load_u64(t, T_CLASS)
+}
 
 @target(os = "linux", os = "macos", os = "wasm")
 priv shareable extern service TaskSwitchSys {
@@ -134,18 +206,36 @@ pub fn task_current() -> u64 {
     tls_get(TLS_TASK)
 }
 
+/// Counts one non-parking wait against the current worker's plain cooperative budget
+/// ([[STASK_BUDGET]] = 128) and yields the running stackful task once spent.
+/// Compiles away completely in `Stackless` builds because [[task_current]] folds to `0`.
+@inline(always)
+@overflow(wrap)
+pub fn task_coop_step() {
+    if task_current() == 0u64 { return }
+    let w = tls_get(TLS_TASK_WORKER)
+    if w == 0u64 { return }
+    let b = rt_load_u64(w, W_BUDGET) + 1u64
+    if b < STASK_BUDGET {
+        rt_store_u64(w, W_BUDGET, b)
+        return
+    }
+    rt_store_u64(w, W_BUDGET, 0u64)
+    let _ = task_try_park(0u64, 0u32, 0u64)
+}
+
 /// Gives the pages of the free stack whose record is `t` back to the system. They read as zero when next
 /// touched.
 @overflow(wrap)
 priv fn task_stack_release(t: u64) {
     if std.os.target_os() >= 2u8 { return }
-    let low = t + TASK_REC_BYTES - TASK_STACK_BYTES + TASK_GUARD_BYTES
-    let bytes = TASK_STACK_BYTES - TASK_GUARD_BYTES
+    let usable = stack_class_usable(rt_load_u64(t, T_CLASS))
+    let low = t + TASK_REC_BYTES - usable
     provide { std.rt.RtSys } {
-        if std.os.linux() { let _ = std.rt.RtSys.madvise(low, bytes, MADV_DONTNEED_LINUX) } else {
+        if std.os.linux() { let _ = std.rt.RtSys.madvise(low, usable, MADV_DONTNEED_LINUX) } else {
             // macOS keeps counting pages after `madvise`, so map fresh ones in their place.
             let _ = std.rt.RtSys.mmap(
-                low, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
+                low, usable, std.rt.PROT_READ | std.rt.PROT_WRITE,
                 std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_FIXED | std.rt.MAP_NORESERVE, -1, 0u64,
             )
         }
@@ -213,9 +303,9 @@ priv fn task_altstack_ensure() {
 }
 
 /// Async-signal-safe `SIGSEGV` / `SIGBUS` handler for stackful tasks. When the faulting address
-/// lands in the running task's 64 KiB guard region, writes a stack-overflow diagnostic to stderr,
-/// then chains to `@__blood_crash_handler` when it was previously installed or unblocks and
-/// re-raises the signal under `SIG_DFL` (restored by `SA_RESETHAND`).
+/// lands in the running task's 64 KiB guard region (for any stack size class), writes a
+/// stack-overflow diagnostic to stderr, then chains to `@__blood_crash_handler` when it was
+/// previously installed or unblocks and re-raises the signal under `SIG_DFL` (`SA_RESETHAND`).
 @target(os: "linux", os: "macos")
 @c_fn("blood_rt_task_fault", signal_safe: true)
 @overflow(wrap)
@@ -225,8 +315,9 @@ pub fn task_fault_handler(sig: i32, info: u64, uc: u64) needs { TermExitSigSys, 
         let addr = rt_load_u64(info, TASK_SI_ADDR_OFF)
         let t = rt_load_u64(rt_tls_addr<RtTls>(), TLS_TASK)
         if t != 0u64 {
-            let guard_lo = t + TASK_REC_BYTES - TASK_STACK_BYTES
-            let guard_hi = guard_lo + TASK_GUARD_BYTES
+            let usable = stack_class_usable(task_stack_class_of(t))
+            let guard_hi = t + TASK_REC_BYTES - usable
+            let guard_lo = guard_hi - TASK_GUARD_BYTES
             if addr >= guard_lo && addr < guard_hi {
                 let _ = RtDiag.write(2i32, b"blood: stack overflow in task (hit 64 KiB guard page)\n")
             }
@@ -309,22 +400,24 @@ priv fn task_fault_install(s: u64) {
     }
 }
 
-/// Maps one slab of stacks with a guard at the foot of each and returns its base, or `0` when the
-/// host refuses the memory or the guards.
+/// Maps one slab of stacks for size class `cls` with a guard at the foot of each and returns its
+/// base, or `0` when the host refuses the memory or the guards.
 @cold
 @overflow(wrap)
-priv fn task_slab_map() -> u64 {
+priv fn task_slab_map_class(cls: u64) -> u64 {
     if std.os.target_os() == 2u8 { return 0u64 }
-    if std.os.target_os() == 3u8 { return rt_alloc_host(TASK_SLAB_STACKS * TASK_STACK_BYTES) }
-    let bytes = TASK_SLAB_STACKS * TASK_STACK_BYTES
+    let count = stack_class_slab_count(cls)
+    let stride = stack_class_stride(cls)
+    if std.os.target_os() == 3u8 { return rt_alloc_host(count * stride) }
+    let bytes = count * stride
     provide { std.rt.RtSys } {
         let base = std.rt.RtSys.mmap(
             0u64, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE,
             std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE, -1, 0u64,
         )
         if base == std.rt.MAP_FAILED || base == 0u64 { return 0u64 }
-        for i in 0u64..TASK_SLAB_STACKS {
-            let foot = base + i * TASK_STACK_BYTES
+        for i in 0u64..count {
+            let foot = base + i * stride
             let guarded = std.os.linux() && std.rt.RtSys.madvise(foot, TASK_GUARD_BYTES, MADV_GUARD_INSTALL) == 0
             if !guarded && std.rt.RtSys.mprotect(foot, TASK_GUARD_BYTES, std.rt.PROT_NONE) != 0 {
                 let _ = std.rt.RtSys.munmap(base, bytes)

@@ -1630,7 +1630,10 @@ priv fn chan_try_send<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move it
 
 priv fn chan_send_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move item: T) -> std.Result<(), SendError<T>> {
     match chan_try_send_locked<T>(a, rp, move item) {
-        std.Result.Ok { .. } => std.Result<(), SendError<T>>.Ok { value: () },
+        std.Result.Ok { .. } => {
+            std.rt.task_coop_step()
+            std.Result<(), SendError<T>>.Ok { value: () }
+        },
         std.Result.Err { error } => match error {
             SendError.Closed { item: back } => std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } },
             SendError.Full { item: back } => chan_send_full<T>(a, rp, move back),
@@ -2293,7 +2296,10 @@ priv fn chan_recv_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T f
         (chan_recv_task<T>(a, rp), 0u32, false)
     } else { chan_try_recv_arm<T>(a, rp, .Spin) };
     match r0 {
-        std.Result.Ok { value } => return value,
+        std.Result.Ok { value } => {
+            std.rt.task_coop_step()
+            return value
+        },
         std.Result.Err { error } => match error {
             TryRecvError.Closed => fail ChannelClosed {},
             TryRecvError.Empty => (),
@@ -2584,6 +2590,7 @@ priv fn chan_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) -> std
                 if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
                     chan_signal_not_empty_slow(chan_addrs<T>(ptr))
                 }
+                std.rt.task_coop_step()
                 return std.Result<(), SendError<T>>.Ok { value: () }
             }
             RingSendRes.Full { item: back } => return chan_send_full<T>(chan_addrs<T>(ptr), rp, move back),
@@ -2604,6 +2611,7 @@ priv fn chan_try_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) ->
                 if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
                     chan_signal_not_empty_slow(chan_addrs<T>(ptr))
                 }
+                std.rt.task_coop_step()
                 return std.Result<(), SendError<T>>.Ok { value: () }
             }
             RingSendRes.Full { item: back } => return std.Result<(), SendError<T>>.Err { error: SendError<T>.Full { item: back } },
@@ -2624,6 +2632,7 @@ priv fn chan_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> T fails { Channel
                 if std.rt.atomic_load_at<u32>(fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
                     chan_signal_room_slow(chan_addrs<T>(ptr))
                 }
+                std.rt.task_coop_step()
                 return value
             }
             .Empty | .InFlight | .Contended =>

@@ -96,6 +96,9 @@ priv struct CancelWaitCore {
     unwind_depth: ScopeCell,
     futex_u32_addr: u64,
     wake_cell: u64,
+    carrier_cell: u64,
+    carrier_hub: u64,
+    carrier_fired: u64,
     _pin: std.Pinned,
 }
 
@@ -188,6 +191,9 @@ priv struct CancelWaitNodeAddrs {
     unwind_depth_a: u64,
     futex_u32_addr: u64,
     wake_cell: u64,
+    carrier_cell: u64,
+    carrier_hub: u64,
+    carrier_fired: u64,
 }
 
 @inline(always)
@@ -201,6 +207,9 @@ priv fn cancel_wait_core_addrs_of(c: CancelWaitCore) -> CancelWaitNodeAddrs {
         unwind_depth_a: cell_addr(c.unwind_depth),
         futex_u32_addr: c.futex_u32_addr,
         wake_cell: c.wake_cell,
+        carrier_cell: c.carrier_cell,
+        carrier_hub: c.carrier_hub,
+        carrier_fired: c.carrier_fired,
     }
 }
 
@@ -921,6 +930,15 @@ priv fn cancel_wait_wake_futex_chain(head: u64) {
             let _ = std.rt.atomic_fetch_add_at<u32>(wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst)
             std.rt.wake_all_u32(wn.futex_u32_addr)
         }
+        if wn.carrier_hub != 0u64 {
+            if wn.carrier_fired != 0u64 {
+                std.rt.atomic_store_at<u32>(wn.carrier_fired, 1u32, std.sync.Ordering.Release)
+            }
+            if wn.carrier_cell != 0u64 {
+                std.rt.atomic_store_at<u64>(wn.carrier_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+            }
+            det_cancel_hub_fire_at(wn.carrier_hub)
+        }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
     }
@@ -938,6 +956,15 @@ priv fn cancel_wait_wake_native_chain(head: u64) {
             std.rt.wake_all_u32(wn.futex_u32_addr)
         }
         if wn.wake_cell != 0u64 { std.rt.poll_cancel_wake(wn.wake_cell) }
+        if wn.carrier_hub != 0u64 {
+            if wn.carrier_fired != 0u64 {
+                std.rt.atomic_store_at<u32>(wn.carrier_fired, 1u32, std.sync.Ordering.Release)
+            }
+            if wn.carrier_cell != 0u64 {
+                std.rt.atomic_store_at<u64>(wn.carrier_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+            }
+            std.rt.fire_native_tree(wn.carrier_hub, 0u64)
+        }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
     }
@@ -967,6 +994,15 @@ priv fn det_cancel_hub_fire_at(hub_a: u64) {
         if wn.wake_cell != 0u64 {
             std.rt.task_tls_write(std.rt.TLS_POLL_CANCEL_WAKE, wn.wake_cell)
             std.rt.pool_block_hint()
+        }
+        if wn.carrier_hub != 0u64 {
+            if wn.carrier_fired != 0u64 {
+                std.rt.atomic_store_at<u32>(wn.carrier_fired, 1u32, std.sync.Ordering.Release)
+            }
+            if wn.carrier_cell != 0u64 {
+                std.rt.atomic_store_at<u64>(wn.carrier_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+            }
+            det_cancel_hub_fire_at(wn.carrier_hub)
         }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
@@ -1100,6 +1136,30 @@ priv fn cancel_wait_node_make(futex_u32_addr: u64, wake_cell: u64) -> CancelWait
             unwind_depth: ScopeCell { cell: 0u64 },
             futex_u32_addr,
             wake_cell,
+            carrier_cell: 0u64,
+            carrier_hub: 0u64,
+            carrier_fired: 0u64,
+            _pin: std.Pinned {},
+        },
+    }
+}
+
+/// Builds a stack-allocated carrier node (`BlockDeadline.tla`) that forwards external cancellation
+/// into `carrier_cell` and `carrier_hub` and records `1` in `carrier_fired` before dropping its pin.
+priv fn cancel_wait_carrier_node(carrier_cell: u64, carrier_hub: u64, carrier_fired: u64) -> CancelWaitNode {
+    CancelWaitNode {
+        inner: CancelWaitCore {
+            next: ScopeCell { cell: 0u64 },
+            prev: ScopeCell { cell: 0u64 },
+            linked_hub: ScopeCell { cell: 0u64 },
+            firing: ScopeCell32 { cell: 0u32 },
+            unwind_prev: ScopeCell { cell: 0u64 },
+            unwind_depth: ScopeCell { cell: 0u64 },
+            futex_u32_addr: 0u64,
+            wake_cell: 0u64,
+            carrier_cell,
+            carrier_hub,
+            carrier_fired,
             _pin: std.Pinned {},
         },
     }

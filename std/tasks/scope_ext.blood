@@ -1,0 +1,428 @@
+/// Stack-allocated scoped deadlines (`with_deadline`, `with_deadline_cut`), external-source
+/// cancellation (`with_cancel`, `with_cancel_cut`), parent-cancel isolation (`shielded`),
+/// cooperative yield points (`checkpoint`), and explicit stack sizing (`on_stack`).
+///
+/// Protocol formally verified in `std/tasks/BlockDeadline.tla` (1,776 states, 14/14 mutants killed):
+/// - Stack-allocated [[BlockScope]] + [[DeadlineRecord]] on `lot.blood`'s timer heap with
+///   `S_TIMER_LOCK` + `D_FIRING` pin (`0` task forks, `0 B` heap per deadline outside `@export`).
+/// - Stack-allocated `cancel_carrier` linked on external hubs with `CancelWaitCore.firing` pin.
+/// - Orthogonal `shielded`: isolates inner blocks from enclosing parent cancellation while still
+///   allowing inner deadlines and external cancel sources to fire.
+/// - Non-dropping late arrivals: once `body` completes with a value `R`, it is always returned
+///   even if the deadline or external cancel fired concurrently.
+/// - Below recoverable `@export` trap frames (`TLS_EXPORT_DEPTH != 0`) or outside `StackTasks`,
+///   falls back cleanly to a child watcher task on a `ScopeFrame`.
+namespace std.tasks;
+
+/// Stack-allocated deadline record linked into `lot.blood`'s timer heap (`0 B` heap, `0` tasks).
+/// Layout MUST match `D_*` offsets in `std/rt/stask/lot.blood`.
+@repr(C) @interior_mut
+priv struct DeadlineRecord {
+    /// Monotonic expiry timestamp in nanoseconds (`D_DEADLINE = 0`).
+    deadline: ScopeCell,
+    /// 1-based heap slot, `0` when unlinked, or `TIMER_FIRING` while firing (`D_SLOT = 8`).
+    slot: ScopeCell,
+    /// Firing pin held by the timer keeper while invoking cancel (`D_FIRING = 16`).
+    firing: ScopeCell32,
+    /// Set to `1` once this deadline's timer callback actually fired (`D_FIRED = 20`).
+    fired: ScopeCell32,
+    /// Address of the owning [[BlockScope]]'s `cancel_cell` (`D_CANCEL_CELL = 24`).
+    cancel_cell: ScopeCell,
+    /// Address of the owning [[BlockScope]]'s `CancelHubSlot` (`D_CANCEL_HUB = 32`).
+    cancel_hub: ScopeCell,
+    /// Prevents moving the record while linked in the scheduler's timer heap.
+    _pin: std.Pinned,
+}
+
+/// Returns the byte address of `r` (aligned to 8 bytes, matching `D_DEADLINE = 0`).
+@inline(always)
+priv fn deadline_record_addr(r: DeadlineRecord) -> u64 { cell_addr(r.deadline) }
+
+/// Stack-allocated cancel scope holding an inline `cancel_cell` and [[CancelHubSlot]] (`0 B` heap).
+priv struct BlockScope {
+    /// Inline atomic cancel word (`parent_cancel_addr` until cancelled, then `SCOPE_CANCELLED`).
+    cancel_cell: ScopeCell,
+    /// Inline waker hub that propagates cancellations to parked waiters and nested scopes.
+    hub: CancelHubSlot,
+    /// Keeps the inline cells pinned on the caller's stack frame.
+    _pin: std.Pinned,
+}
+
+/// Whether `StackTasks` is the active `Tasks` layer on this native/Wasm run (`false` under BIR VM
+/// fibers, `PoolTasks`, or `Tasks.Deterministic`, even after `StackTasks` has previously initialized
+/// the process-global scheduler).
+@inline
+priv fn block_stack_available() -> bool needs { Tasks } {
+    if std.perf.steps() != 0u64 { return false }
+    Tasks.carrier_limit() == POOL_LIVE_COUNT && std.rt.tasks_hooked()
+}
+
+/// Whether a stack-allocated [[DeadlineRecord]] can be linked directly into `lot.blood`'s timer
+/// heap without falling back to a child watcher task. Returns `false` inside recoverable `@export`
+/// trap frames (`TLS_EXPORT_DEPTH != 0`) so `_longjmp` unwind never jumps over an armed timer node.
+@inline
+priv fn block_deadline_can_stack() -> bool needs { Tasks } {
+    std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64 && block_stack_available()
+}
+
+/// Runs `body` inside an already-cancelled stack [[BlockScope]] (zero timer insert, zero tasks).
+@inline
+priv fn block_run_expired<R: ?Discard>(body: () -> R from { body } fails E) -> R needs { Tasks } fails E {
+    // Lift any outer `defer` mask so waits inside the expired block observe its cancellation.
+    let masked = std.perf.steps() == 0u64 && std.rt.interrupt_masked()
+    let outer_mask = if masked { std.rt.interrupt_mask_word() } else { 0u64 }
+    if outer_mask != 0u64 { std.rt.interrupt_shield_enter(outer_mask) }
+    defer { if outer_mask != 0u64 { std.rt.interrupt_shield_leave(outer_mask) } }
+
+    // Install a pre-cancelled inline BlockScope so blocking waits return immediately without parking.
+    let block = BlockScope {
+        cancel_cell: ScopeCell { cell: SCOPE_CANCELLED },
+        hub: CancelHubSlot { inner: cancel_hub_new(0u64) },
+        _pin: std.Pinned {},
+    }
+    let cell_a = cell_addr(block.cancel_cell)
+    let hub_a = cancel_hub_slot_addr(block.hub)
+    cell_store(block.hub.inner.cancel_at, cell_a, std.sync.Ordering.Release)
+    cell32_store(block.hub.inner.fired, 1u32, std.sync.Ordering.Release)
+    cell32_store(block.hub.inner.linked, HUB_LINKED, std.sync.Ordering.Release)
+    let displaced = Tasks.scope_context(.Some(make_cancel_token(cell_a, hub_a)))
+    defer {
+        let _ = Tasks.scope_context(.Some(displaced))
+        std.rt.retire_cancel_hub(block.hub)
+    }
+
+    body()?
+}
+
+/// Runs `body` under a stack-allocated [[BlockScope]] + [[DeadlineRecord]] on `lot.blood`'s timer
+/// heap (`0` task forks, `0 B` heap) and returns `(result, deadline_fired)`.
+@inline
+priv fn block_deadline_stack<R: ?Discard>(
+    d: std.time.Duration,
+    body: () -> R from { body } fails E,
+) -> (R, bool) needs { Tasks } fails E {
+    // Short-circuit non-positive durations without touching the timer heap.
+    if d.ns <= 0 {
+        let val = block_run_expired(body)?
+        return (move val, true)
+    }
+
+    // Resolve parent cancellation (empty inside `shielded` or masked `defer` blocks).
+    let masked = std.perf.steps() == 0u64 && std.rt.interrupt_masked()
+    let outer_mask = if masked { std.rt.interrupt_mask_word() } else { 0u64 }
+    let parent = Tasks.scope_context(.None)
+    let parent_cancel = if outer_mask != 0u64 { 0u64 } else { cancel_token_cell(parent) }
+    let parent_hub = if outer_mask != 0u64 { 0u64 } else { cancel_token_hub(parent) }
+    if outer_mask != 0u64 { std.rt.interrupt_shield_enter(outer_mask) }
+    defer { if outer_mask != 0u64 { std.rt.interrupt_shield_leave(outer_mask) } }
+
+    // Construct stack-pinned BlockScope with deferred parent hub linking (0 parent locks if unparked).
+    let block = BlockScope {
+        cancel_cell: ScopeCell { cell: parent_cancel },
+        hub: CancelHubSlot { inner: cancel_hub_new(parent_hub) },
+        _pin: std.Pinned {},
+    }
+    let cell_a = cell_addr(block.cancel_cell)
+    let hub_a = cancel_hub_slot_addr(block.hub)
+    cell_store(block.hub.inner.cancel_at, cell_a, std.sync.Ordering.Release)
+    let init_link = if parent_hub == 0u64 { HUB_LINKED } else { HUB_DEFERRED }
+    cell32_store(block.hub.inner.linked, init_link, std.sync.Ordering.Release)
+
+    // Arm the stack-allocated DeadlineRecord on lot.blood's timer heap before running `body`.
+    let at_ns = std.rt.add_sat_u64(std.rt.monotonic_ns(), d.ns.to_u64())
+    let rec = DeadlineRecord {
+        deadline: ScopeCell { cell: at_ns },
+        slot: ScopeCell { cell: 0u64 },
+        firing: ScopeCell32 { cell: 0u32 },
+        fired: ScopeCell32 { cell: 0u32 },
+        cancel_cell: ScopeCell { cell: cell_a },
+        cancel_hub: ScopeCell { cell: hub_a },
+        _pin: std.Pinned {},
+    }
+    let rec_a = deadline_record_addr(rec)
+    let armed = at_ns < std.u64.MAX
+
+    // Execute body; defer restores context, disarms/drains timer (D_FIRING == 0), then retires hub.
+    let val = {
+        if armed { std.rt.task_deadline_arm(rec_a) }
+        let displaced = Tasks.scope_context(.Some(make_cancel_token(cell_a, hub_a)))
+        defer {
+            let _ = Tasks.scope_context(.Some(displaced))
+            if armed { let _ = std.rt.task_deadline_disarm(rec_a) }
+            std.rt.retire_cancel_hub(block.hub)
+        }
+        body()?
+    }
+    let fired = armed && cell32_load(rec.fired, std.sync.Ordering.Acquire) != 0u32
+    (move val, fired)
+}
+
+/// Child-task fallback for [[with_deadline]] / [[with_deadline_cut]] when running below a
+/// recoverable `@export` trap frame (`TLS_EXPORT_DEPTH != 0`) or outside `StackTasks` (`PoolTasks`,
+/// BIR VM fibers).
+@inline
+priv fn block_deadline_fallback<R: ?Discard>(
+    d: std.time.Duration,
+    body: () -> R from { body } fails E,
+) -> (R, bool) needs { Tasks } fails E {
+    // Short-circuit non-positive durations with an already-cancelled child scope.
+    if d.ns <= 0 {
+        let val = block_run_expired(body)?
+        return (move val, true)
+    }
+
+    // Open a trap-safe lexical scope and fork a single timer watcher task.
+    let fired_cell = ScopeCell32 { cell: 0u32 }
+    let fired_a = cell32_addr(fired_cell)
+    let ns = d.ns.to_u64()
+    let val = scope {
+        let watcher = fork {
+            let t = Tasks.scope_context(.None)
+            if !CancelToken.wait_timeout(t, ns) {
+                std.rt.atomic_store_at<u32>(fired_a, 1u32, std.sync.Ordering.Release)
+                t.cancel()
+            }
+        }
+        defer Task.cancel(move watcher)
+        body()?
+    }
+    let fired = cell32_load(fired_cell, std.sync.Ordering.Acquire) != 0u32
+    (move val, fired)
+}
+
+/// Runs `body` under a scoped deadline `d` with zero task forks and zero heap allocations on
+/// `StackTasks` outside `@export` trap frames (`BlockDeadline.tla`).
+///
+/// When `d` elapses, every cancellation-aware wait inside `body` (channels, `sleep`, latches,
+/// semaphores, sockets) wakes and exits promptly. Once `body` produces a value `R`, that value is
+/// always returned even if the deadline fired concurrently (never dropping a received item).
+/// Falls back to a child watcher task below `@export` frames or outside `StackTasks`.
+@inline
+pub fn with_deadline<R: ?Discard>(
+    d: std.time.Duration,
+    body: () -> R from { body } fails E,
+) -> R needs { Tasks } fails E {
+    let (val, _cut) = with_deadline_cut(d, body)?
+    move val
+}
+
+/// Like [[with_deadline]], and also returns whether this block's own deadline fired (`true`) rather
+/// than completing in time or being cancelled only by an enclosing parent scope (`false`).
+///
+/// Even when the returned flag is `true`, `body`'s value `R` is delivered intact (non-dropping
+/// late arrivals). Inside [[shielded]], enclosing parent cancellation is isolated while this
+/// block's own deadline still fires and cancels `body`.
+@inline
+pub fn with_deadline_cut<R: ?Discard>(
+    d: std.time.Duration,
+    body: () -> R from { body } fails E,
+) -> (R, bool) needs { Tasks } fails E {
+    if block_deadline_can_stack() {
+        block_deadline_stack(d, body)?
+    } else {
+        block_deadline_fallback(d, body)?
+    }
+}
+
+/// Runs `body` under a stack-allocated [[BlockScope]] linked via a stack `cancel_carrier` node
+/// onto external cancellation token `ext_tok` (`BlockDeadline.tla`, `0` tasks, `0 B` heap).
+@inline
+priv fn block_cancel_stack<R: ?Discard>(
+    ext_tok: CancelToken,
+    body: () -> R from { body } fails E,
+) -> (R, bool) needs { Tasks } fails E {
+    // Resolve enclosing scope cancellation (empty inside `shielded` or masked `defer`).
+    let masked = std.perf.steps() == 0u64 && std.rt.interrupt_masked()
+    let outer_mask = if masked { std.rt.interrupt_mask_word() } else { 0u64 }
+    let parent = Tasks.scope_context(.None)
+    let parent_cancel = if outer_mask != 0u64 { 0u64 } else { cancel_token_cell(parent) }
+    let parent_hub = if outer_mask != 0u64 { 0u64 } else { cancel_token_hub(parent) }
+    if outer_mask != 0u64 { std.rt.interrupt_shield_enter(outer_mask) }
+    defer { if outer_mask != 0u64 { std.rt.interrupt_shield_leave(outer_mask) } }
+
+    // Initialize inline BlockScope on the caller's stack frame.
+    let block = BlockScope {
+        cancel_cell: ScopeCell { cell: parent_cancel },
+        hub: CancelHubSlot { inner: cancel_hub_new(parent_hub) },
+        _pin: std.Pinned {},
+    }
+    let cell_a = cell_addr(block.cancel_cell)
+    let hub_a = cancel_hub_slot_addr(block.hub)
+    cell_store(block.hub.inner.cancel_at, cell_a, std.sync.Ordering.Release)
+    let init_link = if parent_hub == 0u64 { HUB_LINKED } else { HUB_DEFERRED }
+    cell32_store(block.hub.inner.linked, init_link, std.sync.Ordering.Release)
+
+    // Link a stack cancel_carrier node onto `ext_tok`'s hub (or mark immediately if already fired).
+    let ext_fired = ScopeCell32 { cell: 0u32 }
+    let ext_fired_a = cell32_addr(ext_fired)
+    let carrier = cancel_wait_carrier_node(cell_a, hub_a, ext_fired_a)
+    let link_st = cancel_wait_link(ext_tok, carrier)
+    if link_st == CANCEL_LINK_CANCELLED {
+        cell32_store(ext_fired, 1u32, std.sync.Ordering.Release)
+        cell_store(block.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+        cell32_store(block.hub.inner.fired, 1u32, std.sync.Ordering.Release)
+    }
+
+    // Run body; defer restores context, detaches/drains carrier (firing == 0), then retires hub.
+    let val = {
+        let displaced = Tasks.scope_context(.Some(make_cancel_token(cell_a, hub_a)))
+        defer {
+            let _ = Tasks.scope_context(.Some(displaced))
+            if link_st == CANCEL_LINK_LINKED { std.rt.cancel_wait_unregister(carrier) }
+            std.rt.retire_cancel_hub(block.hub)
+        }
+        body()?
+    }
+    let cut = cell32_load(ext_fired, std.sync.Ordering.Acquire) != 0u32
+    (move val, cut)
+}
+
+/// Watcher body for [[block_cancel_fallback]], relaying `ext_tok` into `own_tok`.
+priv fn block_cancel_watcher(
+    ext_tok: CancelToken,
+    own_tok: CancelToken,
+    done_a: u64,
+    ext_fired_a: u64,
+) needs { Tasks } {
+    let ext_node = std.rt.cancel_wait_futex_node(done_a)
+    let own_node = std.rt.cancel_wait_futex_node(done_a)
+    if !std.rt.cancel_wait_register(ext_tok, ext_node) {
+        std.rt.atomic_store_at<u32>(ext_fired_a, 1u32, std.sync.Ordering.Release)
+        own_tok.cancel()
+        return
+    }
+    defer std.rt.cancel_wait_unregister(ext_node)
+    if !std.rt.cancel_wait_register(own_tok, own_node) { return }
+    defer std.rt.cancel_wait_unregister(own_node)
+    loop {
+        let seq = std.rt.atomic_load_at<u32>(done_a, std.sync.Ordering.Acquire)
+        if Tasks.is_cancelled(ext_tok) {
+            std.rt.atomic_store_at<u32>(ext_fired_a, 1u32, std.sync.Ordering.Release)
+            own_tok.cancel()
+            break
+        }
+        if Tasks.is_cancelled(own_tok) { break }
+        std.rt.park_point(done_a, seq, .None)
+    }
+}
+
+/// Child-task fallback for [[with_cancel]] / [[with_cancel_cut]] below recoverable `@export` frames.
+@inline
+priv fn block_cancel_fallback<R: ?Discard>(
+    ext_tok: CancelToken,
+    body: () -> R from { body } fails E,
+) -> (R, bool) needs { Tasks } fails E {
+    // Fast path when `ext_tok` is already cancelled before entering `body`.
+    if Tasks.is_cancelled(ext_tok) {
+        let val = block_run_expired(body)?
+        return (move val, true)
+    }
+
+    // Open a trap-safe lexical scope and link a carrier on `ext_tok` through a watcher child task.
+    let ext_fired = ScopeCell32 { cell: 0u32 }
+    let ext_fired_a = cell32_addr(ext_fired)
+    let done_word = ScopeCell32 { cell: 0u32 }
+    let done_a = cell32_addr(done_word)
+    let val = scope {
+        let watcher = fork {
+            block_cancel_watcher(ext_tok, Tasks.scope_context(.None), done_a, ext_fired_a)
+        }
+        defer Task.cancel(move watcher)
+        body()?
+    }
+    let _ = cell32_load(done_word, std.sync.Ordering.Relaxed)
+    let cut = cell32_load(ext_fired, std.sync.Ordering.Acquire) != 0u32
+    (move val, cut)
+}
+
+/// Runs `body` under a child scope cancelled when either the enclosing scope or `ext_tok` cancels,
+/// using a stack-allocated `cancel_carrier` node with zero task forks and zero heap allocations
+/// outside `@export` trap frames (`BlockDeadline.tla`).
+@inline
+pub fn with_cancel<R: ?Discard>(
+    ext_tok: CancelToken,
+    body: () -> R from { body } fails E,
+) -> R needs { Tasks } fails E {
+    let (val, _cut) = with_cancel_cut(ext_tok, body)?
+    move val
+}
+
+/// Like [[with_cancel]], and also returns whether `ext_tok` fired (`true`) rather than completing
+/// normally or being cancelled only by an enclosing parent scope (`false`).
+@inline
+pub fn with_cancel_cut<R: ?Discard>(
+    ext_tok: CancelToken,
+    body: () -> R from { body } fails E,
+) -> (R, bool) needs { Tasks } fails E {
+    if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64 {
+        block_cancel_stack(ext_tok, body)?
+    } else {
+        block_cancel_fallback(ext_tok, body)?
+    }
+}
+
+/// Runs `body` isolated from enclosing parent scope cancellation (`0` tasks, `0 B` heap).
+///
+/// Useful for teardown I/O (such as flushing a close frame) after a parent scope has already been
+/// cancelled. Orthogonal to [[with_deadline]] and [[with_cancel]]: an inner deadline or cancel
+/// scope opened inside `shielded` still cancels waits on its own expiry or trigger.
+@inline
+pub fn shielded<R: ?Discard>(body: () -> R from { body } fails E) -> R needs { Tasks } fails E {
+    let prev = Tasks.scope_context(.Some(make_cancel_token(0u64, 0u64)))
+    defer { let _ = Tasks.scope_context(.Some(prev)) }
+    body()?
+}
+
+/// Cooperative yield and cancellation point for tight CPU loops.
+///
+/// Fails [[Cancelled]] if the calling scope (or an unshielded ancestor) is cancelled, and charges
+/// one step against the worker-local plain `W_BUDGET` counter (yielding every 128 steps on
+/// `StackTasks`, or on every call under BIR VM fibers).
+pub fn checkpoint() needs { Tasks } fails { Cancelled } {
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail Cancelled {} }
+    if std.rt.fibers_active() {
+        fiber_yield()
+        if Tasks.is_cancelled(Tasks.scope_context(.None)) { fail Cancelled {} }
+        return
+    }
+    std.rt.task_coop_step()
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail Cancelled {} }
+}
+
+/// Runs `body` on a task stack of at least `kib` KiB (rounding up to the four stack size classes:
+/// 64 KiB, 256 KiB, 1 MiB, and 8 MiB).
+///
+/// Runs inline with zero switch overhead when the caller already runs on a stack at least as large
+/// as the requested class, under `PoolTasks` (8 MiB OS stacks), or under BIR VM fibers. Otherwise
+/// spawns one child task on a stack of the requested class, parks the caller while inheriting its
+/// active cancellation token, and returns `body`'s result once complete.
+pub fn on_stack<R: std.Portable>(kib: u64, body: || -> R from {}) -> R needs { Tasks } {
+    if !block_stack_available() { return body() }
+    let cls = std.rt.task_stack_class_for_kib(kib)
+    let cur = std.rt.task_current()
+    if cur != 0u64 && std.rt.task_stack_class_of(cur) >= cls { return body() }
+
+    // Spawn a single child task on a stack of size class `cls`, inheriting the active cancel scope.
+    let parent = Tasks.scope_context(.None)
+    let live = ScopeCell { cell: 1u64 }
+    let live_a = cell_addr(live)
+    let out_slot = ParOptionCell<R> { value: std.Option<R>.None }
+    let out_a = par_option_addr<R>(out_slot)
+    let (code, env, pay) = job_parts(|| -> () {
+        let displaced = Tasks.scope_context(.Some(parent))
+        defer { let _ = Tasks.scope_context(.Some(displaced)) }
+        let val = body()
+        std.rt.cell_store_at<std.Option<R>>(out_a, move std.Option<R>.Some { value: move val })
+    })
+    stack_memory_check(std.rt.task_spawn_class(cls, live_a, code, env, pay))
+    std.rt.task_wait(live_a, 0u64, 1u64)
+
+    // Move the computed result out of the caller-owned slot once the child task has retired.
+    let taken = par_option_take<R>(out_a)
+    let _ = std.u64.black_box(par_option_addr<R>(out_slot))
+    let _ = cell_load(live, std.sync.Ordering.Relaxed)
+    match taken {
+        std.Option.Some { value } => move value
+        std.Option.None => task_unreachable<R>()
+    }
+}

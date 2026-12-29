@@ -42,23 +42,14 @@ priv const S_INJ_LOCK: u64 = 512u64
 priv const S_INJ_HEAD: u64 = 520u64
 priv const S_INJ_TAIL: u64 = 528u64
 priv const S_INJ_LEN: u64 = 536u64
-/// Free stacks. Warm ones still hold the pages their last task touched and are linked through
-/// [[T_NEXT]]. Cold ones hold none, so their addresses are kept in an array beside them.
-/// [[S_WARM_LOW]] is the fewest warm stacks since the last trim: so many went unneeded.
+/// Free stacks across 4 size classes (`S_POOLS`). Each class keeps warm stacks (linked through
+/// [[T_NEXT]]) and cold stacks (an array of record addresses).
 priv const S_STACK_LOCK: u64 = 640u64
-priv const S_WARM_HEAD: u64 = 648u64
-priv const S_WARM_LEN: u64 = 680u64
-priv const S_WARM_LOW: u64 = 688u64
-priv const S_COLD_AT: u64 = 696u64
-priv const S_COLD_LEN: u64 = 704u64
-priv const S_COLD_CAP: u64 = 712u64
-/// When to look at the warm stacks again (`u64.MAX` while there are none), and how many are still to
-/// be trimmed.
-priv const S_TRIM_AT: u64 = 720u64
-priv const S_TRIM_LEFT: u64 = 728u64
 /// Worker threads with no block to run, linked through their `SP_*` nodes.
 priv const S_SPARE_LOCK: u64 = 656u64
 priv const S_SPARE_HEAD: u64 = 664u64
+/// When to look at the warm stacks again (`u64.MAX` while there are none).
+priv const S_TRIM_AT: u64 = 720u64
 /// How many workers may run at once, how many there may be, and the guard's word: a `GUARD_*`.
 priv const S_ROOM: u64 = 768u64
 priv const S_LIMIT: u64 = 776u64
@@ -76,7 +67,38 @@ priv const S_FAULT_SEGV_CHAIN: u64 = 1408u64
 priv const S_FAULT_BUS_CHAIN: u64 = 1416u64
 /// Lazily allocated classified blocking helper pools (`std/rt/stask/block.blood`).
 priv const S_BLOCK: u64 = 1424u64
-priv const S_BYTES: u64 = 1432u64
+/// Per-class free stack pools (`STACK_CLASSES` entries of [[SP_POOL_BYTES]] bytes each, `1432..1687`).
+priv const S_POOLS: u64 = 1432u64
+priv const SP_POOL_BYTES: u64 = 64u64
+priv const SP_WARM_HEAD: u64 = 0u64
+priv const SP_WARM_LEN: u64 = 8u64
+priv const SP_WARM_LOW: u64 = 16u64
+priv const SP_COLD_AT: u64 = 24u64
+priv const SP_COLD_LEN: u64 = 32u64
+priv const SP_COLD_CAP: u64 = 40u64
+priv const SP_TRIM_LEFT: u64 = 48u64
+/// Registry of every mapped stack slab (guarded by [[S_STACK_LOCK]]) and live parked-stack trim state.
+priv const S_SLABS_AT: u64 = 1688u64
+priv const S_SLABS_LEN: u64 = 1696u64
+priv const S_SLABS_CAP: u64 = 1704u64
+priv const S_LIVE_TRIM_AT: u64 = 1712u64
+priv const S_LIVE_NEEDED: u64 = 1720u64
+priv const S_LIVE_TRIMMED: u64 = 1728u64
+priv const S_LIVE_SLAB_IDX: u64 = 1736u64
+priv const S_LIVE_STACK_IDX: u64 = 1744u64
+priv const S_LIVE_SAW_WORK: u64 = 1752u64
+priv const S_BYTES: u64 = 1792u64
+
+/// Layout of one slab descriptor in [[S_SLABS_AT]]: `{ base, count, stride, usable }`.
+priv const SLAB_BASE: u64 = 0u64
+priv const SLAB_COUNT: u64 = 8u64
+priv const SLAB_STRIDE: u64 = 16u64
+priv const SLAB_USABLE: u64 = 24u64
+priv const SLAB_DESC_BYTES: u64 = 32u64
+
+/// Interval between live parked-stack trim sweeps (250 ms) and stacks inspected per keeper slice.
+priv const LIVE_TRIM_NS: u64 = 250_000_000u64
+priv const LIVE_TRIM_SLICE: u64 = 64u64
 
 /// A spare thread's node: the next one, the word it sleeps on, and the block it was given.
 priv const SP_NEXT: u64 = 0u64
@@ -374,7 +396,8 @@ priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
         }
         let timer = if keeper { std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
         let trim = if keeper { std.rt.atomic_load_at<u64>(s + S_TRIM_AT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
-        let due = std.num.min<u64>(timer, trim)
+        let live_trim = if keeper { std.rt.atomic_load_at<u64>(s + S_LIVE_TRIM_AT, std.sync.Ordering.SeqCst) } else { std.u64.MAX }
+        let due = std.num.min<u64>(timer, std.num.min<u64>(trim, live_trim))
         if due == std.u64.MAX {
             std.rt.park_u32_raw(w + W_WAKE, WAKE_NONE)
             continue
@@ -385,7 +408,8 @@ priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
             continue
         }
         if timer > now {
-            stack_trim(s, now)
+            if trim <= now { stack_trim(s, now) }
+            if live_trim <= now { live_stack_trim(s, now) }
             continue
         }
         if idle_leave(s, w) { break false }
@@ -414,8 +438,14 @@ priv fn search_release(s: u64) {
 /// Whether a task waits for a worker, or a deadline or the next trim for one to keep it.
 @overflow(wrap)
 priv fn sched_wants_worker(s: u64) -> bool {
-    (std.rt.atomic_load_at<u64>(s + S_KEEPER, std.sync.Ordering.SeqCst) == 0u64
-        && std.num.min<u64>(std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst), std.rt.atomic_load_at<u64>(s + S_TRIM_AT, std.sync.Ordering.SeqCst)) != std.u64.MAX)
+    let min_due = std.num.min<u64>(
+        std.rt.atomic_load_at<u64>(s + S_TIMER_NEXT, std.sync.Ordering.SeqCst),
+        std.num.min<u64>(
+            std.rt.atomic_load_at<u64>(s + S_TRIM_AT, std.sync.Ordering.SeqCst),
+            std.rt.atomic_load_at<u64>(s + S_LIVE_TRIM_AT, std.sync.Ordering.SeqCst),
+        ),
+    )
+    (std.rt.atomic_load_at<u64>(s + S_KEEPER, std.sync.Ordering.SeqCst) == 0u64 && min_due != std.u64.MAX)
         || sched_has_work(s)
 }
 
@@ -583,6 +613,48 @@ priv fn worker_glance(s: u64, w: u64) -> u64 {
     if queued != 0u64 { queued } else { inject_pop(s) }
 }
 
+/// Ensures `t` is in [[LIVE_RUN]] before a worker resumes its stack, waiting out any concurrent
+/// live-trim `madvise` pass holding [[LIVE_TRIMMING]].
+@inline(always)
+@overflow(wrap)
+priv fn live_resume_enter(t: u64) {
+    if !std.os.linux() { return }
+    let st = std.rt.atomic_load_at<u32>(t + T_LIVE_STATE, std.sync.Ordering.Acquire)
+    if st == LIVE_RUN { return }
+    live_resume_slow(t, st)
+}
+
+@cold
+@overflow(wrap)
+priv fn live_resume_slow(t: u64, st0: u32) {
+    loop (st: u32 = st0) {
+        if st == LIVE_RUN { break }
+        if st == LIVE_TRIMMING {
+            std.rt.park_u32_raw(t + T_LIVE_STATE, LIVE_TRIMMING)
+            continue(std.rt.atomic_load_at<u32>(t + T_LIVE_STATE, std.sync.Ordering.Acquire))
+        }
+        let (cur, won) = std.rt.atomic_cas_at<u32>(
+            t + T_LIVE_STATE, st, LIVE_RUN,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { break }
+        continue(cur)
+    }
+}
+
+/// Schedules a live parked-stack trim pass on the idle keeper when none is pending.
+@cold
+@overflow(wrap)
+priv fn live_trim_notify(s: u64) {
+    std.rt.atomic_store_at<u32>(s + S_LIVE_NEEDED, 1u32, std.sync.Ordering.SeqCst)
+    if std.rt.atomic_load_at<u64>(s + S_LIVE_TRIM_AT, std.sync.Ordering.Acquire) == std.u64.MAX {
+        let next = add_sat_u64(std.rt.monotonic_ns(), LIVE_TRIM_NS)
+        if std.rt.atomic_cas_at<u64>(s + S_LIVE_TRIM_AT, std.u64.MAX, next, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 {
+            sched_retime(s)
+        }
+    }
+}
+
 /// The body of a worker thread: run a task until it leaves its stack, then do what it asked.
 @overflow(wrap)
 priv fn worker_run(first: u64) {
@@ -594,7 +666,9 @@ priv fn worker_run(first: u64) {
         tls_set(TLS_TASK_WORKER, w)
         let t = worker_next(s, w)
         loop {
+            live_resume_enter(t)
             let cur_w = tls_get(TLS_TASK_WORKER)
+            if cur_w != 0u64 { rt_store_u64(cur_w, W_BUDGET, 0u64) }
             let measuring = stask_measuring(s)
             let t0 = if measuring { std.rt.monotonic_ns() } else { 0u64 }
             if measuring {
@@ -620,16 +694,30 @@ priv fn worker_run(first: u64) {
             }
             let act = rt_load_u64(t, T_ACTION)
             if act == TASK_ACT_PARK {
+                if std.os.linux() {
+                    std.rt.atomic_store_at<u32>(t + T_LIVE_STATE, LIVE_PARKED, std.sync.Ordering.Release)
+                    if std.rt.atomic_load_at<u32>(s + S_LIVE_NEEDED, std.sync.Ordering.Relaxed) == 0u32 {
+                        live_trim_notify(s)
+                    }
+                }
                 if lot_park(s, t) {
                     if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_STAT_PARKS, rt_load_u64(own, W_STAT_PARKS) + 1u64, std.sync.Ordering.Relaxed) }
                     break
                 }
+                live_resume_enter(t)
                 continue
             }
             if act != TASK_ACT_YIELD {
                 if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_STAT_DONE, rt_load_u64(own, W_STAT_DONE) + 1u64, std.sync.Ordering.Relaxed) }
                 task_finish(s, own, t)
-            } else if own == 0u64 { sched_ready(s, t) } else { worker_push(own, t) }
+            } else if own == 0u64 || std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.Relaxed) != 0u64 {
+                if measuring { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
+                queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
+                sched_kick(s)
+            } else {
+                if measuring { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
+                worker_push(own, t)
+            }
             break
         }
         let own = tls_get(TLS_TASK_WORKER)
@@ -834,45 +922,98 @@ priv fn worker_thread(w: u64) -> bool {
 
 // ---- Tasks ----
 
-/// A stack for a new task: this worker's own spare, a shared one, or one of a fresh slab. Returns
-/// its record's address, or `0` when the host has no memory for one.
+@inline
 @overflow(wrap)
-priv fn task_stack_take(s: u64) -> u64 {
-    let w = tls_get(TLS_TASK_WORKER)
-    if w != 0u64 {
-        let own = rt_load_u64(w, W_FREE)
-        if own != 0u64 {
-            rt_store_u64(w, W_FREE, rt_load_u64(own, T_NEXT))
-            rt_store_u64(w, W_FREE_LEN, rt_load_u64(w, W_FREE_LEN) - 1u64)
-            return own
+priv fn stack_pool_at(s: u64, cls: u64) -> u64 { s + S_POOLS + cls * SP_POOL_BYTES }
+
+/// Records a newly mapped slab in [[S_SLABS_AT]] while [[S_STACK_LOCK]] is held.
+@overflow(wrap)
+priv fn slab_register_locked(s: u64, base: u64, count: u64, stride: u64, usable: u64) {
+    let len = rt_load_u64(s, S_SLABS_LEN)
+    let cap = rt_load_u64(s, S_SLABS_CAP)
+    if len == cap {
+        let next = if cap == 0u64 { 64u64 } else { cap * 2u64 }
+        let grown = rt_alloc_host(next * SLAB_DESC_BYTES)
+        if grown == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
+        let old = rt_load_u64(s, S_SLABS_AT)
+        if old != 0u64 {
+            rt_memcpy(grown, 0u64, old, 0u64, len * SLAB_DESC_BYTES)
+            rt_free_host(old)
         }
+        rt_store_u64(s, S_SLABS_AT, grown)
+        rt_store_u64(s, S_SLABS_CAP, next)
     }
-    task_spin_lock(s + S_STACK_LOCK)
-    let t = warm_pop_locked(s)
-    let got = if t != 0u64 { t } else { cold_pop_locked(s) }
-    task_spin_unlock(s + S_STACK_LOCK)
-    if got != 0u64 { return got }
-    let base = task_slab_map()
-    if base == 0u64 { return 0u64 }
-    task_spin_lock(s + S_STACK_LOCK)
-    for i in 1u64..TASK_SLAB_STACKS { cold_push_locked(s, base + (i + 1u64) * TASK_STACK_BYTES - TASK_REC_BYTES) }
-    task_spin_unlock(s + S_STACK_LOCK)
-    base + TASK_STACK_BYTES - TASK_REC_BYTES
+    let at = rt_load_u64(s, S_SLABS_AT) + len * SLAB_DESC_BYTES
+    rt_store_u64(at, SLAB_BASE, base)
+    rt_store_u64(at, SLAB_COUNT, count)
+    rt_store_u64(at, SLAB_STRIDE, stride)
+    rt_store_u64(at, SLAB_USABLE, usable)
+    rt_store_u64(s, S_SLABS_LEN, len + 1u64)
 }
 
-/// Gives a finished task's stack back: to `w` while it has room, else to every worker. `w` is `0` on a
-/// thread without a block.
+/// A stack of size class `cls` for a new task: this worker's own spare (default class), a shared
+/// one, or one of a fresh slab. Returns its record's address, or `0` when the host has no memory.
+@overflow(wrap)
+priv fn task_stack_take_class(s: u64, cls: u64) -> u64 {
+    if cls == stack_class_default() {
+        let w = tls_get(TLS_TASK_WORKER)
+        if w != 0u64 {
+            let own = rt_load_u64(w, W_FREE)
+            if own != 0u64 {
+                rt_store_u64(w, W_FREE, rt_load_u64(own, T_NEXT))
+                rt_store_u64(w, W_FREE_LEN, rt_load_u64(w, W_FREE_LEN) - 1u64)
+                return own
+            }
+        }
+    }
+    let pool = stack_pool_at(s, cls)
+    task_spin_lock(s + S_STACK_LOCK)
+    let t = warm_pop_locked(pool)
+    let got = if t != 0u64 { t } else { cold_pop_locked(pool) }
+    task_spin_unlock(s + S_STACK_LOCK)
+    if got != 0u64 {
+        // Cold release (`MADV_DONTNEED` / `MAP_FIXED`) zeroes the entire mapping including `T_CLASS`.
+        rt_store_u64(got, T_CLASS, cls)
+        return got
+    }
+    let base = task_slab_map_class(cls)
+    if base == 0u64 { return 0u64 }
+    let count = stack_class_slab_count(cls)
+    let stride = stack_class_stride(cls)
+    let usable = stack_class_usable(cls)
+    for i in 0u64..count {
+        let rec = base + (i + 1u64) * stride - TASK_REC_BYTES
+        rt_store_u64(rec, T_CLASS, cls)
+        std.rt.atomic_store_at<u32>(rec + T_LIVE_STATE, LIVE_FREE, std.sync.Ordering.Relaxed)
+    }
+    task_spin_lock(s + S_STACK_LOCK)
+    slab_register_locked(s, base, count, stride, usable)
+    for i in 1u64..count { cold_push_locked(pool, base + (i + 1u64) * stride - TASK_REC_BYTES) }
+    task_spin_unlock(s + S_STACK_LOCK)
+    base + stride - TASK_REC_BYTES
+}
+
+/// A default-class stack for a new task.
+@inline
+@overflow(wrap)
+priv fn task_stack_take(s: u64) -> u64 { task_stack_take_class(s, stack_class_default()) }
+
+/// Gives a finished task's stack back: to `w` while it has room (default class), else to its
+/// class pool. `w` is `0` on a thread without a block.
 @overflow(wrap)
 priv fn task_stack_give(s: u64, w: u64, t: u64) {
-    let kept = if w == 0u64 { W_FREE_MAX } else { rt_load_u64(w, W_FREE_LEN) }
-    if kept < W_FREE_MAX {
-        if kept == 0u64 { rt_store_u64(w, W_FREE_TAIL, t) }
-        rt_store_u64(t, T_NEXT, rt_load_u64(w, W_FREE))
-        rt_store_u64(w, W_FREE, t)
-        rt_store_u64(w, W_FREE_LEN, kept + 1u64)
-        return
+    let cls = rt_load_u64(t, T_CLASS)
+    if cls == stack_class_default() && w != 0u64 {
+        let kept = rt_load_u64(w, W_FREE_LEN)
+        if kept < W_FREE_MAX {
+            if kept == 0u64 { rt_store_u64(w, W_FREE_TAIL, t) }
+            rt_store_u64(t, T_NEXT, rt_load_u64(w, W_FREE))
+            rt_store_u64(w, W_FREE, t)
+            rt_store_u64(w, W_FREE_LEN, kept + 1u64)
+            return
+        }
     }
-    stack_share(s, t, t, 1u64)
+    stack_share_class(s, cls, t, t, 1u64)
 }
 
 /// Shares the stacks `w` keeps before it sleeps, so none stays warm behind an idle worker.
@@ -883,17 +1024,18 @@ priv fn worker_share_stacks(s: u64, w: u64) {
     let head = rt_load_u64(w, W_FREE)
     rt_store_u64(w, W_FREE, 0u64)
     rt_store_u64(w, W_FREE_LEN, 0u64)
-    stack_share(s, head, rt_load_u64(w, W_FREE_TAIL), kept)
+    stack_share_class(s, stack_class_default(), head, rt_load_u64(w, W_FREE_TAIL), kept)
 }
 
-/// Adds the `n` stacks linked from `head` to `tail` to the warm ones, and sees to it that some
-/// sleeper looks at them later.
+/// Adds the `n` stacks of class `cls` linked from `head` to `tail` to the warm ones, and sees to
+/// it that some sleeper looks at them later.
 @overflow(wrap)
-priv fn stack_share(s: u64, head: u64, tail: u64, n: u64) {
+priv fn stack_share_class(s: u64, cls: u64, head: u64, tail: u64, n: u64) {
+    let pool = stack_pool_at(s, cls)
     task_spin_lock(s + S_STACK_LOCK)
-    rt_store_u64(tail, T_NEXT, rt_load_u64(s, S_WARM_HEAD))
-    rt_store_u64(s, S_WARM_HEAD, head)
-    rt_store_u64(s, S_WARM_LEN, rt_load_u64(s, S_WARM_LEN) + n)
+    rt_store_u64(tail, T_NEXT, rt_load_u64(pool, SP_WARM_HEAD))
+    rt_store_u64(pool, SP_WARM_HEAD, head)
+    rt_store_u64(pool, SP_WARM_LEN, rt_load_u64(pool, SP_WARM_LEN) + n)
     let first = std.rt.atomic_load_at<u64>(s + S_TRIM_AT, std.sync.Ordering.SeqCst) == std.u64.MAX
     if first { std.rt.atomic_store_at<u64>(s + S_TRIM_AT, add_sat_u64(std.rt.monotonic_ns(), STACK_TRIM_NS), std.sync.Ordering.SeqCst) }
     task_spin_unlock(s + S_STACK_LOCK)
@@ -901,100 +1043,218 @@ priv fn stack_share(s: u64, head: u64, tail: u64, n: u64) {
 }
 
 @overflow(wrap)
-priv fn warm_pop_locked(s: u64) -> u64 {
-    let t = rt_load_u64(s, S_WARM_HEAD)
+priv fn warm_pop_locked(pool: u64) -> u64 {
+    let t = rt_load_u64(pool, SP_WARM_HEAD)
     if t == 0u64 { return 0u64 }
-    let len = rt_load_u64(s, S_WARM_LEN) - 1u64
-    rt_store_u64(s, S_WARM_HEAD, rt_load_u64(t, T_NEXT))
-    rt_store_u64(s, S_WARM_LEN, len)
-    if len < rt_load_u64(s, S_WARM_LOW) { rt_store_u64(s, S_WARM_LOW, len) }
+    let len = rt_load_u64(pool, SP_WARM_LEN) - 1u64
+    rt_store_u64(pool, SP_WARM_HEAD, rt_load_u64(t, T_NEXT))
+    rt_store_u64(pool, SP_WARM_LEN, len)
+    if len < rt_load_u64(pool, SP_WARM_LOW) { rt_store_u64(pool, SP_WARM_LOW, len) }
     t
 }
 
 @overflow(wrap)
-priv fn cold_pop_locked(s: u64) -> u64 {
-    let len = rt_load_u64(s, S_COLD_LEN)
+priv fn cold_pop_locked(pool: u64) -> u64 {
+    let len = rt_load_u64(pool, SP_COLD_LEN)
     if len == 0u64 { return 0u64 }
-    rt_store_u64(s, S_COLD_LEN, len - 1u64)
-    rt_load_u64(rt_load_u64(s, S_COLD_AT), (len - 1u64) * 8u64)
+    rt_store_u64(pool, SP_COLD_LEN, len - 1u64)
+    rt_load_u64(rt_load_u64(pool, SP_COLD_AT), (len - 1u64) * 8u64)
 }
 
 @overflow(wrap)
-priv fn cold_push_locked(s: u64, t: u64) {
-    let len = rt_load_u64(s, S_COLD_LEN)
-    let cap = rt_load_u64(s, S_COLD_CAP)
+priv fn cold_push_locked(pool: u64, t: u64) {
+    let len = rt_load_u64(pool, SP_COLD_LEN)
+    let cap = rt_load_u64(pool, SP_COLD_CAP)
     if len == cap {
         let next = if cap == 0u64 { 512u64 } else { cap * 2u64 }
         let grown = rt_alloc_host(next * 8u64)
         if grown == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
-        let old = rt_load_u64(s, S_COLD_AT)
+        let old = rt_load_u64(pool, SP_COLD_AT)
         if old != 0u64 {
             rt_memcpy(grown, 0u64, old, 0u64, len * 8u64)
             rt_free_host(old)
         }
-        rt_store_u64(s, S_COLD_AT, grown)
-        rt_store_u64(s, S_COLD_CAP, next)
+        rt_store_u64(pool, SP_COLD_AT, grown)
+        rt_store_u64(pool, SP_COLD_CAP, next)
     }
-    rt_store_u64(rt_load_u64(s, S_COLD_AT), len * 8u64, t)
-    rt_store_u64(s, S_COLD_LEN, len + 1u64)
+    rt_store_u64(rt_load_u64(pool, SP_COLD_AT), len * 8u64, t)
+    rt_store_u64(pool, SP_COLD_LEN, len + 1u64)
 }
 
-/// One slice of trimming, for the sleeper that keeps the deadlines. Every [[STACK_TRIM_NS]] it marks
-/// the warm stacks that went unneeded since the last time and takes their pages, a few at a time. It
-/// stops asking for a turn once none is warm, so an idle program sleeps.
+/// One slice of finished-stack trimming across all four size classes, for the idle keeper.
 @overflow(wrap)
 priv fn stack_trim(s: u64, now: u64) {
     task_spin_lock(s + S_STACK_LOCK)
-    if rt_load_u64(s, S_TRIM_LEFT) == 0u64 {
-        let len = rt_load_u64(s, S_WARM_LEN)
-        let low = rt_load_u64(s, S_WARM_LOW)
-        rt_store_u64(s, S_WARM_LOW, len - low)
-        rt_store_u64(s, S_TRIM_LEFT, low)
-        // Until the slices are done the deadline stays in the past, which asks for the next one.
-        if low == 0u64 { std.rt.atomic_store_at<u64>(s + S_TRIM_AT, if len == 0u64 { std.u64.MAX } else { now + STACK_TRIM_NS }, std.sync.Ordering.SeqCst) }
+    let any_left = false
+    for cls in 0u64..STACK_CLASSES {
+        if rt_load_u64(stack_pool_at(s, cls), SP_TRIM_LEFT) != 0u64 { any_left = true }
+    }
+    if !any_left {
+        for cls in 0u64..STACK_CLASSES {
+            let pool = stack_pool_at(s, cls)
+            let len = rt_load_u64(pool, SP_WARM_LEN)
+            let low = rt_load_u64(pool, SP_WARM_LOW)
+            rt_store_u64(pool, SP_WARM_LOW, len - low)
+            rt_store_u64(pool, SP_TRIM_LEFT, low)
+            if low != 0u64 { any_left = true }
+        }
     }
     let (first, n): (u64, u64) = (0u64, 0u64)
-    while n < STACK_TRIM_SLICE && rt_load_u64(s, S_TRIM_LEFT) != 0u64 {
-        let t = rt_load_u64(s, S_WARM_HEAD)
-        if t == 0u64 {
-            rt_store_u64(s, S_TRIM_LEFT, 0u64)
-            break
+    for cls in 0u64..STACK_CLASSES {
+        let pool = stack_pool_at(s, cls)
+        while n < STACK_TRIM_SLICE && rt_load_u64(pool, SP_TRIM_LEFT) != 0u64 {
+            let t = rt_load_u64(pool, SP_WARM_HEAD)
+            if t == 0u64 {
+                rt_store_u64(pool, SP_TRIM_LEFT, 0u64)
+                break
+            }
+            rt_store_u64(pool, SP_WARM_HEAD, rt_load_u64(t, T_NEXT))
+            rt_store_u64(pool, SP_WARM_LEN, rt_load_u64(pool, SP_WARM_LEN) - 1u64)
+            rt_store_u64(pool, SP_TRIM_LEFT, rt_load_u64(pool, SP_TRIM_LEFT) - 1u64)
+            rt_store_u64(t, T_NEXT, first)
+            first = t
+            n = n + 1u64
         }
-        rt_store_u64(s, S_WARM_HEAD, rt_load_u64(t, T_NEXT))
-        rt_store_u64(s, S_WARM_LEN, rt_load_u64(s, S_WARM_LEN) - 1u64)
-        rt_store_u64(s, S_TRIM_LEFT, rt_load_u64(s, S_TRIM_LEFT) - 1u64)
-        rt_store_u64(t, T_NEXT, first)
-        first = t
-        n = n + 1u64
     }
-    if n != 0u64 && rt_load_u64(s, S_TRIM_LEFT) == 0u64 { std.rt.atomic_store_at<u64>(s + S_TRIM_AT, now + STACK_TRIM_NS, std.sync.Ordering.SeqCst) }
+    let more_left = false
+    let any_warm = false
+    for cls in 0u64..STACK_CLASSES {
+        let pool = stack_pool_at(s, cls)
+        if rt_load_u64(pool, SP_TRIM_LEFT) != 0u64 { more_left = true }
+        if rt_load_u64(pool, SP_WARM_LEN) != 0u64 { any_warm = true }
+    }
+    if !more_left {
+        let next_at = if any_warm { now + STACK_TRIM_NS } else { std.u64.MAX }
+        std.rt.atomic_store_at<u64>(s + S_TRIM_AT, next_at, std.sync.Ordering.SeqCst)
+    }
     task_spin_unlock(s + S_STACK_LOCK)
     while first != 0u64 {
         let t = first
         first = rt_load_u64(t, T_NEXT)
+        let pool = stack_pool_at(s, rt_load_u64(t, T_CLASS))
         // A stack whose pages the system would not take stays usable, and cold is only a hint then.
         task_stack_release(t)
         task_spin_lock(s + S_STACK_LOCK)
-        cold_push_locked(s, t)
+        cold_push_locked(pool, t)
         task_spin_unlock(s + S_STACK_LOCK)
     }
 }
 
-/// How many free stacks still hold pages, for tests.
+/// Drops pages strictly below the parked task `t`'s saved `SP` on Linux (`MADV_DONTNEED`), leaving
+/// at least 128 bytes for the SysV red zone and aligning down to the host OS page boundary.
+/// Caller holds the exclusive [[LIVE_TRIMMING]] pin on `t`.
+@overflow(wrap)
+priv fn live_trim_one(t: u64, low: u64, usable: u64) -> bool {
+    if !std.os.linux() { return false }
+    let ps = rt_page_bytes()
+    if ps == 0u64 || (ps & (ps - 1u64)) != 0u64 || (low & (ps - 1u64)) != 0u64 { return false }
+    let sp = rt_load_u64(t, TASK_CTX_SP)
+    if sp <= low + 128u64 || sp > t { return false }
+    let cut = (sp - 128u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (ps - 1u64))
+    if cut <= low || cut > low + usable { return false }
+    provide { std.rt.RtSys } {
+        std.rt.RtSys.madvise(low, cut - low, MADV_DONTNEED_LINUX) == 0
+    }
+}
+
+/// One slice of live parked-stack page trimming on the existing idle keeper. Tasks parked across
+/// two sweeps (`LIVE_PARKED -> LIVE_IDLE -> LIVE_TRIMMING -> LIVE_TRIMMED`) release dirty pages
+/// below their current `SP` on Linux. Stops scheduling once all parked tasks are trimmed so an
+/// idle process sleeps with zero wake-ups.
+@overflow(wrap)
+priv fn live_stack_trim(s: u64, now: u64) {
+    if !std.os.linux() {
+        std.rt.atomic_store_at<u64>(s + S_LIVE_TRIM_AT, std.u64.MAX, std.sync.Ordering.SeqCst)
+        return
+    }
+    let si = rt_load_u64(s, S_LIVE_SLAB_IDX)
+    let ki = rt_load_u64(s, S_LIVE_STACK_IDX)
+    if si == 0u64 && ki == 0u64 {
+        rt_store_u64(s, S_LIVE_SAW_WORK, 0u64)
+        std.rt.atomic_store_at<u32>(s + S_LIVE_NEEDED, 0u32, std.sync.Ordering.SeqCst)
+    }
+    let budget: u64 = LIVE_TRIM_SLICE
+    let saw = rt_load_u64(s, S_LIVE_SAW_WORK)
+    loop {
+        if budget == 0u64 { break }
+        task_spin_lock(s + S_STACK_LOCK)
+        let n_slabs = rt_load_u64(s, S_SLABS_LEN)
+        let (base, count, stride, usable): (u64, u64, u64, u64) = if si < n_slabs {
+            let desc = rt_load_u64(s, S_SLABS_AT) + si * SLAB_DESC_BYTES
+            (rt_load_u64(desc, SLAB_BASE), rt_load_u64(desc, SLAB_COUNT), rt_load_u64(desc, SLAB_STRIDE), rt_load_u64(desc, SLAB_USABLE))
+        } else { (0u64, 0u64, 0u64, 0u64) }
+        task_spin_unlock(s + S_STACK_LOCK)
+        if si >= n_slabs {
+            rt_store_u64(s, S_LIVE_SLAB_IDX, 0u64)
+            rt_store_u64(s, S_LIVE_STACK_IDX, 0u64)
+            rt_store_u64(s, S_LIVE_SAW_WORK, 0u64)
+            if saw != 0u64 || std.rt.atomic_load_at<u32>(s + S_LIVE_NEEDED, std.sync.Ordering.SeqCst) != 0u32 {
+                std.rt.atomic_store_at<u64>(s + S_LIVE_TRIM_AT, add_sat_u64(now, LIVE_TRIM_NS), std.sync.Ordering.SeqCst)
+            } else {
+                std.rt.atomic_store_at<u64>(s + S_LIVE_TRIM_AT, std.u64.MAX, std.sync.Ordering.SeqCst)
+                std.sync.fence(std.sync.Ordering.SeqCst)
+                if std.rt.atomic_load_at<u32>(s + S_LIVE_NEEDED, std.sync.Ordering.SeqCst) != 0u32 {
+                    let _ = std.rt.atomic_cas_at<u64>(s + S_LIVE_TRIM_AT, std.u64.MAX, add_sat_u64(now, LIVE_TRIM_NS), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                }
+            }
+            return
+        }
+        while ki < count && budget != 0u64 {
+            let t = base + (ki + 1u64) * stride - TASK_REC_BYTES
+            let st = std.rt.atomic_load_at<u32>(t + T_LIVE_STATE, std.sync.Ordering.Acquire)
+            if st == LIVE_PARKED {
+                let _ = std.rt.atomic_cas_at<u32>(t + T_LIVE_STATE, LIVE_PARKED, LIVE_IDLE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                saw = 1u64
+            } else if st == LIVE_IDLE {
+                if std.rt.atomic_cas_at<u32>(t + T_LIVE_STATE, LIVE_IDLE, LIVE_TRIMMING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1 {
+                    let low = t + TASK_REC_BYTES - usable
+                    if live_trim_one(t, low, usable) {
+                        let _ = std.rt.atomic_fetch_add_at<u64>(s + S_LIVE_TRIMMED, 1u64, std.sync.Ordering.Relaxed)
+                    }
+                    std.rt.atomic_store_at<u32>(t + T_LIVE_STATE, LIVE_TRIMMED, std.sync.Ordering.SeqCst)
+                    std.rt.wake_all_u32_raw(t + T_LIVE_STATE)
+                }
+            }
+            ki = ki + 1u64
+            budget = budget - 1u64
+        }
+        if ki >= count {
+            si = si + 1u64
+            ki = 0u64
+        }
+    }
+    rt_store_u64(s, S_LIVE_SLAB_IDX, si)
+    rt_store_u64(s, S_LIVE_STACK_IDX, ki)
+    rt_store_u64(s, S_LIVE_SAW_WORK, saw)
+}
+
+/// How many free stacks still hold pages across all four size classes, for tests.
 pub fn task_stacks_warm() -> u64 {
     let s = task_sched()
     task_spin_lock(s + S_STACK_LOCK)
-    let n = rt_load_u64(s, S_WARM_LEN)
+    let n = 0u64
+    for cls in 0u64..STACK_CLASSES { n = n + rt_load_u64(stack_pool_at(s, cls), SP_WARM_LEN) }
     task_spin_unlock(s + S_STACK_LOCK)
     n
+}
+
+/// How many live parked stacks have had pages below `SP` trimmed by the idle keeper, for tests.
+pub fn task_live_trimmed() -> u64 {
+    if !tasks_hooked() { return 0u64 }
+    std.rt.atomic_load_at<u64>(task_sched() + S_LIVE_TRIMMED, std.sync.Ordering.Acquire)
 }
 
 /// Runs `code` over the `pay`-byte packet at `env` as a new task counted on `live`, which the caller
 /// has already raised. `false` when there is no memory for a stack.
 @overflow(wrap)
 pub fn task_spawn(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    task_spawn_class(stack_class_default(), live, code, env, pay)
+}
+
+/// [[task_spawn]] on a stack of explicit size class `cls` (`0`=64 KiB, `1`=256 KiB, `2`=1 MiB, `3`=8 MiB).
+pub fn task_spawn_class(cls: u64, live: u64, code: u64, env: u64, pay: u64) -> bool {
     let steps = task_steps_set(std.u64.MAX)
-    let ok = task_spawn_unlimited(live, code, env, pay)
+    let ok = task_spawn_unlimited(cls, live, code, env, pay)
     let _ = task_steps_set(steps)
     ok
 }
@@ -1014,14 +1274,15 @@ priv fn task_record_init(t: u64) {
     rt_store_u64(t, T_LINKED, 0u64)
     rt_store_u64(t, T_PARKED_AT, 0u64)
     rt_store_u64(t, T_ENQUEUED_NS, 0u64)
+    std.rt.atomic_store_at<u32>(t + T_LIVE_STATE, LIVE_RUN, std.sync.Ordering.Release)
     if std.os.target_os() == 3u8 { rt_store_u64(stack_foot(t), 0u64, STACK_FOOT) }
 }
 
-/// [[task_spawn]] without a step limit, which could otherwise end it while it holds a lock.
+/// [[task_spawn_class]] without a step limit, which could otherwise end it while it holds a lock.
 @overflow(wrap)
-priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
+priv fn task_spawn_unlimited(cls: u64, live: u64, code: u64, env: u64, pay: u64) -> bool {
     let s = task_sched()
-    let t = task_stack_take(s)
+    let t = task_stack_take_class(s, cls)
     if t == 0u64 { return false }
     task_record_init(t)
     rt_store_u64(t, T_LIVE, live)
@@ -1075,6 +1336,7 @@ priv fn task_finish(s: u64, w: u64, t: u64) {
     // A boxed task's first captured word is its outcome box; any other word wakes nobody.
     let cell = if pay < 8u64 || live == 0u64 { 0u64 } else { pool_freeze_word_at(env) }
     if pay > JOB_INLINE { rt_free_host(env) }
+    std.rt.atomic_store_at<u32>(t + T_LIVE_STATE, LIVE_FREE, std.sync.Ordering.Release)
     task_stack_give(s, w, t)
     // The host opened this one, so no scope counts it.
     if live == 0u64 { return }
@@ -1161,6 +1423,10 @@ pub fn task_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     if op == TASK_OP_POLL { return poll_word(s, a0, a1, a2 != 0u64) }
     if op == TASK_OP_BLOCK { return block_hook(s, a0, a1, a2) }
     if op == TASK_OP_PARK {
+        if a0 == 0u64 {
+            task_yield()
+            return 1u64
+        }
         if task_pinned() {
             // JavaScript is below the wait, and it holds the page until this export returns.
             if std.os.target_os() == 3u8 { rt_trap(TRAP_DEADLOCK | TRAP_FLAG_FATAL, 0u64) }
@@ -1243,6 +1509,7 @@ priv fn task_sched_make() -> u64 {
     rt_store_u64(s, S_TRIM_AT, std.u64.MAX)
     rt_store_u64(s, S_STALL_MS, STASK_DEFAULT_STALL_MS)
     rt_store_u64(s, S_COARSE_MS, std.rt.monotonic_ns() / 1_000_000u64)
+    rt_store_u64(s, S_LIVE_TRIM_AT, std.u64.MAX)
     // Worker threads allocate, so settle how a foreign free reaches its owner first.
     rt_latch_slow_free()
     stask_install_sigquit()

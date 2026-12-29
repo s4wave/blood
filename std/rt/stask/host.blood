@@ -26,7 +26,7 @@ priv const STACK_FOOT: u64 = 0xB100_D57A_CC00_F007u64
 
 @inline
 @overflow(wrap)
-priv fn stack_foot(t: u64) -> u64 { t + TASK_REC_BYTES - TASK_STACK_BYTES }
+priv fn stack_foot(t: u64) -> u64 { t + TASK_REC_BYTES - stack_class_usable(rt_load_u64(t, T_CLASS)) }
 
 @overflow(wrap)
 priv fn stack_foot_check(t: u64) {
@@ -141,5 +141,6 @@ priv fn host_sched_make() -> u64 {
     rt_store_u64(s, S_LOT, s + S_BYTES)
     rt_store_u64(s, S_TIMER_NEXT, std.u64.MAX)
     rt_store_u64(s, S_TRIM_AT, std.u64.MAX)
+    rt_store_u64(s, S_LIVE_TRIM_AT, std.u64.MAX)
     s
 }

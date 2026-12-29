@@ -15,9 +15,11 @@ test "a stackful task's thread-local list names every hot-lease word" {
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 15u64) * 8u64 <= TASK_CTX_BYTES
     assert TASK_CTX_BYTES <= T_NEXT && T_PACKET + JOB_INLINE <= TASK_REC_BYTES
     assert T_PACKET + JOB_INLINE <= T_PARKED_AT && T_PARKED_AT + 8u64 <= T_ENQUEUED_NS
-    assert T_ENQUEUED_NS + 8u64 <= TASK_REC_BYTES
+    assert T_ENQUEUED_NS + 8u64 <= T_CLASS && T_CLASS + 8u64 <= T_LIVE_STATE && T_LIVE_STATE + 4u64 <= TASK_REC_BYTES
+    assert W_FREE_TAIL + 8u64 <= W_BUDGET && W_BUDGET + 8u64 <= W_WAKE
     assert W_LOOKED + 8u64 <= W_STAT_TURNS && W_STALL_LOGGED + 8u64 <= W_BYTES
-    assert S_COARSE_MS >= 832u64 && S_HIST_DELAY + S_HIST_BUCKETS * 8u64 <= S_BYTES
+    assert S_COARSE_MS >= 832u64 && S_HIST_DELAY + S_HIST_BUCKETS * 8u64 <= S_FAULT_SEGV_CHAIN
+    assert S_FAULT_BUS_CHAIN + 8u64 <= S_BLOCK && S_BLOCK + 8u64 <= S_POOLS && S_LIVE_SAW_WORK + 8u64 <= S_BYTES
 }
 
 /// Checks one bucket's links against `order`, the parked tasks from first to last on every address.
@@ -330,4 +332,39 @@ test "a stackful task hitting its 64 KiB guard page prints a stack overflow diag
     let sigbus: i32 = if std.os.target() is .MacOs { 10i32 } else { 7i32 }
     assert sig == 11i32 || sig == sigbus
     assert stderr.contains("blood: stack overflow in task (hit 64 KiB guard page)")
+}
+
+test "reusing a cold-released stack restores T_CLASS and returns it to its own class pool" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    if !task_sched_ready() { return }
+    let s = task_sched()
+    let classes: [u64; 3] = [STACK_CLASS_256K, STACK_CLASS_1M, STACK_CLASS_8M]
+    for cls in classes {
+        let t = task_stack_take_class(s, cls)
+        assert t != 0u64
+        assert task_stack_class_of(t) == cls
+        // Simulate cold trimming: release pages (which zeroes the record including T_CLASS) and push cold.
+        task_stack_release(t)
+        if std.os.linux() { assert rt_load_u64(t, T_CLASS) == 0u64 }
+        let pool = stack_pool_at(s, cls)
+        task_spin_lock(s + S_STACK_LOCK)
+        cold_push_locked(pool, t)
+        task_spin_unlock(s + S_STACK_LOCK)
+        // Reacquire from the class pool and verify T_CLASS is restored to `cls`.
+        let reused = task_stack_take_class(s, cls)
+        assert reused != 0u64
+        assert task_stack_class_of(reused) == cls
+        // Returning with `w == 0` must push into `pool[cls]`, never misrouting into `pool[0]` (64 KiB).
+        task_spin_lock(s + S_STACK_LOCK)
+        let warm0_before = rt_load_u64(stack_pool_at(s, STACK_CLASS_64K), SP_WARM_LEN)
+        let warmc_before = rt_load_u64(pool, SP_WARM_LEN)
+        task_spin_unlock(s + S_STACK_LOCK)
+        task_stack_give(s, 0u64, reused)
+        task_spin_lock(s + S_STACK_LOCK)
+        let warm0_after = rt_load_u64(stack_pool_at(s, STACK_CLASS_64K), SP_WARM_LEN)
+        let warmc_after = rt_load_u64(pool, SP_WARM_LEN)
+        task_spin_unlock(s + S_STACK_LOCK)
+        assert warm0_after == warm0_before
+        assert warmc_after == warmc_before + 1u64
+    }
 }
