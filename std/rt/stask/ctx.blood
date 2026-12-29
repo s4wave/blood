@@ -77,7 +77,11 @@ priv const T_LOT_UP: u64 = 448u64
 priv const T_LOT_DOWN: u64 = 456u64
 /// A packet of at most [[JOB_INLINE]] bytes, copied here.
 priv const T_PACKET: u64 = 464u64
-priv const TASK_REC_BYTES: u64 = 512u64
+/// Coarse monotonic ms timestamp stamped when the task parks in [[lot_park]].
+priv const T_PARKED_AT: u64 = 504u64
+/// Monotonic ns timestamp stamped when the task is woken or enqueued while `S_MEASURE != 0`.
+priv const T_ENQUEUED_NS: u64 = 512u64
+priv const TASK_REC_BYTES: u64 = 576u64
 
 priv const TASK_ACT_YIELD: u64 = 0u64
 priv const TASK_ACT_PARK: u64 = 1u64

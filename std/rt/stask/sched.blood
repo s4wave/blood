@@ -69,7 +69,8 @@ priv const S_POLL: u64 = 792u64
 priv const S_POLL_FD: u64 = 800u64
 priv const S_POLL_TABLE: u64 = 808u64
 priv const S_POLL_DATA: u64 = 816u64
-priv const S_BYTES: u64 = 832u64
+/// End of core scheduler fields; stats/histograms (`S_COARSE_MS..`) occupy `832..1407` (`stats.blood`).
+priv const S_BYTES: u64 = 1408u64
 
 /// A spare thread's node: the next one, the word it sleeps on, and the block it was given.
 priv const SP_NEXT: u64 = 0u64
@@ -183,10 +184,13 @@ priv fn inject_pop(s: u64) -> u64 { queue_pop(s + S_INJ_LOCK, s + S_INJ_HEAD, s 
 @overflow(wrap)
 priv fn sched_ready(s: u64, t: u64) {
     if std.os.target_os() == 3u8 { host_ready(s, t); return }
+    if stask_measuring(s) { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
     let w = tls_get(TLS_TASK_WORKER)
     if w == 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(s + S_STAT_WAKES, 1u64, std.sync.Ordering.Relaxed)
         queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
     } else {
+        std.rt.atomic_store_at<u64>(w + W_STAT_WAKES, rt_load_u64(w, W_STAT_WAKES) + 1u64, std.sync.Ordering.Relaxed)
         let before = std.rt.atomic_swap_at<u64>(w + W_NEXT, t, std.sync.Ordering.SeqCst)
         if before == 0u64 {
             // This worker takes `t` when its task leaves, and a watcher takes it if that is slow.
@@ -423,6 +427,7 @@ priv fn worker_steal(w: u64, v: u64) -> u64 {
         if more == 0u64 { break }
         worker_push(w, more)
     }
+    std.rt.atomic_store_at<u64>(w + W_STAT_STEALS, rt_load_u64(w, W_STAT_STEALS) + 1u64, std.sync.Ordering.Relaxed)
     first
 }
 
@@ -582,15 +587,42 @@ priv fn worker_run(first: u64) {
         tls_set(TLS_TASK_WORKER, w)
         let t = worker_next(s, w)
         loop {
-            provide { TaskSwitchSys } { TaskSwitchSys.resume(t) }
-            let act = rt_load_u64(t, T_ACTION)
-            if act == TASK_ACT_PARK {
-                if lot_park(s, t) { break }
-                continue
+            let cur_w = tls_get(TLS_TASK_WORKER)
+            let measuring = stask_measuring(s)
+            let t0 = if measuring { std.rt.monotonic_ns() } else { 0u64 }
+            if measuring {
+                let enq = rt_load_u64(t, T_ENQUEUED_NS)
+                if enq != 0u64 {
+                    rt_store_u64(t, T_ENQUEUED_NS, 0u64)
+                    if t0 >= enq { stask_record_delay(s, t0 - enq) }
+                }
             }
+            if cur_w != 0u64 {
+                let coarse = std.rt.atomic_load_at<u64>(s + S_COARSE_MS, std.sync.Ordering.Relaxed)
+                std.rt.atomic_store_at<u64>(cur_w + W_RUN_SINCE, coarse, std.sync.Ordering.Relaxed)
+                std.rt.atomic_store_at<u64>(cur_w + W_CUR_TASK, t, std.sync.Ordering.Release)
+                std.rt.atomic_store_at<u64>(cur_w + W_STAT_TURNS, rt_load_u64(cur_w, W_STAT_TURNS) + 1u64, std.sync.Ordering.Relaxed)
+            }
+            provide { TaskSwitchSys } { TaskSwitchSys.resume(t) }
             // The task may have given this thread's block away, so ask again whose it is.
             let own = tls_get(TLS_TASK_WORKER)
-            if act != TASK_ACT_YIELD { task_finish(s, own, t) } else if own == 0u64 { sched_ready(s, t) } else { worker_push(own, t) }
+            if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_CUR_TASK, 0u64, std.sync.Ordering.Release) }
+            if measuring {
+                let t1 = std.rt.monotonic_ns()
+                if t1 >= t0 { stask_record_turn(s, t1 - t0) }
+            }
+            let act = rt_load_u64(t, T_ACTION)
+            if act == TASK_ACT_PARK {
+                if lot_park(s, t) {
+                    if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_STAT_PARKS, rt_load_u64(own, W_STAT_PARKS) + 1u64, std.sync.Ordering.Relaxed) }
+                    break
+                }
+                continue
+            }
+            if act != TASK_ACT_YIELD {
+                if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_STAT_DONE, rt_load_u64(own, W_STAT_DONE) + 1u64, std.sync.Ordering.Relaxed) }
+                task_finish(s, own, t)
+            } else if own == 0u64 { sched_ready(s, t) } else { worker_push(own, t) }
             break
         }
         let own = tls_get(TLS_TASK_WORKER)
@@ -606,6 +638,7 @@ priv fn worker_run(first: u64) {
 priv fn worker_hand_off(s: u64) {
     let w = tls_get(TLS_TASK_WORKER)
     if w == 0u64 { return }
+    std.rt.atomic_store_at<u64>(w + W_CUR_TASK, 0u64, std.sync.Ordering.Release)
     tls_set(TLS_TASK_WORKER, 0u64)
     task_spin_lock(s + S_SPARE_LOCK)
     let n = rt_load_u64(s, S_SPARE_HEAD)
@@ -696,6 +729,7 @@ priv fn guard_needed(s: u64) -> bool {
 @overflow(wrap)
 priv fn guard_look(s: u64) {
     let moved = guard_count_moved(s)
+    stask_guard_tick(s, std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst))
     let running = sched_running(s)
     let held = if running > moved { running - moved } else { 0u64 }
     let width = rt_load_u64(s, S_WIDTH)
@@ -710,6 +744,8 @@ priv fn guard_look(s: u64) {
 /// How many workers took a task or slept since the last call.
 @overflow(wrap)
 priv fn guard_count_moved(s: u64) -> u64 {
+    let now_ms = std.rt.monotonic_ns() / 1_000_000u64
+    std.rt.atomic_store_at<u64>(s + S_COARSE_MS, now_ms, std.sync.Ordering.Relaxed)
     let base = rt_load_u64(s, S_WORKERS)
     let moved = 0u64
     for i in 0u64..std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst) {
@@ -717,7 +753,12 @@ priv fn guard_count_moved(s: u64) -> u64 {
         let tick = std.rt.atomic_load_at<u64>(w + W_TICK, std.sync.Ordering.Relaxed)
         if tick != rt_load_u64(w, W_LOOKED) {
             rt_store_u64(w, W_LOOKED, tick)
+            rt_store_u64(w, W_LOOKED_AT, now_ms)
             moved = moved + 1u64
+        } else if rt_load_u64(w, W_LOOKED_AT) == 0u64
+            || std.rt.atomic_load_at<u64>(w + W_CUR_TASK, std.sync.Ordering.Acquire) == 0u64
+        {
+            rt_store_u64(w, W_LOOKED_AT, now_ms)
         }
     }
     moved
@@ -963,6 +1004,8 @@ priv fn task_record_init(t: u64) {
     rt_store_u64(t, T_PAY, 0u64)
     rt_store_u64(t, T_TIMER, 0u64)
     rt_store_u64(t, T_LINKED, 0u64)
+    rt_store_u64(t, T_PARKED_AT, 0u64)
+    rt_store_u64(t, T_ENQUEUED_NS, 0u64)
     if std.os.target_os() == 3u8 { rt_store_u64(stack_foot(t), 0u64, STACK_FOOT) }
 }
 
@@ -974,7 +1017,7 @@ priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
     if t == 0u64 { return false }
     task_record_init(t)
     rt_store_u64(t, T_LIVE, live)
-    rt_store_u64(t, T_CODE, code)
+    std.rt.atomic_store_at<u64>(t + T_CODE, code, std.sync.Ordering.Relaxed)
     rt_store_u64(t, T_PAY, pay)
     let at = if pay <= JOB_INLINE { t + T_PACKET } else { rt_alloc_host(pay) }
     if at == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY | TRAP_FLAG_FATAL, 0u64) }
@@ -982,7 +1025,15 @@ priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
     rt_store_u64(t, T_ENV, at)
     let w = tls_get(TLS_TASK_WORKER)
     // A new task queues behind the one its parent may be about to wake.
-    if w == 0u64 { sched_ready(s, t) } else { worker_push(w, t); sched_kick(s) }
+    if w == 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(s + S_STAT_SPAWNS, 1u64, std.sync.Ordering.Relaxed)
+        sched_ready(s, t)
+    } else {
+        if stask_measuring(s) { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
+        std.rt.atomic_store_at<u64>(w + W_STAT_SPAWNS, rt_load_u64(w, W_STAT_SPAWNS) + 1u64, std.sync.Ordering.Relaxed)
+        worker_push(w, t)
+        sched_kick(s)
+    }
     true
 }
 
@@ -991,7 +1042,7 @@ priv fn task_spawn_unlimited(live: u64, code: u64, env: u64, pay: u64) -> bool {
 @overflow(wrap)
 pub fn task_entry(t: u64) -> u64 {
     if t == 0u64 { return 0u64 }
-    provide { JobSys } { JobSys.run(rt_load_u64(t, T_CODE), rt_load_u64(t, T_ENV)) }
+    provide { JobSys } { JobSys.run(std.rt.atomic_load_at<u64>(t + T_CODE, std.sync.Ordering.Relaxed), rt_load_u64(t, T_ENV)) }
     // A `region { }` in the job gave this task an arena of its own.
     let base = rt_state_get(STATE_ARENA_BASE)
     if base != 0u64 {
@@ -1142,7 +1193,7 @@ priv fn task_sched_start() -> bool {
     }
     let s = task_sched_make()
     if s != 0u64 {
-        std.rt.atomic_store_at<u64>(root_at(ROOT_TASK_SCHED), s, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_TASK_SCHED), s, std.sync.Ordering.Release)
     }
     std.rt.atomic_store_at<u32>(at, if s == 0u64 { TASK_STATE_UNSUPPORTED } else { TASK_STATE_ON }, std.sync.Ordering.SeqCst)
     std.rt.wake_all_u32_raw(at)
@@ -1181,8 +1232,11 @@ priv fn task_sched_make() -> u64 {
     rt_store_u64(s, S_LIMIT, width + GUARD_EXTRA)
     rt_store_u64(s, S_TIMER_NEXT, std.u64.MAX)
     rt_store_u64(s, S_TRIM_AT, std.u64.MAX)
+    rt_store_u64(s, S_STALL_MS, STASK_DEFAULT_STALL_MS)
+    rt_store_u64(s, S_COARSE_MS, std.rt.monotonic_ns() / 1_000_000u64)
     // Worker threads allocate, so settle how a foreign free reaches its owner first.
     rt_latch_slow_free()
+    stask_install_sigquit()
     s
 }
 

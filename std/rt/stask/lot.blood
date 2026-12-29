@@ -137,6 +137,7 @@ priv fn lot_park(s: u64, t: u64) -> bool {
         return false
     }
     lot_link_locked(bucket, t)
+    rt_store_u64(t, T_PARKED_AT, std.rt.atomic_load_at<u64>(s + S_COARSE_MS, std.sync.Ordering.Relaxed))
     let first = rt_load_u64(t, T_DEADLINE) != 0u64 && timer_insert(s, t)
     task_spin_unlock(bucket)
     if first { sched_retime(s) }

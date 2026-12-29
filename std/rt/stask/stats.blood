@@ -1,0 +1,412 @@
+/// Runtime counters, opt-in timing histograms, stall detection, task dump and non-fatal `SIGQUIT`
+/// handler for stackful tasks (`std/rt/stask/`).
+///
+/// Every hot-path counter (`W_STAT_TURNS`, `W_STAT_PARKS`, `W_STAT_WAKES`, `W_STAT_STEALS`,
+/// `W_STAT_SPAWNS`, `W_STAT_DONE`) is a plain `u64` owned by its worker thread in the padding of
+/// `W_BYTES`. When `S_MEASURE == 0` (the default), no turn takes a clock syscall: stall detection
+/// and park timestamps read `S_COARSE_MS`, which `TaskGuard` updates on its ~10 ms tick.
+namespace std.rt;
+
+// ---- Worker-local stats and active-task fields (offsets 160..247 inside W_BYTES = 256) ----
+
+/// Plain `u64`: task turns run by this worker.
+priv const W_STAT_TURNS: u64 = 160u64
+/// Plain `u64`: tasks parked by this worker.
+priv const W_STAT_PARKS: u64 = 168u64
+/// Plain `u64`: tasks woken or enqueued by this worker.
+priv const W_STAT_WAKES: u64 = 176u64
+/// Plain `u64`: tasks stolen by this worker.
+priv const W_STAT_STEALS: u64 = 184u64
+/// Plain `u64`: tasks spawned on this worker.
+priv const W_STAT_SPAWNS: u64 = 192u64
+/// Plain `u64`: tasks completed on this worker.
+priv const W_STAT_DONE: u64 = 200u64
+/// Atomic `u64`: stalls longer than `S_STALL_MS` logged by `TaskGuard` for this worker.
+priv const W_STAT_STALLS: u64 = 208u64
+/// Atomic `u64`: record address of the task currently running on this worker, or `0` when idle.
+priv const W_CUR_TASK: u64 = 216u64
+/// Atomic `u64`: coarse monotonic ms timestamp when the current turn began.
+priv const W_RUN_SINCE: u64 = 224u64
+/// Plain `u64` owned by `TaskGuard`: `W_TICK` value last logged as stalled.
+priv const W_STALL_LOGGED: u64 = 232u64
+/// Plain `u64` owned by `TaskGuard`: monotonic ms when `W_LOOKED` was last observed changing.
+priv const W_LOOKED_AT: u64 = 240u64
+
+// ---- Scheduler stats block (offsets 832..1407 inside S_BYTES = 1408) ----
+
+/// Atomic `u64`: coarse monotonic ms timestamp updated by `TaskGuard`.
+priv const S_COARSE_MS: u64 = 832u64
+/// Atomic `u64`: `0` when timing histograms are off (default), `1` when opt-in enabled.
+priv const S_MEASURE: u64 = 840u64
+/// Atomic `u64`: stall warning threshold in ms (default [[STASK_DEFAULT_STALL_MS]]).
+priv const S_STALL_MS: u64 = 848u64
+/// Atomic `u64`: tasks spawned from non-worker threads.
+priv const S_STAT_SPAWNS: u64 = 856u64
+/// Atomic `u64`: tasks woken from non-worker threads.
+priv const S_STAT_WAKES: u64 = 864u64
+/// Number of log2 buckets in each timing histogram (`0..31`, covering `1ns..2^31ns`).
+priv const S_HIST_BUCKETS: u64 = 32u64
+/// Atomic `u64[32]`: turn duration log2 histogram.
+priv const S_HIST_TURN: u64 = 896u64
+/// Atomic `u64[32]`: wake-to-run delay log2 histogram.
+priv const S_HIST_DELAY: u64 = 1152u64
+/// Default stall threshold in milliseconds.
+priv const STASK_DEFAULT_STALL_MS: u64 = 100u64
+
+/// Snapshot of stackful-task counters, worker/parked counts, coarse clock, and histograms.
+pub struct RuntimeStats {
+    turns: u64,
+    parks: u64,
+    wakes: u64,
+    steals: u64,
+    spawns: u64,
+    done: u64,
+    stalls: u64,
+    width: u64,
+    active_workers: u64,
+    parked_tasks: u64,
+    coarse_ms: u64,
+    measure_times: bool,
+    turn_hist: [u64; 32],
+    delay_hist: [u64; 32],
+}
+
+/// Small stack-allocated formatter buffer (512 B) safe inside a signal handler.
+@derive(Copy)
+@repr(C)
+priv struct StaskDumpBuf { bytes: [u8; 512] }
+
+@overflow(trap)
+priv fn stask_dump_buf_addr(b: StaskDumpBuf) -> u64 = @intrinsic("atomic_addr");
+
+/// Whether opt-in timing histograms are enabled on scheduler `s`.
+@inline
+@overflow(wrap)
+priv fn stask_measuring(s: u64) -> bool {
+    std.rt.atomic_load_at<u64>(s + S_MEASURE, std.sync.Ordering.Relaxed) != 0u64
+}
+
+/// Maps a duration in nanoseconds to a log2 bucket index in `0..31` (`1ns..2^31ns`).
+@overflow(wrap)
+pub fn stask_log2_bucket(ns: u64) -> u64 {
+    let x: u64 = ns
+    let b: u64 = 0u64
+    while x > 1u64 && b < S_HIST_BUCKETS - 1u64 {
+        x = x >> 1u64
+        b = b + 1u64
+    }
+    b
+}
+
+/// Records one task turn duration in `s`'s turn histogram when `S_MEASURE != 0`.
+@overflow(wrap)
+priv fn stask_record_turn(s: u64, ns: u64) {
+    if !stask_measuring(s) { return }
+    let b = stask_log2_bucket(ns)
+    let _ = std.rt.atomic_fetch_add_at<u64>(s + S_HIST_TURN + b * 8u64, 1u64, std.sync.Ordering.Relaxed)
+}
+
+/// Records one wake-to-run delay in `s`'s delay histogram when `S_MEASURE != 0`.
+@overflow(wrap)
+priv fn stask_record_delay(s: u64, ns: u64) {
+    if !stask_measuring(s) { return }
+    let b = stask_log2_bucket(ns)
+    let _ = std.rt.atomic_fetch_add_at<u64>(s + S_HIST_DELAY + b * 8u64, 1u64, std.sync.Ordering.Relaxed)
+}
+
+/// Enables or disables opt-in log2 turn and wake-to-run delay histograms on scheduler `s`.
+@overflow(wrap)
+pub fn stask_measure_times(s: u64, enabled: bool) {
+    if s == 0u64 { return }
+    std.rt.atomic_store_at<u64>(s + S_MEASURE, if enabled { 1u64 } else { 0u64 }, std.sync.Ordering.Release)
+}
+
+/// Enables or disables opt-in log2 turn and wake-to-run delay histograms on the active scheduler.
+pub fn measure_times(enabled: bool) {
+    let s = task_sched()
+    if s == 0u64 { return }
+    stask_measure_times(s, enabled)
+}
+
+/// Reads bucket `bucket` (`0..31`) from `s`'s turn duration histogram.
+@overflow(wrap)
+pub fn stask_turn_bucket(s: u64, bucket: u64) -> u64 {
+    if s == 0u64 || bucket >= S_HIST_BUCKETS { return 0u64 }
+    std.rt.atomic_load_at<u64>(s + S_HIST_TURN + bucket * 8u64, std.sync.Ordering.Relaxed)
+}
+
+/// Reads bucket `bucket` (`0..31`) from `s`'s wake-to-run delay histogram.
+@overflow(wrap)
+pub fn stask_delay_bucket(s: u64, bucket: u64) -> u64 {
+    if s == 0u64 || bucket >= S_HIST_BUCKETS { return 0u64 }
+    std.rt.atomic_load_at<u64>(s + S_HIST_DELAY + bucket * 8u64, std.sync.Ordering.Relaxed)
+}
+
+/// Counts tasks currently linked in `s`'s parking lot without locking.
+@overflow(wrap)
+priv fn stask_parked_count(s: u64) -> u64 {
+    let lot = rt_load_u64(s, S_LOT)
+    if lot == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    for i in 0u64..LOT_BUCKETS {
+        let c = std.rt.atomic_load_at<u32>(lot + i * LOT_BUCKET_BYTES + LOT_COUNT, std.sync.Ordering.Relaxed)
+        total = total + c.to_u64()
+    }
+    total
+}
+
+/// Returns a zero-initialized [[RuntimeStats]] snapshot.
+priv fn stask_empty_stats() -> RuntimeStats {
+    RuntimeStats {
+        turns: 0u64,
+        parks: 0u64,
+        wakes: 0u64,
+        steals: 0u64,
+        spawns: 0u64,
+        done: 0u64,
+        stalls: 0u64,
+        width: 0u64,
+        active_workers: 0u64,
+        parked_tasks: 0u64,
+        coarse_ms: 0u64,
+        measure_times: false,
+        turn_hist: [0u64; 32],
+        delay_hist: [0u64; 32],
+    }
+}
+
+/// Reads a snapshot of counters and histograms from scheduler `s`.
+@overflow(wrap)
+pub fn runtime_stats_of(s: u64) -> RuntimeStats {
+    let out = stask_empty_stats()
+    if s == 0u64 { return out }
+    out.width = rt_load_u64(s, S_WIDTH)
+    out.coarse_ms = std.rt.atomic_load_at<u64>(s + S_COARSE_MS, std.sync.Ordering.Relaxed)
+    out.measure_times = stask_measuring(s)
+    out.parked_tasks = stask_parked_count(s)
+    out.spawns = std.rt.atomic_load_at<u64>(s + S_STAT_SPAWNS, std.sync.Ordering.Relaxed)
+    out.wakes = std.rt.atomic_load_at<u64>(s + S_STAT_WAKES, std.sync.Ordering.Relaxed)
+    let base = rt_load_u64(s, S_WORKERS)
+    let started = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.Acquire)
+    if base != 0u64 {
+        for i in 0u64..started {
+            let w = base + i * W_BYTES
+            out.turns = out.turns + std.rt.atomic_load_at<u64>(w + W_STAT_TURNS, std.sync.Ordering.Relaxed)
+            out.parks = out.parks + std.rt.atomic_load_at<u64>(w + W_STAT_PARKS, std.sync.Ordering.Relaxed)
+            out.wakes = out.wakes + std.rt.atomic_load_at<u64>(w + W_STAT_WAKES, std.sync.Ordering.Relaxed)
+            out.steals = out.steals + std.rt.atomic_load_at<u64>(w + W_STAT_STEALS, std.sync.Ordering.Relaxed)
+            out.spawns = out.spawns + std.rt.atomic_load_at<u64>(w + W_STAT_SPAWNS, std.sync.Ordering.Relaxed)
+            out.done = out.done + std.rt.atomic_load_at<u64>(w + W_STAT_DONE, std.sync.Ordering.Relaxed)
+            out.stalls = out.stalls + std.rt.atomic_load_at<u64>(w + W_STAT_STALLS, std.sync.Ordering.Relaxed)
+            if std.rt.atomic_load_at<u64>(w + W_CUR_TASK, std.sync.Ordering.Acquire) != 0u64 {
+                out.active_workers = out.active_workers + 1u64
+            }
+        }
+    }
+    for b in 0u64..S_HIST_BUCKETS {
+        out.turn_hist[b] = stask_turn_bucket(s, b)
+        out.delay_hist[b] = stask_delay_bucket(s, b)
+    }
+    out
+}
+
+/// Reads a snapshot of counters and histograms from the active stackful-task scheduler.
+pub fn runtime_stats() -> RuntimeStats {
+    runtime_stats_of(task_sched())
+}
+
+/// Writes `v` as lowercase `0x...` hex into `w` without allocating.
+@overflow(wrap)
+priv fn stask_w_hex(mut w: ProfWriter, v: u64) {
+    prof_w_str(mut w, "0x")
+    if v == 0u64 { prof_w_byte(mut w, 48u8); return }
+    let rev: [u8; 16] = [0u8; 16]
+    let x: u64 = v
+    let n: u64 = 0u64
+    while x > 0u64 && n < 16u64 {
+        let d: u64 = x & 15u64
+        rev[n] = if d < 10u64 { (48u64 + d).to_u8() } else { (87u64 + d).to_u8() }
+        x = x >> 4u64
+        n = n + 1u64
+    }
+    while n > 0u64 {
+        n = n - 1u64
+        prof_w_byte(mut w, rev[n])
+    }
+}
+
+/// Writes one zero-allocation stall diagnostic line to `fd`.
+@overflow(wrap)
+priv fn stask_write_stall(fd: i32, idx: u64, task: u64, code: u64, stalled_ms: u64) {
+    let buf = StaskDumpBuf { bytes: [0u8; 512] }
+    let base = stask_dump_buf_addr(buf)
+    let w = ProfWriter { fd, base, cap: 512u64, pos: 0u64, total: 0u64, ok: true }
+    prof_w_str(mut w, "stask stall: worker=")
+    prof_w_u64(mut w, idx)
+    prof_w_str(mut w, " task=")
+    stask_w_hex(mut w, task)
+    prof_w_str(mut w, " code=")
+    stask_w_hex(mut w, code)
+    prof_w_str(mut w, " stalled_ms=")
+    prof_w_u64(mut w, stalled_ms)
+    prof_w_byte(mut w, 10u8)
+    prof_w_flush(mut w)
+}
+
+/// Updates `S_COARSE_MS` and reports any worker stalled on the same tick past `S_STALL_MS` to `fd`.
+@overflow(wrap)
+priv fn stask_guard_tick_to_fd(fd: i32, s: u64, n_workers: u64) {
+    if s == 0u64 { return }
+    let now_ms = std.rt.monotonic_ns() / 1_000_000u64
+    std.rt.atomic_store_at<u64>(s + S_COARSE_MS, now_ms, std.sync.Ordering.Relaxed)
+    let raw_limit = std.rt.atomic_load_at<u64>(s + S_STALL_MS, std.sync.Ordering.Relaxed)
+    let stall_ms = if raw_limit == 0u64 { STASK_DEFAULT_STALL_MS } else { raw_limit }
+    let base = rt_load_u64(s, S_WORKERS)
+    if base == 0u64 { return }
+    for i in 0u64..n_workers {
+        let w = base + i * W_BYTES
+        let task = std.rt.atomic_load_at<u64>(w + W_CUR_TASK, std.sync.Ordering.Acquire)
+        if task == 0u64 { continue }
+        let tick = std.rt.atomic_load_at<u64>(w + W_TICK, std.sync.Ordering.Relaxed)
+        let looked = rt_load_u64(w, W_LOOKED)
+        if tick != looked || rt_load_u64(w, W_STALL_LOGGED) == tick { continue }
+        let looked_at = rt_load_u64(w, W_LOOKED_AT)
+        if looked_at == 0u64 {
+            rt_store_u64(w, W_LOOKED_AT, now_ms)
+            continue
+        }
+        if now_ms <= looked_at { continue }
+        let elapsed = now_ms - looked_at
+        if elapsed > stall_ms {
+            rt_store_u64(w, W_STALL_LOGGED, tick)
+            let _ = std.rt.atomic_fetch_add_at<u64>(w + W_STAT_STALLS, 1u64, std.sync.Ordering.Relaxed)
+            let code = std.rt.atomic_load_at<u64>(task + T_CODE, std.sync.Ordering.Relaxed)
+            stask_write_stall(fd, i, task, code, elapsed)
+        }
+    }
+}
+
+/// Updates `S_COARSE_MS` and emits stall diagnostics to stderr (`fd = 2`) from `TaskGuard`.
+@overflow(wrap)
+priv fn stask_guard_tick(s: u64, n_workers: u64) {
+    stask_guard_tick_to_fd(2i32, s, n_workers)
+}
+
+/// Writes a zero-allocation, async-signal-safe task dump for scheduler `s` to `fd`.
+@overflow(wrap)
+pub fn dump_tasks_to_fd(fd: i32, s: u64) {
+    if s == 0u64 { return }
+    let buf = StaskDumpBuf { bytes: [0u8; 512] }
+    let baddr = stask_dump_buf_addr(buf)
+    let w = ProfWriter { fd, base: baddr, cap: 512u64, pos: 0u64, total: 0u64, ok: true }
+    let started = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.Acquire)
+    let width = rt_load_u64(s, S_WIDTH)
+    let coarse_ms = std.rt.atomic_load_at<u64>(s + S_COARSE_MS, std.sync.Ordering.Relaxed)
+    let parked = stask_parked_count(s)
+    let base = rt_load_u64(s, S_WORKERS)
+    let active: u64 = 0u64
+    if base != 0u64 {
+        for i in 0u64..started {
+            let wk = base + i * W_BYTES
+            if std.rt.atomic_load_at<u64>(wk + W_CUR_TASK, std.sync.Ordering.Acquire) != 0u64 {
+                active = active + 1u64
+            }
+        }
+    }
+    prof_w_str(mut w, "stask dump: width=")
+    prof_w_u64(mut w, width)
+    prof_w_str(mut w, " started=")
+    prof_w_u64(mut w, started)
+    prof_w_str(mut w, " active=")
+    prof_w_u64(mut w, active)
+    prof_w_str(mut w, " parked=")
+    prof_w_u64(mut w, parked)
+    prof_w_str(mut w, " coarse_ms=")
+    prof_w_u64(mut w, coarse_ms)
+    prof_w_byte(mut w, 10u8)
+    if base != 0u64 {
+        for i in 0u64..started {
+            let wk = base + i * W_BYTES
+            let task = std.rt.atomic_load_at<u64>(wk + W_CUR_TASK, std.sync.Ordering.Acquire)
+            if task == 0u64 { continue }
+            let code = std.rt.atomic_load_at<u64>(task + T_CODE, std.sync.Ordering.Relaxed)
+            let since = std.rt.atomic_load_at<u64>(wk + W_RUN_SINCE, std.sync.Ordering.Relaxed)
+            let age = if coarse_ms > since { coarse_ms - since } else { 0u64 }
+            prof_w_str(mut w, "  worker=")
+            prof_w_u64(mut w, i)
+            prof_w_str(mut w, " task=")
+            stask_w_hex(mut w, task)
+            prof_w_str(mut w, " code=")
+            stask_w_hex(mut w, code)
+            prof_w_str(mut w, " age_ms=")
+            prof_w_u64(mut w, age)
+            prof_w_byte(mut w, 10u8)
+        }
+    }
+    prof_w_flush(mut w)
+}
+
+/// Writes a zero-allocation task dump for the active scheduler to stderr (`fd = 2`).
+pub fn dump_tasks() {
+    dump_tasks_to_fd(2i32, task_sched())
+}
+
+/// Non-fatal async-signal-safe `SIGQUIT` handler: dumps live tasks to stderr and returns.
+@target(os: "linux", os: "macos")
+@c_fn("blood_rt_task_sigquit", signal_safe: true)
+@overflow(wrap)
+priv fn task_sigquit_handler(signo: i32) needs { TermExitSigSys } {
+    if signo != std.os.SIGQUIT { return }
+    let saved = te_get_errno()
+    let s = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TASK_SCHED,
+        std.sync.Ordering.Acquire,
+    )
+    if s != 0u64 { dump_tasks_to_fd(2i32, s) }
+    te_set_errno(saved)
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service StaskSigquitSym {
+    @c_symbol("blood_rt_task_sigquit")
+    fn on_sigquit() -> std.ffi.CFn<fn(i32)>;
+}
+
+/// Installs the non-fatal `SIGQUIT` task-dump handler with `SA_RESTART` on Linux and macOS.
+pub fn stask_install_sigquit() {
+    if std.os.target_os() >= 2u8 { return }
+    if false { provide { TermExitSigSys } { task_sigquit_handler(0i32) } }
+    let handler: u64 = provide { StaskSigquitSym } { std.ffi.CFn.raw(StaskSigquitSym.on_sigquit()) }
+    if handler == 0u64 { return }
+    if std.os.target_os() == 0u8 {
+        let act: std.os.LinuxSigaction = std.os.LinuxSigaction {
+            handler,
+            mask: [0u64; 16],
+            flags: TH_SA_RESTART,
+            pad: 0i32,
+            restorer: 0u64,
+        }
+        let prev: std.os.LinuxSigaction = std.os.LinuxSigaction {
+            handler: 0u64,
+            mask: [0u64; 16],
+            flags: 0i32,
+            pad: 0i32,
+            restorer: 0u64,
+        }
+        let _ = linux_sigaction_errno(std.os.SIGQUIT, .Some(act), mut prev)
+    } else if std.os.target_os() == 1u8 {
+        let act: std.os.DarwinSigaction = std.os.DarwinSigaction {
+            handler,
+            mask: 0u32,
+            flags: TH_SA_RESTART,
+        }
+        let prev: std.os.DarwinSigaction = std.os.DarwinSigaction {
+            handler: 0u64,
+            mask: 0u32,
+            flags: 0i32,
+        }
+        let _ = provide { TermExitSigSys } {
+            TermExitSigSys.darwin_sigaction(std.os.SIGQUIT, Option.Some(act), mut prev)
+        }
+    }
+}

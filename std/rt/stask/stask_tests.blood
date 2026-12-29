@@ -14,6 +14,10 @@ test "a stackful task's thread-local list names every hot-lease word" {
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 10u64) * 8u64 <= TASK_CTX_FIBER
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 15u64) * 8u64 <= TASK_CTX_BYTES
     assert TASK_CTX_BYTES <= T_NEXT && T_PACKET + JOB_INLINE <= TASK_REC_BYTES
+    assert T_PACKET + JOB_INLINE <= T_PARKED_AT && T_PARKED_AT + 8u64 <= T_ENQUEUED_NS
+    assert T_ENQUEUED_NS + 8u64 <= TASK_REC_BYTES
+    assert W_LOOKED + 8u64 <= W_STAT_TURNS && W_STALL_LOGGED + 8u64 <= W_BYTES
+    assert S_COARSE_MS >= 832u64 && S_HIST_DELAY + S_HIST_BUCKETS * 8u64 <= S_BYTES
 }
 
 /// Checks one bucket's links against `order`, the parked tasks from first to last on every address.
@@ -72,4 +76,228 @@ test "a parking bucket keeps a queue for each address through random parks and w
         assert std.rt.atomic_load_at<u32>(base + LOT_COUNT, std.sync.Ordering.SeqCst).to_u64() == order.len()
     }
     rt_free_host(base)
+}
+
+/// Minimal POSIX pipe/dup helpers for task-dump and `SIGQUIT` tests.
+@target(os: "linux", os: "macos")
+priv shareable extern service StaskTestPosix {
+    fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+    fn dup(fd: i32) -> i32 = "dup";
+    fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
+}
+
+/// Reads all bytes available from `raw` until EOF (up to `max_bytes`).
+priv fn stask_test_read_all(raw: i32) -> str needs { std.os.Libc } {
+    let out: Vec<u8> = []
+    let buf: [u8; 256] = [0u8; 256]
+    loop {
+        let got = try std.os.Libc.read(raw, mut buf)
+        match got {
+            .Ok(n) => {
+                if n <= 0i64 { break }
+                for i in 0u64..n.to_u64() { out.push(buf[i]) }
+            }
+            .Err(e) => { if e.code != std.os.EINTR { break } }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns whether `hay` contains `needle`.
+priv fn stask_test_contains(hay: str, needle: str) -> bool {
+    let (hp, hl, _ho) = rt_str_parts(hay)
+    let (np, nl, _no) = rt_str_parts(needle)
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nl {
+            if rt_load_u8(hp, i + j) != rt_load_u8(np, j) { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Sums all 32 buckets of a histogram snapshot.
+priv fn stask_test_hist_sum(h: [u64; 32]) -> u64 {
+    let total = 0u64
+    for i in 0u64..S_HIST_BUCKETS { total = total + h[i] }
+    total
+}
+
+/// Runs a small nested `StackTasks` workload that spawns, parks, wakes, and finishes tasks.
+priv fn stask_test_workload() {
+    provide { std.tasks.StackTasks } {
+        let ready = std.sync.Latch.new(1)
+        scope {
+            let waiter = fork {
+                ready.wait()
+            }
+            let waker = fork {
+                task_yield()
+                ready.count_down()
+            }
+            std.tasks.Task.join_ok(move waker)
+            std.tasks.Task.join_ok(move waiter)
+        }
+    }
+}
+
+test "stask_log2_bucket maps nanosecond durations into 0..31" {
+    assert stask_log2_bucket(0u64) == 0u64
+    assert stask_log2_bucket(1u64) == 0u64
+    assert stask_log2_bucket(2u64) == 1u64
+    assert stask_log2_bucket(3u64) == 1u64
+    assert stask_log2_bucket(4u64) == 2u64
+    assert stask_log2_bucket(1024u64) == 10u64
+    assert stask_log2_bucket(1u64 << 31u64) == 31u64
+    assert stask_log2_bucket(std.u64.MAX) == 31u64
+}
+
+test "runtime_stats plain counters increment across StackTasks runs" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    assert task_sched_ready()
+    let before = runtime_stats()
+    stask_test_workload()
+    let after = runtime_stats()
+    assert after.turns > before.turns
+    assert after.done > before.done
+    assert after.spawns > before.spawns
+    assert after.wakes > before.wakes
+    assert after.parks >= before.parks
+    assert after.width >= 1u64
+}
+
+test "measure_times gates log2 turn and delay histograms" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    assert task_sched_ready()
+    measure_times(false)
+    defer measure_times(false)
+    let off_before = runtime_stats()
+    assert !off_before.measure_times
+    stask_test_workload()
+    let off_after = runtime_stats()
+    assert stask_test_hist_sum(off_after.turn_hist) == stask_test_hist_sum(off_before.turn_hist)
+    assert stask_test_hist_sum(off_after.delay_hist) == stask_test_hist_sum(off_before.delay_hist)
+    measure_times(true)
+    let on_before = runtime_stats()
+    assert on_before.measure_times
+    stask_test_workload()
+    let on_after = runtime_stats()
+    assert stask_test_hist_sum(on_after.turn_hist) > stask_test_hist_sum(on_before.turn_hist)
+    assert stask_test_hist_sum(on_after.delay_hist) > stask_test_hist_sum(on_before.delay_hist)
+}
+
+test "stask_guard_tick detects a stall once and dump_tasks_to_fd formats live state" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    let lot_off = S_BYTES + W_BYTES
+    let total = lot_off + LOT_BUCKETS * LOT_BUCKET_BYTES
+    let s = rt_alloc_host(total)
+    assert s != 0u64
+    defer rt_free_host(s)
+    task_zero_words(s, total / 8u64)
+    let t = rt_alloc_host(TASK_REC_BYTES)
+    assert t != 0u64
+    defer rt_free_host(t)
+    task_zero_words(t, TASK_REC_BYTES / 8u64)
+    let w = s + S_BYTES
+    rt_store_u64(s, S_WORKERS, w)
+    rt_store_u64(s, S_LOT, s + lot_off)
+    rt_store_u64(s, S_WIDTH, 1u64)
+    rt_store_u64(s, S_STARTED, 1u64)
+    rt_store_u64(s, S_STALL_MS, STASK_DEFAULT_STALL_MS)
+    let now_ms = std.rt.monotonic_ns() / 1_000_000u64
+    let since = if now_ms > 250u64 { now_ms - 250u64 } else { 0u64 }
+    std.rt.atomic_store_at<u64>(t + T_CODE, 0xdead_beefu64, std.sync.Ordering.Relaxed)
+    rt_store_u64(w, W_TICK, 7u64)
+    rt_store_u64(w, W_LOOKED, 7u64)
+    rt_store_u64(w, W_LOOKED_AT, since)
+    rt_store_u64(w, W_CUR_TASK, t)
+    rt_store_u64(w, W_RUN_SINCE, since)
+    std.rt.atomic_store_at<u32>(s + lot_off + LOT_COUNT, 3u32, std.sync.Ordering.Relaxed)
+    provide { std.os.Libc, StaskTestPosix } {
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        let _ = try StaskTestPosix.pipe(mut ends)
+        assert ends.read >= 0 && ends.write >= 0
+        stask_guard_tick_to_fd(ends.write, s, 1u64)
+        stask_guard_tick_to_fd(ends.write, s, 1u64)
+        assert std.rt.atomic_load_at<u64>(w + W_STAT_STALLS, std.sync.Ordering.Relaxed) == 1u64
+        dump_tasks_to_fd(ends.write, s)
+        std.os.close_quiet(std.os.from_raw(ends.write))
+        let text = stask_test_read_all(ends.read)
+        std.os.close_quiet(std.os.from_raw(ends.read))
+        assert stask_test_contains(text, "stask stall: worker=0")
+        assert stask_test_contains(text, "code=0xdeadbeef")
+        assert stask_test_contains(text, "stask dump: width=1 started=1 active=1 parked=3")
+        assert stask_test_contains(text, "  worker=0 ")
+    }
+    let snap = runtime_stats_of(s)
+    assert snap.stalls == 1u64 && snap.active_workers == 1u64 && snap.parked_tasks == 3u64
+}
+
+test "stask_guard_tick does not report a false stall after an idle guard gap" {
+    if std.os.target_os() >= 2u8 { return }
+    let lot_off = S_BYTES + W_BYTES
+    let total = lot_off + LOT_BUCKETS * LOT_BUCKET_BYTES
+    let s = rt_alloc_host(total)
+    assert s != 0u64
+    defer rt_free_host(s)
+    task_zero_words(s, total / 8u64)
+    let t = rt_alloc_host(TASK_REC_BYTES)
+    assert t != 0u64
+    defer rt_free_host(t)
+    task_zero_words(t, TASK_REC_BYTES / 8u64)
+    let w = s + S_BYTES
+    rt_store_u64(s, S_WORKERS, w)
+    rt_store_u64(s, S_LOT, s + lot_off)
+    rt_store_u64(s, S_WIDTH, 1u64)
+    rt_store_u64(s, S_STARTED, 1u64)
+    rt_store_u64(s, S_STALL_MS, STASK_DEFAULT_STALL_MS)
+    let now_ms = std.rt.monotonic_ns() / 1_000_000u64
+    let stale = if now_ms > 500u64 { now_ms - 500u64 } else { 0u64 }
+    std.rt.atomic_store_at<u64>(s + S_COARSE_MS, stale, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(t + T_CODE, 0xfeed_faceu64, std.sync.Ordering.Relaxed)
+    // Simulate a task that started with a stale S_COARSE_MS after TaskGuard was idle.
+    rt_store_u64(w, W_TICK, 8u64)
+    rt_store_u64(w, W_LOOKED, 7u64)
+    rt_store_u64(w, W_LOOKED_AT, stale)
+    rt_store_u64(w, W_CUR_TASK, t)
+    rt_store_u64(w, W_RUN_SINCE, stale)
+    let moved = guard_count_moved(s)
+    assert moved == 1u64
+    provide { std.os.Libc, StaskTestPosix } {
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        let _ = try StaskTestPosix.pipe(mut ends)
+        assert ends.read >= 0 && ends.write >= 0
+        stask_guard_tick_to_fd(ends.write, s, 1u64)
+        std.os.close_quiet(std.os.from_raw(ends.write))
+        let text = stask_test_read_all(ends.read)
+        std.os.close_quiet(std.os.from_raw(ends.read))
+        assert std.rt.atomic_load_at<u64>(w + W_STAT_STALLS, std.sync.Ordering.Relaxed) == 0u64
+        assert !stask_test_contains(text, "stask stall:")
+    }
+}
+
+test "SIGQUIT writes a live task dump to stderr without terminating the process" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    assert task_sched_ready()
+    stask_install_sigquit()
+    provide { std.os.Libc, StaskTestPosix, TermExitSigSys } {
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        let _ = try StaskTestPosix.pipe(mut ends)
+        assert ends.read >= 0 && ends.write >= 0
+        let saved_err = StaskTestPosix.dup(2i32)
+        assert saved_err >= 0
+        assert StaskTestPosix.dup2(ends.write, 2i32) >= 0
+        std.os.close_quiet(std.os.from_raw(ends.write))
+        let rc = TermExitSigSys.raise(std.os.SIGQUIT)
+        let _ = StaskTestPosix.dup2(saved_err, 2i32)
+        std.os.close_quiet(std.os.from_raw(saved_err))
+        let text = stask_test_read_all(ends.read)
+        std.os.close_quiet(std.os.from_raw(ends.read))
+        assert rc == 0i32
+        assert stask_test_contains(text, "stask dump:")
+    }
 }
