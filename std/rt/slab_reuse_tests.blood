@@ -1,0 +1,535 @@
+/// Unit, concurrency, scrub, and two-size cross-thread RSS scaling tests for `std/rt/slab_reuse.blood`.
+namespace std.rt;
+
+/// Stack size for raw POSIX test threads in this file.
+priv const SR_STACK_BYTES: u64 = 1048576u64
+
+/// Argument block layout for cross-thread slab reuse workers (128 bytes, cache-line isolated).
+priv const SR_A_BYTES: u64 = 128u64
+priv const SR_A_RING: u64 = 0u64
+priv const SR_A_CAP: u64 = 8u64
+priv const SR_A_TOTAL: u64 = 16u64
+priv const SR_A_CLASS: u64 = 24u64
+priv const SR_A_DONE: u64 = 32u64
+priv const SR_A_HEAD: u64 = 40u64
+priv const SR_A_TAIL: u64 = 48u64
+
+/// Ring buffer capacity (power of two) shared between producer and consumer threads.
+priv const SR_RING_CAP: u64 = 2048u64
+
+/// Extern C entrypoint symbol for POSIX consumer and abandon/adopt stress threads.
+@target(os: "linux", os: "macos")
+priv shareable extern service SrReuseSym {
+    @c_symbol("blood_rt_slab_reuse_consumer_entry") fn consumer_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_slab_reuse_adopt_entry") fn adopt_entry() -> std.ffi.CFn<u64>;
+}
+
+/// Allocates a zeroed host memory buffer outside the slab allocator.
+@overflow(trap)
+priv fn sr_host_zero(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc_host(bytes)
+    assert p != 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= bytes { rt_store_u64(p, i, 0u64); i += 8u64 }
+    while i < bytes { rt_store_u8(p, i, 0u8); i += 1u64 }
+    p
+}
+
+/// Allocates one block of slab class `k` (`0` = 32 B, `1` = 64 B, `2` = 16 B Box).
+@overflow(trap)
+priv fn sr_alloc_class(k: u64) -> u64 {
+    if k == SLAB_CLASS_BOX16 {
+        box_alloc_16(0u64)
+    } else if k == 0u64 {
+        buf_block(24u64, 8u64)
+    } else {
+        buf_block(56u64, 8u64)
+    }
+}
+
+/// Frees one block of slab class `k` (`0` = 32 B, `1` = 64 B, `2` = 16 B Box).
+@overflow(trap)
+priv fn sr_free_class(k: u64, addr: u64) {
+    if k == SLAB_CLASS_BOX16 {
+        box_free_16(addr)
+    } else if k == 0u64 {
+        buf_free_bytes(addr, 24u64)
+    } else {
+        buf_free_bytes(addr, 56u64)
+    }
+}
+
+/// Consumer thread: pops pointers from the SPSC ring and frees them remotely.
+@target(os: "linux", os: "macos")
+@c_fn("blood_rt_slab_reuse_consumer_entry")
+@overflow(trap)
+priv fn blood_rt_slab_reuse_consumer_entry(arg: u64) -> u64 {
+    let ring: u64 = rt_load_u64(arg, SR_A_RING)
+    let mask: u64 = rt_load_u64(arg, SR_A_CAP) - 1u64
+    let total: u64 = rt_load_u64(arg, SR_A_TOTAL)
+    let k: u64 = rt_load_u64(arg, SR_A_CLASS)
+    let tail: u64 = 0u64
+
+    // Drain exactly `total` pointers from the SPSC ring and free each remotely.
+    while tail < total {
+        let head: u64 = std.rt.atomic_load_at<u64>(arg + SR_A_HEAD, std.sync.Ordering.Acquire)
+        if tail == head {
+            spin_loop_hint()
+            continue
+        }
+        let ptr: u64 = rt_load_u64(ring, (tail & mask) << 3u64)
+        assert ptr != 0u64
+        assert rt_load_u64(ptr, 0u64) == (tail ^ 0x5A5A_A5A5_1234_5678u64)
+        tail += 1u64
+        std.rt.atomic_store_at<u64>(arg + SR_A_TAIL, tail, std.sync.Ordering.Release)
+        sr_free_class(k, ptr)
+    }
+
+    // Flush thread-local caches before exit and signal completion.
+    buf_flush()
+    std.rt.atomic_store_at<u64>(arg + SR_A_DONE, 1u64, std.sync.Ordering.Release)
+    0u64
+}
+
+/// Argument layout for concurrent abandon/adopt/remote-free worker threads.
+priv const SR_M_KIND: u64 = 0u64
+priv const SR_M_CLASS: u64 = 8u64
+priv const SR_M_SLOTS: u64 = 16u64
+priv const SR_M_START: u64 = 24u64
+priv const SR_M_COUNT: u64 = 32u64
+priv const SR_M_PHASE: u64 = 40u64
+
+/// Concurrent stress thread: kind 1 allocates, publishes, and exits (abandoning slabs while
+/// consumers run); kind 2 consumes and remotely frees published blocks as they appear.
+@target(os: "linux", os: "macos")
+@c_fn("blood_rt_slab_reuse_adopt_entry")
+@overflow(trap)
+priv fn blood_rt_slab_reuse_adopt_entry(arg: u64) -> u64 {
+    let kind: u64 = rt_load_u64(arg, SR_M_KIND)
+    let k: u64 = rt_load_u64(arg, SR_M_CLASS)
+    let slots: u64 = rt_load_u64(arg, SR_M_SLOTS)
+    let start: u64 = rt_load_u64(arg, SR_M_START)
+    let count: u64 = rt_load_u64(arg, SR_M_COUNT)
+    if kind == 1u64 {
+        for i: u64 in 0..count {
+            let idx: u64 = start + i
+            let p: u64 = sr_alloc_class(k)
+            assert p != 0u64
+            rt_store_u64(p, 0u64, idx ^ 0xA1B2_C3D4_E5F6_0718u64)
+            std.rt.atomic_store_at<u64>(slots + (idx << 3u64), p, std.sync.Ordering.Release)
+        }
+    } else {
+        for i: u64 in 0..count {
+            let idx: u64 = start + i
+            let p: u64 = loop (v: u64 = std.rt.atomic_load_at<u64>(slots + (idx << 3u64), std.sync.Ordering.Acquire)) {
+                if v != 0u64 { break v }
+                spin_loop_hint()
+                continue(std.rt.atomic_load_at<u64>(slots + (idx << 3u64), std.sync.Ordering.Acquire))
+            }
+            assert rt_load_u64(p, 0u64) == (idx ^ 0xA1B2_C3D4_E5F6_0718u64)
+            sr_free_class(k, p)
+        }
+    }
+    buf_flush()
+    0u64
+}
+
+/// Spawns one POSIX thread running `entry_raw(arg)` and returns its thread handle.
+@overflow(trap)
+priv fn sr_spawn_raw(entry_raw: u64, arg: u64) -> u64 {
+    let attr_mem: u64 = rt_alloc_host(THREAD_ATTR_BYTES)
+    assert attr_mem != 0u64
+    let tid: u64 = 0u64
+    provide { ThreadSys, ThreadAttrSys } {
+        let attr: ThreadPtr = thread_ptr(attr_mem)
+        assert ThreadAttrSys.init(attr) == 0i32
+        assert ThreadAttrSys.stack(attr, SR_STACK_BYTES) == 0i32
+        assert ThreadAttrSys.guard(attr, WORKER_GUARD_BYTES) == 0i32
+        let opts: std.Option<ThreadPtr> = std.Option<ThreadPtr>.Some { value: attr }
+        let rc: i32 = ThreadSys.create(mut tid, opts, thread_ptr(entry_raw), thread_ptr(arg))
+        let _ = ThreadAttrSys.destroy(attr)
+        assert rc == 0i32
+    }
+    rt_free_host(attr_mem)
+    tid
+}
+
+/// Runs `rounds` cross-thread alloc/free iterations of class `k`, keeping 1 live block per 500,
+/// and returns `(peak_distinct_slabs, end_chunks_live, end_rss_bytes)`.
+@overflow(trap)
+priv fn sr_run_cross_thread_rounds(k: u64, rounds: u64) -> (u64, u64, u64) {
+    if false { let _ = blood_rt_slab_reuse_consumer_entry(0u64) }
+    buf_flush()
+    let keep_every: u64 = 500u64
+    let remote_total: u64 = rounds - (rounds / keep_every)
+    let ring: u64 = sr_host_zero(SR_RING_CAP << 3u64)
+    let arg: u64 = sr_host_zero(SR_A_BYTES)
+    rt_store_u64(arg, SR_A_RING, ring)
+    rt_store_u64(arg, SR_A_CAP, SR_RING_CAP)
+    rt_store_u64(arg, SR_A_TOTAL, remote_total)
+    rt_store_u64(arg, SR_A_CLASS, k)
+
+    // Spawn the remote-free consumer thread with a 1 MiB stack.
+    let entry: u64 = std.ffi.CFn.raw(provide { SrReuseSym } { SrReuseSym.consumer_entry() })
+    let attr_mem: u64 = rt_alloc_host(THREAD_ATTR_BYTES)
+    assert attr_mem != 0u64
+    let tid: u64 = 0u64
+    provide { ThreadSys, ThreadAttrSys } {
+        let attr: ThreadPtr = thread_ptr(attr_mem)
+        assert ThreadAttrSys.init(attr) == 0i32
+        assert ThreadAttrSys.stack(attr, SR_STACK_BYTES) == 0i32
+        assert ThreadAttrSys.guard(attr, WORKER_GUARD_BYTES) == 0i32
+        let opts: std.Option<ThreadPtr> = std.Option<ThreadPtr>.Some { value: attr }
+        let rc: i32 = ThreadSys.create(mut tid, opts, thread_ptr(entry), thread_ptr(arg))
+        let _ = ThreadAttrSys.destroy(attr)
+        assert rc == 0i32
+    }
+    rt_free_host(attr_mem)
+
+    // Allocate `rounds` blocks on the producer, pinning 1 per 500 and pushing 499 to the consumer.
+    let pinned: Vec<u64> = Vec.with_capacity(rounds / keep_every + 1u64)
+    let seen_slabs: Vec<u64> = Vec.with_capacity(64u64)
+    let head: u64 = 0u64
+    let mask: u64 = SR_RING_CAP - 1u64
+    for r: u64 in 0..rounds {
+        let p: u64 = sr_alloc_class(k)
+        assert p != 0u64
+        if slab_holds(p) {
+            let s: u64 = slab_of(p)
+            let known: bool = false
+            for si: u64 in 0..seen_slabs.len() {
+                if seen_slabs[si] == s { known = true; break }
+            }
+            if !known { seen_slabs.push(s) }
+        }
+        if (r + 1u64) % keep_every == 0u64 {
+            rt_store_u64(p, 0u64, r ^ 0xCAFE_BABE_DEAD_BEEFu64)
+            pinned.push(p)
+        } else {
+            rt_store_u64(p, 0u64, head ^ 0x5A5A_A5A5_1234_5678u64)
+            while head - std.rt.atomic_load_at<u64>(arg + SR_A_TAIL, std.sync.Ordering.Acquire) >= SR_RING_CAP {
+                spin_loop_hint()
+            }
+            rt_store_u64(ring, (head & mask) << 3u64, p)
+            head += 1u64
+            std.rt.atomic_store_at<u64>(arg + SR_A_HEAD, head, std.sync.Ordering.Release)
+        }
+    }
+
+    // Join the consumer, verify every pinned block survived intact, and snapshot RSS/chunks.
+    provide { ThreadSys } { assert ThreadSys.join(thread_ptr(tid), std.Option.None) == 0i32 }
+    assert std.rt.atomic_load_at<u64>(arg + SR_A_DONE, std.sync.Ordering.Acquire) == 1u64
+    rt_free_host(arg)
+    rt_free_host(ring)
+    let live_chunks: u64 = rt_atomic_load_u64(root_at(ROOT_SLAB_LIVE), 0u64)
+    let rss_now: u64 = match std.perf.rss_bytes() { .Some(v) => v, .None => 0u64 }
+    let distinct_slabs: u64 = seen_slabs.len()
+    for i: u64 in 0..pinned.len() {
+        let orig_r: u64 = (i + 1u64) * keep_every - 1u64
+        assert rt_load_u64(pinned[i], 0u64) == (orig_r ^ 0xCAFE_BABE_DEAD_BEEFu64)
+        sr_free_class(k, pinned[i])
+    }
+    buf_flush()
+    (distinct_slabs, live_chunks, rss_now)
+}
+
+test "slab_capacity, slab_worth, and slab_bitmap_words match 16B, 32B, and 64B classes" {
+    assert slab_capacity(0u64) == 500u64 && slab_worth(0u64) == 125u64 && slab_bitmap_words(0u64) == 8u64
+    assert slab_capacity(1u64) == 250u64 && slab_worth(1u64) == 62u64 && slab_bitmap_words(1u64) == 4u64
+    assert slab_capacity(SLAB_CLASS_BOX16) == 1000u64 && slab_worth(SLAB_CLASS_BOX16) == 250u64 && slab_bitmap_words(SLAB_CLASS_BOX16) == 16u64
+}
+
+test "slab_collect reclaims remotely freed blocks at >= 25% across all three classes and keeps SLAB_REMOTE non-negative" {
+    if std.os.target() is .Wasm { return }
+    let table: u64 = cache_ext()
+    let scrub: bool = rt_scrub_enabled()
+    for k: u64 in 0..SLAB_ALL_CLASSES {
+        let at: u64 = slab_chunk_new()
+        assert at != 0u64
+        let s: u64 = at + SLAB_BYTES
+        rt_atomic_store_u64(at, 0u64, 2u64)
+        slab_clear(s)
+        slab_set_class(s, k)
+        rt_atomic_store_u64(s, SLAB_OWNER, table)
+        let cap: u64 = slab_capacity(k)
+        let worth: u64 = slab_worth(k)
+
+        // Carve all blocks from slab s so it is full.
+        let blocks: Vec<u64> = Vec.with_capacity(cap)
+        for _ in 0..cap {
+            let b: u64 = slab_pop(s, k, scrub)
+            assert b != 0u64
+            blocks.push(b)
+        }
+        assert slab_pop(s, k, scrub) == 0u64
+        assert rt_load_u64(s, SLAB_OUT) == cap
+
+        // Remotely free (worth - 1) blocks: below 25% threshold, not yet worth collecting.
+        rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+        for i: u64 in 0..(worth - 1u64) { slab_give(k, blocks[i], scrub) }
+        rt_atomic_store_u64(s, SLAB_OWNER, table)
+        assert !slab_worth_collect(s, k)
+
+        // Free one more block remotely to hit exact 25% threshold, plus simulate 1 in-flight bit.
+        rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+        slab_give(k, blocks[worth - 1u64], scrub)
+        rt_atomic_store_u64(s, SLAB_OWNER, table)
+        assert slab_worth_collect(s, k)
+        assert slab_remote_load(s) == worth.to_i64()
+        let inflight_b: u64 = blocks[worth]
+        if scrub { rt_scrub_fill(inflight_b, slab_block_bytes(k)) }
+        assert !slab_mark_remote(s, inflight_b, k)
+
+        // Owner collects: bounded to SLAB_REMOTE == worth, keeping SLAB_REMOTE == 0 (>= 0).
+        let got_n: u64 = slab_collect(s, k, scrub)
+        assert got_n == worth
+        assert slab_remote_load(s) == 0
+        assert rt_load_u64(s, SLAB_OUT) == cap - worth
+
+        // Complete the simulated in-flight remote free: count matches the 1 leftover bit.
+        let _ = rt_atomic_add_i64(s, SLAB_REMOTE, 1)
+        assert slab_remote_load(s) == 1
+
+        // Reallocate all `worth` collected blocks and verify they return cleanly without UAF/DF.
+        for _ in 0..worth {
+            let b: u64 = slab_pop(s, k, scrub)
+            assert b != 0u64 && slab_of(b) == s
+        }
+        assert slab_pop(s, k, scrub) == 0u64
+        assert rt_load_u64(s, SLAB_OUT) == cap
+
+        // Release slab cleanly.
+        slab_release(s)
+        slab_chunk_drop(at, 1u64)
+    }
+}
+
+test "abandoned slabs publish to ROOT_SLAB_SHARED at >= 25% and adopt cleanly onto another table" {
+    if std.os.target() is .Wasm { return }
+    let scrub: bool = rt_scrub_enabled()
+    let scratch_a: u64 = sr_host_zero(BUF_CACHE_EXT_BYTES)
+    let scratch_b: u64 = sr_host_zero(BUF_CACHE_EXT_BYTES)
+    defer {
+        rt_free_host(scratch_a)
+        rt_free_host(scratch_b)
+    }
+
+    for k: u64 in 0..SLAB_ALL_CLASSES {
+        let at: u64 = slab_chunk_new()
+        assert at != 0u64
+        let s: u64 = at + SLAB_BYTES
+        rt_atomic_store_u64(at, 0u64, 2u64)
+        slab_clear(s)
+        slab_set_class(s, k)
+        rt_atomic_store_u64(s, SLAB_OWNER, scratch_a)
+        let cap: u64 = slab_capacity(k)
+        let worth: u64 = slab_worth(k)
+        let blocks: Vec<u64> = Vec.with_capacity(cap)
+        for _ in 0..cap {
+            let b: u64 = slab_pop(s, k, scrub)
+            assert b != 0u64
+            blocks.push(b)
+        }
+
+        // Abandon with 0 remote frees: stays off ROOT_SLAB_SHARED until remote frees cross 25%.
+        slab_abandon(s)
+        assert rt_atomic_load_u64(s, SLAB_OWNER) == 0u64
+        assert rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 0u64
+        for i: u64 in 0..(worth - 1u64) { slab_give(k, blocks[i], scrub) }
+        assert rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 0u64
+        slab_give(k, blocks[worth - 1u64], scrub)
+        assert rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 1u64
+
+        // Thread B adopts the shared slab and gets all `worth` remotely freed blocks back.
+        let owned_before: u64 = rt_load_u64(scratch_b, SLAB_OWNED_AT)
+        let adopted: u64 = slab_adopt(scratch_b, k, scrub)
+        assert adopted == s
+        assert rt_atomic_load_u64(s, SLAB_OWNER) == scratch_b
+        assert rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 0u64
+        assert rt_load_u64(scratch_b, SLAB_OWNED_AT) == owned_before + 1u64
+        assert slab_remote_load(s) == 0
+        assert rt_load_u64(s, SLAB_OUT) == cap - worth
+
+        // Carve all `worth` blocks back out of the adopted slab, then abandon and release all.
+        let recarved: Vec<u64> = Vec.with_capacity(worth)
+        for _ in 0..worth {
+            let b: u64 = slab_pop(s, k, scrub)
+            assert b != 0u64 && slab_of(b) == s
+            recarved.push(b)
+        }
+        assert slab_pop(s, k, scrub) == 0u64
+
+        // Abandon when already >= 25% remotely freed: OwnerAbandon publishes directly to ROOT_SLAB_SHARED.
+        rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+        for i: u64 in 0..worth { slab_give(k, recarved[i], scrub) }
+        rt_atomic_store_u64(s, SLAB_OWNER, scratch_b)
+        slab_abandon(s)
+        slab_owned_dec(scratch_b)
+        assert rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 1u64
+
+        // Freeing all remaining live blocks unlinks s from ROOT_SLAB_SHARED and releases it.
+        for i: u64 in worth..cap { slab_give(k, blocks[i], scrub) }
+        assert slab_class(s) != k
+        assert rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 0u64
+        assert rt_atomic_load_u64(at, 0u64) == 1u64
+        slab_chunk_drop(at, 1u64)
+    }
+}
+
+test "slab_collect under BLOOD_RT_SCRUB traps use_after_free on corrupted remotely freed blocks" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    let table: u64 = cache_ext()
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        std.r#test.expect_trap_msg("use_after_free", || {
+            let at: u64 = slab_chunk_new()
+            assert at != 0u64
+            let s: u64 = at + SLAB_BYTES
+            slab_clear(s)
+            slab_set_class(s, SLAB_CLASS_BOX16)
+            rt_atomic_store_u64(s, SLAB_OWNER, table)
+            let b1: u64 = slab_pop(s, SLAB_CLASS_BOX16, true)
+            let _ = slab_pop(s, SLAB_CLASS_BOX16, true)
+            rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+            slab_give(SLAB_CLASS_BOX16, b1, true)
+            rt_atomic_store_u64(s, SLAB_OWNER, table)
+            // Corrupt a byte after remote free; slab_collect(scrub=true) must trap use_after_free.
+            rt_store_u64(b1, 0u64, 0x1234_5678u64)
+            let _ = slab_collect(s, SLAB_CLASS_BOX16, true)
+        })
+    }
+}
+
+test "slab_collect preserves double-free detection for both owner and remote frees" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    let table: u64 = cache_ext()
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        std.r#test.expect_trap_msg("double_free", || {
+            let at: u64 = slab_chunk_new()
+            assert at != 0u64
+            let s: u64 = at + SLAB_BYTES
+            slab_clear(s)
+            slab_set_class(s, SLAB_CLASS_BOX16)
+            rt_atomic_store_u64(s, SLAB_OWNER, table)
+            let b0: u64 = slab_pop(s, SLAB_CLASS_BOX16, false)
+            let _ = slab_pop(s, SLAB_CLASS_BOX16, false)
+            rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+            slab_give(SLAB_CLASS_BOX16, b0, false)
+            rt_atomic_store_u64(s, SLAB_OWNER, table)
+            assert slab_collect(s, SLAB_CLASS_BOX16, false) == 1u64
+            // b0 is now on SLAB_FREE (SLAB_BITS set); freeing it locally must trap double_free.
+            slab_give_own(table, s, SLAB_CLASS_BOX16, b0, false)
+        })
+        std.r#test.expect_trap_msg("double_free", || {
+            let at: u64 = slab_chunk_new()
+            assert at != 0u64
+            let s: u64 = at + SLAB_BYTES
+            slab_clear(s)
+            slab_set_class(s, SLAB_CLASS_BOX16)
+            rt_atomic_store_u64(s, SLAB_OWNER, table)
+            let b0: u64 = slab_pop(s, SLAB_CLASS_BOX16, false)
+            let _ = slab_pop(s, SLAB_CLASS_BOX16, false)
+            rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+            slab_give(SLAB_CLASS_BOX16, b0, false)
+            rt_atomic_store_u64(s, SLAB_OWNER, table)
+            assert slab_collect(s, SLAB_CLASS_BOX16, false) == 1u64
+            // Freeing b0 remotely while listed after collect must trap double_free.
+            rt_atomic_store_u64(s, SLAB_OWNER, 8u64)
+            slab_give(SLAB_CLASS_BOX16, b0, false)
+        })
+    }
+}
+
+test "concurrent abandon, remote-free, and ROOT_SLAB_SHARED adoption races leave zero leaked chunks" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    let _ = rt_sanitize_flags()
+    if rt_nocache_enabled() || rt_guard_active() { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            provide { std.r#test.TrapChild } { let _ = std.r#test.TrapChild.alarm(120u32) }
+            if false { let _ = blood_rt_slab_reuse_adopt_entry(0u64) }
+            let entry_raw: u64 = std.ffi.CFn.raw(provide { SrReuseSym } { SrReuseSym.adopt_entry() })
+            buf_flush()
+            let base_live: u64 = rt_atomic_load_u64(root_at(ROOT_SLAB_LIVE), 0u64)
+            let per_prod: u64 = 1200u64
+            let n_pairs: u64 = 4u64
+            let total: u64 = per_prod * n_pairs
+
+            // Run waves across all three slab classes, racing short-lived producers abandoning slabs
+            // against consumers remotely freeing blocks and next-wave producers adopting from ROOT_SLAB_SHARED.
+            for wave: u64 in 0..3u64 {
+                let k: u64 = wave % SLAB_ALL_CLASSES
+                let slots: u64 = sr_host_zero(total << 3u64)
+                let pargs: u64 = sr_host_zero(n_pairs * SR_A_BYTES)
+                let cargs: u64 = sr_host_zero(n_pairs * SR_A_BYTES)
+                let ptids: Vec<u64> = Vec.with_capacity(n_pairs)
+                let ctids: Vec<u64> = Vec.with_capacity(n_pairs)
+                for i: u64 in 0..n_pairs {
+                    let pa: u64 = pargs + i * SR_A_BYTES
+                    rt_store_u64(pa, SR_M_KIND, 1u64)
+                    rt_store_u64(pa, SR_M_CLASS, k)
+                    rt_store_u64(pa, SR_M_SLOTS, slots)
+                    rt_store_u64(pa, SR_M_START, i * per_prod)
+                    rt_store_u64(pa, SR_M_COUNT, per_prod)
+                    let ca: u64 = cargs + i * SR_A_BYTES
+                    rt_store_u64(ca, SR_M_KIND, 2u64)
+                    rt_store_u64(ca, SR_M_CLASS, k)
+                    rt_store_u64(ca, SR_M_SLOTS, slots)
+                    rt_store_u64(ca, SR_M_START, i * per_prod)
+                    rt_store_u64(ca, SR_M_COUNT, per_prod)
+                    ptids.push(sr_spawn_raw(entry_raw, pa))
+                    ctids.push(sr_spawn_raw(entry_raw, ca))
+                }
+                for i: u64 in 0..n_pairs {
+                    provide { ThreadSys } { assert ThreadSys.join(thread_ptr(ptids[i]), std.Option.None) == 0i32 }
+                    provide { ThreadSys } { assert ThreadSys.join(thread_ptr(ctids[i]), std.Option.None) == 0i32 }
+                }
+                rt_free_host(cargs)
+                rt_free_host(pargs)
+                rt_free_host(slots)
+            }
+            buf_flush()
+            if !rt_scrub_enabled() {
+                assert rt_atomic_load_u64(root_at(ROOT_SLAB_LIVE), 0u64) == base_live
+            }
+            assert (std.rt.atomic_load_at<u64>(root_at(ROOT_SLAB_SHARED), std.sync.Ordering.Acquire) & SLAB_SHARED_PTR_MASK) == 0u64
+        })?
+        let sig: i32 = status & 127i32
+        let code: i32 = (status >> 8i32) & 255i32
+        if sig != 0i32 || code != 0i32 || msg.len() != 0u64 {
+            std.test.fail_msg("slab_reuse concurrent abandon/adopt child failed (code=${code}, sig=${sig}): ${msg}")
+        }
+    }
+}
+
+test "two-size cross-thread Box<u64> scaling (10k vs 100k, 1 live per 500) keeps slab count and RSS bounded" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    let _ = rt_sanitize_flags()
+    if rt_nocache_enabled() || rt_guard_active() { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            provide { std.r#test.TrapChild } { let _ = std.r#test.TrapChild.alarm(120u32) }
+            let (slabs_10k, chunks_10k, rss_10k): (u64, u64, u64) = sr_run_cross_thread_rounds(SLAB_CLASS_BOX16, 10000u64)
+            let (slabs_100k, chunks_100k, rss_100k): (u64, u64, u64) = sr_run_cross_thread_rounds(SLAB_CLASS_BOX16, 100000u64)
+            // Without reuse, 100,000 rounds pins 100 slabs (10x of 10k). With reuse, 200 live boxes
+            // fit in a handful of reused slabs regardless of the 10x increase in round count.
+            assert slabs_10k <= 8u64
+            assert slabs_100k <= 12u64
+            if !rt_scrub_enabled() {
+                assert chunks_100k <= chunks_10k + 2u64
+                if rss_10k > 0u64 && rss_100k > 0u64 {
+                    assert rss_100k <= rss_10k + 8388608u64
+                }
+            }
+            // Also verify 32-byte and 64-byte classes reuse slabs under cross-thread churn.
+            let (slabs32, _, _): (u64, u64, u64) = sr_run_cross_thread_rounds(0u64, 20000u64)
+            let (slabs64, _, _): (u64, u64, u64) = sr_run_cross_thread_rounds(1u64, 20000u64)
+            assert slabs32 <= 16u64
+            assert slabs64 <= 16u64
+        })?
+        let sig: i32 = status & 127i32
+        let code: i32 = (status >> 8i32) & 255i32
+        if sig != 0i32 || code != 0i32 || msg.len() != 0u64 {
+            std.test.fail_msg("slab_reuse scaling child failed (code=${code}, sig=${sig}): ${msg}")
+        }
+    }
+}

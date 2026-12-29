@@ -579,6 +579,7 @@ priv fn slab_clear(s: u64) {
     rt_store_u64(s, SLAB_FREE, 0u64)
     rt_store_u64(s, SLAB_BUMP, SLAB_HEADER)
     rt_atomic_store_u64(s, SLAB_REMOTE, 0u64)
+    slab_reuse_clear(s)
     for w: u64 in 0..SLAB_BITS_WORDS { rt_atomic_store_u64(s, SLAB_BITS + (w << 3u64), 0u64); rt_atomic_store_u64(s, SLAB_RFREED + (w << 3u64), 0u64) }
 }
 
@@ -726,43 +727,32 @@ priv fn slab_pop(s: u64, k: u64, scrub: bool) -> u64 {
     }
 }
 
-/// The first of class `k`'s filled slabs, among the next [[SLAB_SCAN]], every block of which came
-/// back; zero when none did, and the ring then starts the next look where this one stopped.
-@overflow(trap)
-priv fn slab_find_empty(table: u64, k: u64) -> u64 {
-    let cell: u64 = slab_cell(k, SLAB_FULL)
-    let head: u64 = rt_load_u64(table, cell)
-    if head == 0u64 { 0u64 } else {
-        loop (s: u64 = head, left: u64 = SLAB_SCAN) {
-            if left == 0u64 { rt_store_u64(table, cell, s); break 0u64 }
-            else if slab_empty(s) { break s }
-            else {
-                let next: u64 = rt_load_u64(s, SLAB_NEXT)
-                if next == head { break 0u64 } else { continue(next, left - 1u64) }
-            }
-        }
-    }
-}
-
-/// The slab class `k` carves from next: one with listed blocks, else a filled one all of whose
-/// blocks came back, else a new slab; zero when none could be had. Under `scrub` a slab's listed
-/// blocks are checked before a reset forgets them.
+/// The slab class `k` carves from next: one with listed blocks, else a filled one all or >= 25% of
+/// whose blocks came back, else an adopted shared slab, else a new slab; zero when none could be
+/// had. Under `scrub` a slab's listed blocks are checked before a reset forgets them.
 @cold
 @overflow(trap)
 priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
     let avail: u64 = rt_load_u64(table, slab_cell(k, SLAB_AVAIL))
     if avail != 0u64 {
         ring_unlink(table, k, SLAB_AVAIL, avail)
-        if slab_empty(avail) { slab_check_listed(avail, k, scrub); slab_clear(avail) }
+        if slab_empty(avail) {
+            slab_check_listed(avail, k, scrub)
+            slab_clear(avail)
+        } else if slab_worth_collect(avail, k) {
+            let _ = slab_collect(avail, k, scrub)
+        }
         avail
     } else {
-        let empty: u64 = slab_find_empty(table, k)
-        if empty != 0u64 {
-            ring_unlink(table, k, SLAB_FULL, empty)
-            slab_check_listed(empty, k, scrub)
-            slab_clear(empty)
-            empty
-        } else { slab_fresh(table, k, scrub) }
+        let reused: u64 = if rt_load_u64(table, slab_cell(k, SLAB_FULL)) != 0u64 {
+            slab_find_reusable(table, k, scrub)
+        } else { 0u64 }
+        if reused != 0u64 {
+            reused
+        } else {
+            let adopted: u64 = if slab_shared_nonempty() { slab_adopt(table, k, scrub) } else { 0u64 }
+            if adopted != 0u64 { adopted } else { slab_fresh(table, k, scrub) }
+        }
     }
 }
 
@@ -838,16 +828,7 @@ priv fn slab_give(k: u64, addr: u64, scrub: bool) {
     if slab_foreign(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
     let table: u64 = tls_get(TLS_BUF_EXT)
     if slab_owned(s, table) { slab_give_own(table, s, k, addr, scrub) }
-    else {
-        if slab_give_remote_freed(s, addr, k) || slab_mark_remote(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-        // Dekker pair with `slab_give_own` and `cache_drain_batch_small`: publish `SLAB_RFREED` before re-checking `SLAB_BITS`
-        // so a racing owner+remote double-free cannot both miss and fire `slab_empty` 1 block early.
-        std.sync.fence(std.sync.Ordering.SeqCst)
-        if slab_listed(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-        if scrub { rt_scrub_fill(addr, slab_block_bytes(k)) }
-        let prev: i64 = rt_atomic_add_i64(s, SLAB_REMOTE, 1)
-        if prev == -1 { slab_release(s) }
-    }
+    else { slab_give_remote(s, k, addr, scrub) }
 }
 
 /// Whether a free of block `addr` from another thread is a double free, setting its [[SLAB_RFREED]]
@@ -915,19 +896,7 @@ priv fn slab_finish_own_run(table: u64, s: u64, k: u64, free_head: u64, cnt: u64
 /// happens before that peer's release. A peer's free never writes the owner word, and its owner
 /// check answers no on either side of the clear, since its table is not this thread's.
 @overflow(trap)
-priv fn slab_abandon(s: u64) {
-    slab_check_listed(s, slab_class(s), rt_scrub_enabled())
-    let out: u64 = rt_load_u64(s, SLAB_OUT)
-    rt_atomic_store_u64(s, SLAB_OWNER, 0u64)
-    if rt_atomic_add_i64(s, SLAB_REMOTE, 0 - out.to_i64()) == out.to_i64() {
-        slab_release(s)
-    } else {
-        // Live blocks stay out of an ownerless slab: their frees land on threads that are not this
-        // slab's owner, so no one may splice them into a TLS free list. Latching here covers a
-        // single-threaded run (`BLOOD_THREADS=1`), where no worker ever spawned.
-        rt_latch_slow_free()
-    }
-}
+priv fn slab_abandon(s: u64) { slab_abandon_reuse(s) }
 
 /// Abandons every slab on class `k`'s ring `list`, reading each one's neighbour first: an
 /// abandoned slab may go back to the host at once.
