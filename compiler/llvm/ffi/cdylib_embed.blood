@@ -121,9 +121,10 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
 /// destructors use, runs first. It appends on every call, so `@__blood_arena_attached` keeps it to
 /// one registration. It also runs inside `exit()`, before `atexit` handlers that may still call in,
 /// so the main thread, whose memory the process gives back anyway, is marked but never registered.
-pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
+pub fn write_thread_arena_attach(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
     if target_is_darwin(target) {
-        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n  br i1 %has, label %done, label %mark\n")
+        let attached_call = rt_tls_addr_call(mode, target, "@__blood_arena_attached")
+        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  %ap = ${attached_call}\n  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n  br i1 %has, label %done, label %mark\n")
         out.push("mark:\n  store i8 1, ptr %ap, align 1\n  %mn = call i32 @pthread_main_np()\n  %main = icmp ne i32 %mn, 0\n  br i1 %main, label %done, label %bind\n")
         out.push("bind:\n  call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)\n  br label %done\ndone:\n  ret void\n}\n\n")
         return
@@ -208,12 +209,12 @@ pub fn write_embed_api(mut out: str, target: LlvmTarget, buf_flush: Option<UnitS
 /// Thread-exit hook globals, `@__blood_arena_thread_attach`, and `@__blood_arena_thread_dtor`,
 /// shared by every native runtime-owning image ([[thread_exit_hook]]).
 priv fn write_thread_exit_runtime(
-    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+    mut out: str, link: str, mode: RtMode, target: LlvmTarget, buf_flush: Option<UnitSym>,
 ) {
     // Only `@__blood_arena_thread_attach` is called from other units; the key/FLS state and
     // destructor stay unit-private like `@__blood_altstack_key` and `@__blood_altstack_dtor`.
     write_embed_globals(mut out, "private ", target)
-    write_thread_arena_attach(mut out, link, target)
+    write_thread_arena_attach(mut out, link, mode, target)
     write_thread_arena_dtor(mut out, "private ", target, buf_flush)
 }
 
@@ -222,7 +223,7 @@ priv fn write_thread_exit_runtime(
 pub fn write_cdylib_embed_runtime(
     mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
 ) {
-    write_thread_exit_runtime(mut out, link, target, buf_flush)
+    write_thread_exit_runtime(mut out, link, RtMode.Library, target, buf_flush)
     write_trap_guard_reset(mut out, link)
     write_embed_api(mut out, target, buf_flush)
 }

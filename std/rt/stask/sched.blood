@@ -87,6 +87,10 @@ priv const S_LIVE_TRIMMED: u64 = 1728u64
 priv const S_LIVE_SLAB_IDX: u64 = 1736u64
 priv const S_LIVE_STACK_IDX: u64 = 1744u64
 priv const S_LIVE_SAW_WORK: u64 = 1752u64
+/// Plain `u64` flags parsed once in [[task_sched_make]]: `1` when `BLOOD_STASK_MIGRATE=1` (and
+/// `width > 1`) or `BLOOD_STASK_TLS_CHECK=1` is active, else `0`.
+priv const S_MIGRATE: u64 = 1760u64
+priv const S_TLS_CHECK: u64 = 1768u64
 priv const S_BYTES: u64 = 1792u64
 
 /// Layout of one slab descriptor in [[S_SLABS_AT]]: `{ base, count, stride, usable }`.
@@ -208,14 +212,61 @@ priv fn worker_pop(w: u64) -> u64 { queue_pop(w + W_LOCK, w + W_HEAD, w + W_TAIL
 @overflow(wrap)
 priv fn inject_pop(s: u64) -> u64 { queue_pop(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN) }
 
-/// Makes `t` runnable: next on this worker, or shared when the caller is no worker.
+/// Pops the first task from `S_INJ` that did not last run on `w` (used when `S_MIGRATE != 0`).
+@cold
+@overflow(wrap)
+priv fn inject_pop_migrate(s: u64, w: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.SeqCst) == 0u64 { return 0u64 }
+    task_spin_lock(s + S_INJ_LOCK)
+    let (prev, cur): (u64, u64) = (0u64, rt_load_u64(s, S_INJ_HEAD))
+    while cur != 0u64 && rt_load_u64(cur, T_LAST_WORKER) == w {
+        prev = cur
+        cur = rt_load_u64(cur, T_NEXT)
+    }
+    if cur != 0u64 {
+        let next = rt_load_u64(cur, T_NEXT)
+        if prev == 0u64 { rt_store_u64(s, S_INJ_HEAD, next) } else { rt_store_u64(prev, T_NEXT, next) }
+        if next == 0u64 { rt_store_u64(s, S_INJ_TAIL, prev) }
+        std.rt.atomic_store_at<u64>(s + S_INJ_LEN, rt_load_u64(s, S_INJ_LEN) - 1u64, std.sync.Ordering.SeqCst)
+    }
+    task_spin_unlock(s + S_INJ_LOCK)
+    cur
+}
+
+/// Pops a shared task eligible for `w`. Identical to [[inject_pop]] when `S_MIGRATE == 0`.
+@inline
+@overflow(wrap)
+priv fn inject_pop_for(s: u64, w: u64) -> u64 {
+    if rt_load_u64(s, S_MIGRATE) == 0u64 { inject_pop(s) } else { inject_pop_migrate(s, w) }
+}
+
+/// Whether `S_INJ` contains at least one task whose [[T_LAST_WORKER]] differs from `w`.
+@cold
+@overflow(wrap)
+priv fn inject_has_for(s: u64, w: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.SeqCst) == 0u64 { return false }
+    task_spin_lock(s + S_INJ_LOCK)
+    let cur = rt_load_u64(s, S_INJ_HEAD)
+    while cur != 0u64 && rt_load_u64(cur, T_LAST_WORKER) == w {
+        cur = rt_load_u64(cur, T_NEXT)
+    }
+    task_spin_unlock(s + S_INJ_LOCK)
+    cur != 0u64
+}
+
+/// Makes `t` runnable: next on this worker, or shared when the caller is no worker (or when
+/// `BLOOD_STASK_MIGRATE=1` forces migration through `S_INJ`).
 @overflow(wrap)
 priv fn sched_ready(s: u64, t: u64) {
     if std.os.target_os() == 3u8 { host_ready(s, t); return }
     if stask_measuring(s) { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
     let w = tls_get(TLS_TASK_WORKER)
-    if w == 0u64 {
-        let _ = std.rt.atomic_fetch_add_at<u64>(s + S_STAT_WAKES, 1u64, std.sync.Ordering.Relaxed)
+    if w == 0u64 || rt_load_u64(s, S_MIGRATE) != 0u64 {
+        if w == 0u64 {
+            let _ = std.rt.atomic_fetch_add_at<u64>(s + S_STAT_WAKES, 1u64, std.sync.Ordering.Relaxed)
+        } else {
+            std.rt.atomic_store_at<u64>(w + W_STAT_WAKES, rt_load_u64(w, W_STAT_WAKES) + 1u64, std.sync.Ordering.Relaxed)
+        }
         queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
     } else {
         std.rt.atomic_store_at<u64>(w + W_STAT_WAKES, rt_load_u64(w, W_STAT_WAKES) + 1u64, std.sync.Ordering.Relaxed)
@@ -351,6 +402,20 @@ priv fn sched_has_queued(s: u64) -> bool {
     false
 }
 
+/// Whether a task eligible for `w` waits in a queue (under `S_MIGRATE`, ignores `S_INJ` tasks
+/// that last ran on `w`).
+@overflow(wrap)
+priv fn sched_has_queued_for(s: u64, w: u64) -> bool {
+    if rt_load_u64(s, S_MIGRATE) == 0u64 { return sched_has_queued(s) }
+    if inject_has_for(s, w) { return true }
+    let n = std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.SeqCst)
+    let base = rt_load_u64(s, S_WORKERS)
+    for i in 0u64..n {
+        if std.rt.atomic_load_at<u64>(base + i * W_BYTES + W_LEN, std.sync.Ordering.SeqCst) != 0u64 { return true }
+    }
+    false
+}
+
 /// A new earliest deadline: the keeper must shorten its sleep, or a sleeper must become keeper.
 @overflow(wrap)
 priv fn sched_retime(s: u64) {
@@ -373,12 +438,23 @@ priv fn sched_retime(s: u64) {
 @overflow(wrap)
 priv fn worker_sleep(s: u64, w: u64, mine: bool) -> bool {
     worker_share_stacks(s, w)
+    let held = mine
+    if rt_load_u64(s, S_MIGRATE) != 0u64 && std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.SeqCst) != 0u64 {
+        // Before `w` joins the idle list, wake or start another worker for any migrated task left
+        // behind in `S_INJ` that cannot run on `w`.
+        if held {
+            std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst)
+            held = false
+        }
+        sched_kick(s)
+    }
     idle_push(s, w)
-    if mine { std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst) }
+    if held { std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_NONE, std.sync.Ordering.SeqCst) }
     std.sync.fence(std.sync.Ordering.SeqCst)
     if sched_has_work(s) {
-        // Whoever queued the work may have trusted `w` to look at it, and the workers that run may
-        // never leave their tasks, so without room for `w` the guard has to know.
+        // Whoever queued the work may have trusted `w` to look at it (including a migrated task
+        // with `T_LAST_WORKER == w`), so preserve the Dekker barrier and let `worker_look` hand
+        // off `SEARCH_ON` to a peer or start a fresh worker while `w` is off the idle list.
         if !sched_has_room(s) { guard_ask(s) } else if search_claim(s) {
             // Only the search's holder takes workers off the list, so `w` is still on it.
             let _ = idle_leave(s, w)
@@ -474,7 +550,7 @@ priv fn worker_search(s: u64, w: u64) -> u64 {
     let base = rt_load_u64(s, S_WORKERS)
     loop (round: u64 = 0u64) {
         if round == SCHED_SEARCH_ROUNDS { break 0u64 }
-        let shared = inject_pop(s)
+        let shared = inject_pop_for(s, w)
         if shared != 0u64 { break shared }
         if timer_fire_due(s) {
             let own = std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst)
@@ -518,7 +594,7 @@ priv fn worker_watch(s: u64, w: u64) -> u64 {
         std.rt.atomic_store_at<u64>(s + S_WATCHER, w, std.sync.Ordering.SeqCst)
         std.rt.atomic_store_at<u32>(s + S_SEARCHING, SEARCH_WATCH, std.sync.Ordering.SeqCst)
         std.sync.fence(std.sync.Ordering.SeqCst)
-        if !sched_has_queued(s) { park_u32_timeout_raw(w + W_WAKE, WAKE_NONE, WATCH_NAP_NS) }
+        if !sched_has_queued_for(s, w) { park_u32_timeout_raw(w + W_WAKE, WAKE_NONE, WATCH_NAP_NS) }
         if !std.rt.atomic_cas_at<u32>(s + S_SEARCHING, SEARCH_WATCH, SEARCH_ON, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 {
             // Whoever ended the watch holds this worker's word; wait for it, so it cannot arrive later.
             while std.rt.atomic_load_at<u32>(w + W_WAKE, std.sync.Ordering.SeqCst) != WAKE_WORK {
@@ -560,7 +636,7 @@ priv fn worker_next(s: u64, w: u64) -> u64 {
     }
     if tick % SCHED_FAIR_TICKS == 0u64 {
         let _ = timer_fire_due(s)
-        let shared = inject_pop(s)
+        let shared = inject_pop_for(s, w)
         if shared != 0u64 { return shared }
         let queued = worker_pop(w)
         if queued != 0u64 { return queued }
@@ -583,7 +659,29 @@ priv fn worker_look(s: u64, w: u64, held: bool) -> u64 {
             if mine { search_release(s) }
             break t
         }
-        let next = worker_sleep(s, w, mine)
+        let sleep_mine = mine
+        if sleep_mine && rt_load_u64(s, S_MIGRATE) != 0u64
+            && std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.SeqCst) != 0u64
+        {
+            // Migrated tasks remain in `S_INJ` with `T_LAST_WORKER == w`. Hand `SEARCH_ON` to an
+            // idle peer or start a fresh worker so `t` migrates even if peers are busy; fall back
+            // to running `t` locally only if the thread limit was exhausted.
+            let other = idle_pop(s)
+            if other != 0u64 {
+                std.rt.atomic_store_at<u32>(other + W_WAKE, WAKE_WORK, std.sync.Ordering.SeqCst)
+                std.rt.wake_one_u32_raw(other + W_WAKE)
+                sleep_mine = false
+            } else if worker_start(s) {
+                sleep_mine = false
+            } else {
+                let fallback = inject_pop(s)
+                if fallback != 0u64 {
+                    search_release(s)
+                    break fallback
+                }
+            }
+        }
+        let next = worker_sleep(s, w, sleep_mine)
         // A worker that slept has moved on, as one that took a task has.
         std.rt.atomic_store_at<u64>(w + W_TICK, rt_load_u64(w, W_TICK) + 1u64, std.sync.Ordering.Relaxed)
         continue(next)
@@ -610,7 +708,7 @@ priv fn worker_glance(s: u64, w: u64) -> u64 {
     let own = std.rt.atomic_swap_at<u64>(w + W_NEXT, 0u64, std.sync.Ordering.SeqCst)
     if own != 0u64 { return own }
     let queued = worker_pop(w)
-    if queued != 0u64 { queued } else { inject_pop(s) }
+    if queued != 0u64 { queued } else { inject_pop_for(s, w) }
 }
 
 /// Ensures `t` is in [[LIVE_RUN]] before a worker resumes its stack, waiting out any concurrent
@@ -684,9 +782,13 @@ priv fn worker_run(first: u64) {
                 std.rt.atomic_store_at<u64>(cur_w + W_CUR_TASK, t, std.sync.Ordering.Release)
                 std.rt.atomic_store_at<u64>(cur_w + W_STAT_TURNS, rt_load_u64(cur_w, W_STAT_TURNS) + 1u64, std.sync.Ordering.Relaxed)
             }
+            if rt_load_u64(s, S_TLS_CHECK) != 0u64 { stask_tls_check() }
             provide { TaskSwitchSys } { TaskSwitchSys.resume(t) }
+            if rt_load_u64(s, S_TLS_CHECK) != 0u64 { stask_tls_check() }
             // The task may have given this thread's block away, so ask again whose it is.
             let own = tls_get(TLS_TASK_WORKER)
+            let migrate = rt_load_u64(s, S_MIGRATE) != 0u64
+            if migrate { rt_store_u64(t, T_LAST_WORKER, own) }
             if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_CUR_TASK, 0u64, std.sync.Ordering.Release) }
             if measuring {
                 let t1 = std.rt.monotonic_ns()
@@ -705,12 +807,18 @@ priv fn worker_run(first: u64) {
                     break
                 }
                 live_resume_enter(t)
+                if migrate && own != 0u64 {
+                    if measuring { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
+                    queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
+                    sched_kick(s)
+                    break
+                }
                 continue
             }
             if act != TASK_ACT_YIELD {
                 if own != 0u64 { std.rt.atomic_store_at<u64>(own + W_STAT_DONE, rt_load_u64(own, W_STAT_DONE) + 1u64, std.sync.Ordering.Relaxed) }
                 task_finish(s, own, t)
-            } else if own == 0u64 || std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.Relaxed) != 0u64 {
+            } else if own == 0u64 || migrate || std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.Relaxed) != 0u64 {
                 if measuring { rt_store_u64(t, T_ENQUEUED_NS, std.rt.monotonic_ns()) }
                 queue_push(s + S_INJ_LOCK, s + S_INJ_HEAD, s + S_INJ_TAIL, s + S_INJ_LEN, t)
                 sched_kick(s)
@@ -1275,6 +1383,7 @@ priv fn task_record_init(t: u64) {
     rt_store_u64(t, T_PARKED_AT, 0u64)
     rt_store_u64(t, T_ENQUEUED_NS, 0u64)
     std.rt.atomic_store_at<u32>(t + T_LIVE_STATE, LIVE_RUN, std.sync.Ordering.Release)
+    rt_store_u64(t, T_LAST_WORKER, 0u64)
     if std.os.target_os() == 3u8 { rt_store_u64(stack_foot(t), 0u64, STACK_FOOT) }
 }
 
@@ -1449,6 +1558,18 @@ pub fn task_sched_ready() -> bool {
     if state >= TASK_STATE_ON { state == TASK_STATE_ON } else { task_sched_start() }
 }
 
+/// Whether `BLOOD_STASK_MIGRATE=1` is active on the running stackful-task scheduler.
+pub fn task_migrate_active() -> bool {
+    let s = task_sched()
+    s != 0u64 && rt_load_u64(s, S_MIGRATE) != 0u64
+}
+
+/// Whether `BLOOD_STASK_TLS_CHECK=1` is active on the running stackful-task scheduler.
+pub fn task_tls_check_active() -> bool {
+    let s = task_sched()
+    s != 0u64 && rt_load_u64(s, S_TLS_CHECK) != 0u64
+}
+
 @inline
 @overflow(wrap)
 priv fn task_sched() -> u64 {
@@ -1510,6 +1631,9 @@ priv fn task_sched_make() -> u64 {
     rt_store_u64(s, S_STALL_MS, STASK_DEFAULT_STALL_MS)
     rt_store_u64(s, S_COARSE_MS, std.rt.monotonic_ns() / 1_000_000u64)
     rt_store_u64(s, S_LIVE_TRIM_AT, std.u64.MAX)
+    let env = rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())
+    rt_store_u64(s, S_MIGRATE, if width > 1u64 && env_has(env, "BLOOD_STASK_MIGRATE=1") { 1u64 } else { 0u64 })
+    rt_store_u64(s, S_TLS_CHECK, if env_has(env, "BLOOD_STASK_TLS_CHECK=1") { 1u64 } else { 0u64 })
     // Worker threads allocate, so settle how a foreign free reaches its owner first.
     rt_latch_slow_free()
     stask_install_sigquit()

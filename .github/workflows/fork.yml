@@ -54,6 +54,11 @@ jobs:
           "$RUNNER_TEMP/seed/blood" build --dev blood.drive.main -o "$RUNNER_TEMP/tc/blood"
           "$RUNNER_TEMP/tc/blood" build --std-store "$RUNNER_TEMP/tc/std-store"
           "$RUNNER_TEMP/tc/blood" --version
+      - name: Verify StackTasks TLS safety (source and binary scanners)
+        run: |
+          python3 -m unittest discover -s tools/stask-check -p 'test_*.py' -v
+          python3 tools/stask-check/check_source.py --repo .
+          python3 tools/stask-check/check_binary.py "$RUNNER_TEMP/tc/std-store"
       - name: Keep the compiler for this commit
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -94,6 +99,7 @@ jobs:
           fi
           cd tools/net-idle
           "$RUNNER_TEMP/tc/blood" build idle.main --release -o "$RUNNER_TEMP/net-idle"
+          python3 "$GITHUB_WORKSPACE/tools/stask-check/check_binary.py" "$RUNNER_TEMP/net-idle"
           ./run.sh "$RUNNER_TEMP/net-idle"
       - name: Test the language server
         if: matrix.platform == 'linux-x86_64'
@@ -107,6 +113,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           "$RUNNER_TEMP/tc/blood" test --tsan --timeout 300 std/tasks_stack_tests.blood std/tasks_stack_net_tests.blood
+      - name: Test tasks with forced migration and TLS checks
+        env:
+          BLOOD_STASK_MIGRATE: 1
+          BLOOD_STASK_TLS_CHECK: 1
+        run: |
+          "$RUNNER_TEMP/tc/blood" test --timeout 300 std/rt std/sync std/tasks_stack_tests.blood
+      - name: Test tasks with forced migration, TLS checks, and the race detector
+        if: runner.os == 'Linux'
+        env:
+          BLOOD_STASK_MIGRATE: 1
+          BLOOD_STASK_TLS_CHECK: 1
+        run: |
+          "$RUNNER_TEMP/tc/blood" test --tsan --timeout 300 std/rt/stask/stask_tests.blood std/sync std/tasks_stack_tests.blood
       - name: Test tasks with freed memory scrubbed
         env:
           BLOOD_RT_SCRUB: 1

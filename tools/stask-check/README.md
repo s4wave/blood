@@ -18,6 +18,7 @@ Binary scanner (disassembles an ELF or Mach-O binary via `llvm-objdump` or
 slots used after a task-switch call):
 
 ```sh
+python3 tools/stask-check/check_binary.py path/to/std-store
 python3 tools/stask-check/check_binary.py path/to/binary
 python3 tools/stask-check/check_binary.py --arch x86-64 --disasm dump.s
 python3 tools/stask-check/check_binary.py --arch arm64 --disasm dump.s

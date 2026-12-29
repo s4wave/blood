@@ -15,11 +15,28 @@ test "a stackful task's thread-local list names every hot-lease word" {
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 15u64) * 8u64 <= TASK_CTX_BYTES
     assert TASK_CTX_BYTES <= T_NEXT && T_PACKET + JOB_INLINE <= TASK_REC_BYTES
     assert T_PACKET + JOB_INLINE <= T_PARKED_AT && T_PARKED_AT + 8u64 <= T_ENQUEUED_NS
-    assert T_ENQUEUED_NS + 8u64 <= T_CLASS && T_CLASS + 8u64 <= T_LIVE_STATE && T_LIVE_STATE + 4u64 <= TASK_REC_BYTES
+    assert T_ENQUEUED_NS + 8u64 <= T_CLASS && T_CLASS + 8u64 <= T_LIVE_STATE && T_LIVE_STATE + 8u64 <= T_LAST_WORKER && T_LAST_WORKER + 8u64 <= TASK_REC_BYTES
     assert W_FREE_TAIL + 8u64 <= W_BUDGET && W_BUDGET + 8u64 <= W_WAKE
     assert W_LOOKED + 8u64 <= W_STAT_TURNS && W_STALL_LOGGED + 8u64 <= W_BYTES
     assert S_COARSE_MS >= 832u64 && S_HIST_DELAY + S_HIST_BUCKETS * 8u64 <= S_FAULT_SEGV_CHAIN
-    assert S_FAULT_BUS_CHAIN + 8u64 <= S_BLOCK && S_BLOCK + 8u64 <= S_POOLS && S_LIVE_SAW_WORK + 8u64 <= S_BYTES
+    assert S_FAULT_BUS_CHAIN + 8u64 <= S_BLOCK && S_BLOCK + 8u64 <= S_POOLS && S_LIVE_SAW_WORK + 8u64 <= S_MIGRATE
+    assert S_MIGRATE + 8u64 <= S_TLS_CHECK && S_TLS_CHECK + 8u64 <= S_BYTES
+
+    let mask: u64 = 0u64
+    for i in 0u64..TASK_TLS_WORDS.len() {
+        let bit = 1u64 << (TASK_TLS_WORDS[i] / 8u64)
+        assert (mask & bit) == 0u64
+        mask = mask | bit
+    }
+    for i in 0u64..TASK_THREAD_TLS_WORDS.len() {
+        let bit = 1u64 << (TASK_THREAD_TLS_WORDS[i] / 8u64)
+        assert (mask & bit) == 0u64
+        mask = mask | bit
+    }
+    assert mask == STASK_TLS_ALLOW_MASK
+    for unlisted in [192u64, 208u64, 232u64, 248u64, TLS_DET_SCHED, TLS_PREEMPT_PTR, TLS_STEPS_RESERVE, TLS_CONTRACT_STEPS, 376u64, 400u64, 480u64, TLS_TASK_PIN] {
+        assert (STASK_TLS_ALLOW_MASK & (1u64 << (unlisted / 8u64))) == 0u64
+    }
 }
 
 /// Checks one bucket's links against `order`, the parked tasks from first to last on every address.
@@ -80,12 +97,14 @@ test "a parking bucket keeps a queue for each address through random parks and w
     rt_free_host(base)
 }
 
-/// Minimal POSIX pipe/dup helpers for task-dump and `SIGQUIT` tests.
+/// Minimal POSIX pipe/dup/setenv/bsearch helpers for stask tests.
 @target(os: "linux", os: "macos")
 priv shareable extern service StaskTestPosix {
     fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
     fn dup(fd: i32) -> i32 = "dup";
     fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
+    fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
+    fn bsearch(key: u64, base: u64, count: u64, size: u64, order: |u64, u64| -> i32) -> u64 = "bsearch";
 }
 
 /// Reads all bytes available from `raw` until EOF (up to `max_bytes`).
@@ -145,6 +164,127 @@ priv fn stask_test_workload() {
             std.tasks.Task.join_ok(move waiter)
         }
     }
+}
+
+test "BLOOD_STASK_MIGRATE=1 migrates unpinned tasks across workers while keeping pinned tasks on their OS thread" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_STATE), std.sync.Ordering.Acquire) != TASK_STATE_OFF { return }
+    let (status, stderr) = provide { std.test.TrapChild, std.os.Libc } {
+        std.test.child_report(|| -> () {
+            let rc = provide { StaskTestPosix } { StaskTestPosix.setenv("BLOOD_STASK_MIGRATE", "1", 1i32) }
+            assert rc == 0i32
+            let width = provide { std.os.Libc } { pool_width() }
+            provide { std.tasks.StackTasks } {
+                assert task_sched_ready()
+                if width > 1u64 {
+                    assert task_migrate_active()
+                }
+                let ping = std.sync.Channel.new<u64>(0)
+                let pong = std.sync.Channel.new<u64>(0)
+                let pin_ch = std.sync.Channel.new<u64>(0)
+                scope {
+                    let unpinned = fork {
+                        let prev_w = tls_get(TLS_TASK_WORKER)
+                        let prev_tls = rt_tls_addr<RtTls>()
+                        assert prev_w != 0u64
+                        for _ in 0u64..16u64 {
+                            task_yield()
+                            let now_w = tls_get(TLS_TASK_WORKER)
+                            let now_tls = rt_tls_addr<RtTls>()
+                            assert now_w != 0u64
+                            if width > 1u64 {
+                                assert now_w != prev_w
+                                assert now_tls != prev_tls
+                            }
+                            prev_w = now_w
+                            prev_tls = now_tls
+                        }
+                        for i in 0u64..12u64 {
+                            let _ = ping.send(i)
+                            let .Ok(v) = try pong.recv() else { assert false; break }
+                            assert v == i
+                            let now_w = tls_get(TLS_TASK_WORKER)
+                            let now_tls = rt_tls_addr<RtTls>()
+                            if width > 1u64 {
+                                assert now_w != prev_w
+                                assert now_tls != prev_tls
+                            }
+                            prev_w = now_w
+                            prev_tls = now_tls
+                        }
+                    }
+                    let peer = fork {
+                        for _ in 0u64..12u64 {
+                            let .Ok(v) = try ping.recv() else { assert false; break }
+                            let _ = pong.send(v)
+                        }
+                    }
+                    let pinned = fork {
+                        let found = provide { StaskTestPosix } {
+                            StaskTestPosix.bsearch(8u64, 64u64, 1u64, 8u64, |_k, _v| -> i32 {
+                                assert tls_get(TLS_TASK_PIN) > 0u64
+                                let tls0 = rt_tls_addr<RtTls>()
+                                for _ in 0u64..6u64 {
+                                    task_yield()
+                                    assert rt_tls_addr<RtTls>() == tls0
+                                }
+                                let .Ok(got) = try pin_ch.recv() else { assert false; return 0i32 }
+                                assert got == 99u64
+                                assert rt_tls_addr<RtTls>() == tls0
+                                0i32
+                            })
+                        }
+                        assert found == 64u64
+                    }
+                    let wake_pinned = fork {
+                        task_yield()
+                        let _ = pin_ch.send(99u64)
+                    }
+                    std.tasks.Task.join_ok(move unpinned)
+                    std.tasks.Task.join_ok(move peer)
+                    std.tasks.Task.join_ok(move pinned)
+                    std.tasks.Task.join_ok(move wake_pinned)
+                }
+                std.sync.Channel.release(move ping)
+                std.sync.Channel.release(move pong)
+                std.sync.Channel.release(move pin_ch)
+            }
+        })?
+    }
+    assert status == 0i32 && stderr == ""
+}
+
+test "BLOOD_STASK_TLS_CHECK=1 passes clean runs and traps on non-zero unlisted RtTls words" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_TASK_STATE), std.sync.Ordering.Acquire) != TASK_STATE_OFF { return }
+    let (clean_status, clean_err) = provide { std.test.TrapChild, std.os.Libc } {
+        std.test.child_report(|| -> () {
+            let rc = provide { StaskTestPosix } { StaskTestPosix.setenv("BLOOD_STASK_TLS_CHECK", "1", 1i32) }
+            assert rc == 0i32
+            stask_test_workload()
+            assert task_tls_check_active()
+        })?
+    }
+    assert clean_status == 0i32 && clean_err == ""
+
+    let (trap_status, trap_err) = provide { std.test.TrapChild, std.os.Libc } {
+        std.test.child_report(|| -> () {
+            let rc = provide { StaskTestPosix } { StaskTestPosix.setenv("BLOOD_STASK_TLS_CHECK", "1", 1i32) }
+            assert rc == 0i32
+            provide { std.tasks.StackTasks } {
+                scope {
+                    let t = fork {
+                        // Word 50 (offset 400) is in the free tail (376..480) and must stay zero.
+                        tls_set(400u64, 0xDEAD_BEEF_CAFE_BABEu64)
+                        task_yield()
+                    }
+                    std.tasks.Task.join_ok(move t)
+                }
+            }
+        })?
+    }
+    assert trap_status != 0i32
+    assert stask_test_contains(trap_err, "blood: unlisted RtTls word non-zero at task switch: offset=400 value=0xdeadbeefcafebabe")
 }
 
 test "stask_log2_bucket maps nanosecond durations into 0..31" {

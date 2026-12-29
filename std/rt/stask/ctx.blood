@@ -40,6 +40,23 @@ pub const TASK_TLS_WORDS: [u64; 25] = [
     264u64, 272u64, TLS_MASK_DEPTH, TLS_CONT_STATE,
     TLS_JOB_ID, TLS_CONT_END, TLS_LOCKDEP, TLS_TASK,
 ]
+/// The [[RtTls]] words owned by the OS worker thread rather than any running task: sanitizer and
+/// profiler state, buffer and 16-byte box caches, host CPU cache, job-id stride, cached net wake
+/// cell, and the thread's worker pointer. Everything in [[TASK_TLS_WORDS]] or here is allowlisted
+/// by `BLOOD_STASK_TLS_CHECK=1`; every other word in [[RtTls]] (including [[TLS_TASK_PIN]] and
+/// free slots `376..480`) must be `0` at every unpinned task switch.
+priv const TASK_THREAD_TLS_WORDS: [u64; 16] = [
+    TLS_FLAGS, TLS_BUF_HEAD_0, TLS_BUF_HEAD_1, TLS_BUF_EXT, TLS_HOST_CPU,
+    TLS_PROF_FLUSHED_ALLOCS, TLS_PROF_FLUSHED_BYTES, TLS_PROF_FLUSHED_COPIES,
+    TLS_PROF_SITES, TLS_PROF_STATE,
+    TLS_JOB_ID_CUR, TLS_JOB_ID_END, TLS_BOX_HEAD_16, TLS_BOX_DEPTH_16,
+    TLS_NET_WAKE, TLS_TASK_WORKER,
+]
+/// Bitmask of the 41 allowlisted [[RtTls]] word indices (`0..63`): the 25 task-swapped words in
+/// [[TASK_TLS_WORDS]] plus the 16 thread-owned words in [[TASK_THREAD_TLS_WORDS]]. Verified by
+/// `stask_tests.blood` against both arrays so they cannot drift.
+priv const STASK_TLS_ALLOW_MASK: u64 = 0x6000_47FE_5AFF_FFFFu64
+
 /// Where [[TLS_TASK]]'s saved word sits, seeded with the task's own address before its first run.
 priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 24u64 * 8u64
 /// Where [[TLS_LOCKDEP]]'s saved word sits, seeded with [[LOCKDEP_TLS_OFF]]: a held-lock list is 4 KiB
@@ -85,6 +102,9 @@ priv const T_ENQUEUED_NS: u64 = 512u64
 priv const T_CLASS: u64 = 520u64
 /// Live parked-stack trim state (`u32`, atomic): a `LIVE_*` constant.
 priv const T_LIVE_STATE: u64 = 528u64
+/// Worker block address that last ran this task before an unpinned switch (used only when
+/// `BLOOD_STASK_MIGRATE=1`).
+priv const T_LAST_WORKER: u64 = 536u64
 priv const TASK_REC_BYTES: u64 = 576u64
 
 /// States of [[T_LIVE_STATE]] for live parked-stack page trimming below `SP`.
@@ -222,6 +242,36 @@ pub fn task_coop_step() {
     }
     rt_store_u64(w, W_BUDGET, 0u64)
     let _ = task_try_park(0u64, 0u32, 0u64)
+}
+
+/// Writes a zero-allocation diagnostic for a non-zero unlisted [[RtTls]] word and traps fatally.
+@cold
+@overflow(wrap)
+priv fn stask_tls_check_fail(off: u64, val: u64) {
+    let buf = StaskDumpBuf { bytes: [0u8; 512] }
+    let base = stask_dump_buf_addr(buf)
+    let w = ProfWriter { fd: 2i32, base, cap: 512u64, pos: 0u64, total: 0u64, ok: true }
+    prof_w_str(mut w, "blood: unlisted RtTls word non-zero at task switch: offset=")
+    prof_w_u64(mut w, off)
+    prof_w_str(mut w, " value=")
+    stask_w_hex(mut w, val)
+    prof_w_byte(mut w, 10u8)
+    prof_w_flush(mut w)
+    rt_trap(TRAP_ASSERTION_FAILED | TRAP_FLAG_FATAL, 0u64)
+}
+
+/// Asserts that every [[RtTls]] word outside [[STASK_TLS_ALLOW_MASK]] is `0` on the calling
+/// worker thread. Invoked at unpinned task switches only when `BLOOD_STASK_TLS_CHECK=1`.
+@cold
+@overflow(wrap)
+priv fn stask_tls_check() {
+    let tls = rt_tls_addr<RtTls>()
+    for i in 0u64..64u64 {
+        if (STASK_TLS_ALLOW_MASK & (1u64 << i)) != 0u64 { continue }
+        let off = i * 8u64
+        let val = rt_load_u64(tls, off)
+        if val != 0u64 { stask_tls_check_fail(off, val) }
+    }
 }
 
 /// Gives the pages of the free stack whose record is `t` back to the system. They read as zero when next

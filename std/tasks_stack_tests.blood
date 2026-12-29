@@ -722,3 +722,61 @@ test "stackful tasks drain deep recursive cell drops pinned without leaking TLS_
         std.sync.Channel.release(move ch)
     }
 }
+
+test "stackful tasks migrate across workers under BLOOD_STASK_MIGRATE=1 while pinned callbacks stay put" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { StackTasks } {
+        let migrate = std.rt.task_migrate_active() && Tasks.width() > 1u64
+        let ab = std.sync.Channel.new<u64>(0)
+        let ba = std.sync.Channel.new<u64>(0)
+        let pin_gate = std.sync.Channel.new<u64>(0)
+        scope {
+            let ta = fork {
+                let prev = std.rt.tls_get(std.rt.TLS_TASK_WORKER)
+                for _ in 0u64..12u64 {
+                    std.rt.task_yield()
+                    let cur = std.rt.tls_get(std.rt.TLS_TASK_WORKER)
+                    if migrate { assert cur != prev }
+                    prev = cur
+                }
+                for i in 0u64..10u64 {
+                    let _ = ab.send(i)
+                    let .Ok(v) = try ba.recv() else { assert false; break }
+                    assert v == i
+                    let cur = std.rt.tls_get(std.rt.TLS_TASK_WORKER)
+                    if migrate { assert cur != prev }
+                    prev = cur
+                }
+            }
+            let tb = fork {
+                for _ in 0u64..10u64 {
+                    let .Ok(v) = try ab.recv() else { assert false; break }
+                    let _ = ba.send(v)
+                }
+            }
+            let pinned = fork {
+                let found = provide { StackCallbackSys } {
+                    StackCallbackSys.bsearch(8u64, 64u64, 1u64, 8u64, |_k, _v| -> i32 {
+                        assert std.rt.tls_get(std.rt.TLS_TASK_PIN) > 0u64
+                        for _ in 0u64..4u64 { std.rt.task_yield() }
+                        let _ = stack_take(pin_gate)
+                        assert std.rt.tls_get(std.rt.TLS_TASK_PIN) > 0u64
+                        0i32
+                    })
+                }
+                assert found == 64u64
+            }
+            let wake_pin = fork {
+                std.rt.task_yield()
+                let _ = pin_gate.send(7u64)
+            }
+            Task.join_ok(move ta)
+            Task.join_ok(move tb)
+            Task.join_ok(move pinned)
+            Task.join_ok(move wake_pin)
+        }
+        std.sync.Channel.release(move ab)
+        std.sync.Channel.release(move ba)
+        std.sync.Channel.release(move pin_gate)
+    }
+}

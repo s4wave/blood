@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Clean-room x86-64 and arm64 binary TLS-keeping scanner for repos/blood.
 
-Inspects disassembly from objdump/llvm-objdump (or raw disassembly text) using
-a basic-block worklist analysis to detect functions that keep a TLS base or
-TLS-derived pointer live across a suspension or task-switch call (including
-across loop back-edges and conditional branches) without false-positiving on
-scalar field values loaded from TLS.
+Inspects disassembly from objdump/llvm-objdump (including relocatable .a
+archives via -dr, linked ELF/Mach-O binaries/shared libraries, or a built
+std-store directory) using a basic-block worklist analysis to detect functions
+that keep a TLS base or TLS-derived pointer live across a suspension or
+task-switch call (including across loop back-edges and conditional branches)
+without false-positiving on scalar field values loaded from TLS.
 """
 
 from __future__ import annotations
@@ -21,6 +22,11 @@ import sys
 from typing import Sequence
 
 DEFAULT_SWITCH_PATTERNS: tuple[str, ...] = (
+    "blood_rt_task_switch",
+    "blood_rt_task_suspend",
+    "blood_rt_task_call",
+    "blood_rt_task_hook",
+    "blood_rt_run_job",
     "blood_task_switch",
     "JobSys",
     "rt_try_run_masked",
@@ -29,15 +35,24 @@ DEFAULT_SWITCH_PATTERNS: tuple[str, ...] = (
     "stask_yield",
     "stask_park",
     "task_switch",
+    "std.rt.task_yield",
+    "std.rt.task_park",
+    "std.rt.park_u32",
 )
 
 DEFAULT_TLS_CALL_PATTERNS: tuple[str, ...] = (
     "__tls_get_addr",
     "_tlv_get_addr",
     "rt_tls_addr_call",
+    "__blood_tls_addr_",
 )
 
+# Runtime switch primitives that execute on the OS worker thread's own
+# non-migrating stack (and therefore validly reuse the worker's TLS pointer
+# across blood_rt_task_switch).
 DEFAULT_ALLOWLIST: frozenset[str] = frozenset({
+    "blood_rt_task_resume",
+    "blood_rt_task_switch",
     "blood_task_switch",
     "rt_tls_addr_call",
 })
@@ -62,9 +77,28 @@ _FUNC_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
 _INSN_LINE_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+|[0-9a-fA-F]{8}\s+)*([a-zA-Z][a-zA-Z0-9_.]*)\s*(.*)$"
 )
+# Matches objdump -dr and llvm-objdump -dr relocation annotations on the line after an instruction.
+_RELOC_LINE_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(?:R_[A-Za-z0-9_]+|ARM64_RELOC_[A-Za-z0-9_]+|X86_64_RELOC_[A-Za-z0-9_]+)\s+(\S+)"
+)
 _X64_REG_RE = re.compile(r"%?\b(r1[0-5]d?|r[89]d?|r[a-d]x|e[a-d]x|r[sd]i|e[sd]i|r[bs]p|e[bs]p)\b")
 _X64_SLOT_ATT_RE = re.compile(r"(?:(-?0x[0-9a-fA-F]+|-?[0-9]+))?\(%(rbp|rsp)\)")
 _X64_SLOT_INTEL_RE = re.compile(r"\[(rbp|rsp)(?:\s*([+-]\s*(?:0x[0-9a-fA-F]+|[0-9]+)))?\]")
+# Only %fs:0 / %fs:0x0 / fs:[0] / %gs:0 / %gs:0x0 / gs:[0] loads the thread-pointer
+# base address; direct field reads like %fs:0x98(%r14) load scalar values, not TLS pointers.
+_X64_TLS_BASE_RE = re.compile(
+    r"(?:%[fg]s:0(?:x0+)?(?![0-9a-fA-Fx(])|[fg]s:\[\s*0(?:x0+)?\s*\])",
+    re.IGNORECASE,
+)
+# Noreturn runtime trap symbols (no fallthrough edge in CFG).
+_NORETURN_CALL_PATTERNS: tuple[str, ...] = (
+    "__blood_rt_trap",
+    "__blood_trap_",
+    "blood_rt_trap",
+    "blood$std.rt.rt_trap$",
+    "abort",
+    "_exit",
+)
 _ARM64_REG_RE = re.compile(r"\b([xw](?:[12]?[0-9]|30))\b")
 _ARM64_SLOT_RE = re.compile(r"\[(sp|x29)(?:\s*,\s*#(-?0x[0-9a-fA-F]+|-?[0-9]+))?\]")
 _HEX_TARGET_RE = re.compile(r"(?:0x)?([0-9a-fA-F]+)")
@@ -156,28 +190,39 @@ def _strip_macho_prefix(name: str) -> str:
     return name[1:] if name.startswith("_") else name
 
 
+def _call_target_text(rest: str) -> str:
+    """Return the effective callee symbol text: prefer # reloc:<sym> over <fn+off> placeholders."""
+    if "# reloc:" in rest:
+        return rest.split("# reloc:", 1)[1]
+    return rest
+
+
 def _branch_info(arch: str, mnem: str, rest: str, addr_to_idx: dict[int, int]) -> tuple[bool, bool, int | None]:
     """Return (is_unconditional_or_ret, is_branch, target_idx)."""
     ml = mnem.lower()
     if arch == "x86-64":
-        if ml.startswith("ret"):
+        if ml.startswith("ret") or ml in ("ud2", "hlt"):
+            return True, False, None
+        if ml.startswith("call") and _matches_any(_call_target_text(rest), _NORETURN_CALL_PATTERNS):
             return True, False, None
         is_uncond = ml in ("jmp", "jmpq")
         is_cond = ml.startswith("j") and not is_uncond
         if not (is_uncond or is_cond):
             return False, False, None
-        clean = rest.split("<", 1)[0].strip()
+        clean = rest.split("<", 1)[0].split("#", 1)[0].strip()
         m = _HEX_TARGET_RE.search(clean)
         target = addr_to_idx.get(int(m.group(1), 16)) if m else None
         return is_uncond, True, target
     else:
-        if ml == "ret":
+        if ml in ("ret", "brk", "udf"):
+            return True, False, None
+        if ml in ("bl", "blr") and _matches_any(_call_target_text(rest), _NORETURN_CALL_PATTERNS):
             return True, False, None
         is_uncond = ml == "b"
         is_cond = ml.startswith("b.") or ml in ("cbz", "cbnz", "tbz", "tbnz")
         if not (is_uncond or is_cond):
             return False, False, None
-        ops = _split_operands(rest.split("<", 1)[0].split("//", 1)[0])
+        ops = _split_operands(rest.split("<", 1)[0].split("//", 1)[0].split("#", 1)[0])
         target = None
         if ops:
             m = _HEX_TARGET_RE.search(ops[-1])
@@ -249,12 +294,13 @@ def _step_x64(
     full_insn = f"{mnem} {clean_rest}".strip()
 
     if mnem_l.startswith("call"):
-        if _matches_any(rest, tls_call_patterns):
+        target_text = _call_target_text(rest)
+        if _matches_any(target_text, tls_call_patterns):
             live.intersection_update({loc for loc in live if loc in _X64_CALLEE_SAVED or loc.startswith("slot(")})
             live.add("rax")
             stale.pop("rax", None)
             return findings
-        sw = _matches_any(rest, switch_patterns)
+        sw = _matches_any(target_text, switch_patterns)
         if sw:
             for loc in list(live):
                 if loc in _X64_CALLEE_SAVED or loc.startswith("slot("):
@@ -267,17 +313,44 @@ def _step_x64(
                 stale.pop(k, None)
         return findings
 
-    if mnem_l.startswith(("j", "ret", "cmp", "test")):
+    if mnem_l.startswith(("j", "ret", "cmp", "test", "nop")):
         return findings
 
     ops = _split_operands(clean_rest)
     is_att = "%" in clean_rest
+    if mnem_l.startswith("pop") and len(ops) == 1:
+        # `pop %reg` overwrites %reg from the stack without reading %reg's prior value.
+        m_pop = _X64_REG_RE.search(ops[0])
+        if m_pop:
+            reg = _canon_x64(m_pop.group(1))
+            live.discard(reg)
+            stale.pop(reg, None)
+        return findings
+
     if len(ops) >= 2:
         src_ops, dst_op = (ops[:-1], ops[-1]) if is_att else (ops[1:], ops[0])
     elif len(ops) == 1:
         src_ops, dst_op = ops, ""
     else:
         return findings
+
+    # Zeroing idiom (`xor %r, %r` / `sub %r, %r`): overwrites %r without reading its prior value.
+    if (
+        mnem_l.startswith(("xor", "sub"))
+        and len(src_ops) == 1
+        and dst_op
+        and "(" not in src_ops[0]
+        and "[" not in src_ops[0]
+        and "(" not in dst_op
+        and "[" not in dst_op
+    ):
+        ms = _X64_REG_RE.search(src_ops[0])
+        md = _X64_REG_RE.search(dst_op)
+        if ms and md and _canon_x64(ms.group(1)) == _canon_x64(md.group(1)):
+            reg = _canon_x64(md.group(1))
+            live.discard(reg)
+            stale.pop(reg, None)
+            return findings
 
     # Collect locations read by this instruction.
     read_locs: set[str] = set()
@@ -319,12 +392,10 @@ def _step_x64(
     if dst_loc is None:
         return findings
 
-    # Fresh TLS load from %fs:, fs:[, %gs:, or gs:[.
-    is_seg_tls = any(
-        any(tok in op.lower() for tok in ("%fs:", "fs:[", "%gs:", "gs:["))
-        for op in src_ops
-    )
-    if is_seg_tls:
+    # Fresh TLS base pointer load from %fs:0 / fs:[0] / %gs:0 / gs:[0].
+    # Direct field loads like %fs:0x98(%r14) load scalar values and are not TLS pointers.
+    is_seg_tls_base = any(_X64_TLS_BASE_RE.search(op) is not None for op in src_ops)
+    if is_seg_tls_base:
         live.add(dst_loc)
         stale.pop(dst_loc, None)
         return findings
@@ -367,16 +438,17 @@ def _step_arm64(
 ) -> list[BinaryFinding]:
     findings: list[BinaryFinding] = []
     mnem_l = mnem.lower()
-    clean_rest = rest.split("//", 1)[0].split(";", 1)[0].strip()
+    clean_rest = rest.split("//", 1)[0].split("#", 1)[0].split(";", 1)[0].strip()
     full_insn = f"{mnem} {clean_rest}".strip()
 
     if mnem_l in ("bl", "blr"):
-        if _matches_any(rest, tls_call_patterns):
+        target_text = _call_target_text(rest)
+        if _matches_any(target_text, tls_call_patterns):
             live.intersection_update({loc for loc in live if loc in _ARM64_CALLEE_SAVED or loc.startswith("slot(")})
             live.add("x0")
             stale.pop("x0", None)
             return findings
-        sw = _matches_any(rest, switch_patterns)
+        sw = _matches_any(target_text, switch_patterns)
         if sw:
             for loc in list(live):
                 if loc in _ARM64_CALLEE_SAVED or loc.startswith("slot("):
@@ -613,6 +685,11 @@ def scan_disassembly(
             continue
         if not cur_func:
             continue
+        m_rel = _RELOC_LINE_RE.match(line)
+        if m_rel and cur_insns:
+            prev_addr, prev_mnem, prev_rest = cur_insns[-1]
+            cur_insns[-1] = (prev_addr, prev_mnem, f"{prev_rest} # reloc:{m_rel.group(1)}")
+            continue
         m_in = _INSN_LINE_RE.match(line)
         if m_in:
             cur_insns.append((m_in.group(1), m_in.group(2), m_in.group(3)))
@@ -622,24 +699,68 @@ def scan_disassembly(
 
 
 def disassemble_binary(binary_path: pathlib.Path) -> tuple[str, str]:
-    """Run llvm-objdump or objdump on binary_path and detect architecture."""
+    """Run llvm-objdump or objdump (-dr) on binary_path and detect architecture."""
     tool = shutil.which("llvm-objdump") or shutil.which("objdump")
     if not tool:
         raise RuntimeError("neither llvm-objdump nor objdump found in PATH")
-    proc = subprocess.run([tool, "-d", str(binary_path)], capture_output=True, text=True, check=True)
-    header = proc.stdout[:1024].lower()
+    proc = subprocess.run([tool, "-dr", str(binary_path)], capture_output=True, text=True, check=True)
+    header = proc.stdout[:4096].lower()
     if "aarch64" in header or "arm64" in header:
         arch = "arm64"
     elif "x86-64" in header or "x86_64" in header or "i386:x86-64" in header:
         arch = "x86-64"
     else:
-        raise RuntimeError(f"unable to detect x86-64 or arm64 architecture from {tool} output")
+        raise RuntimeError(f"unable to detect x86-64 or arm64 architecture from {tool} output for {binary_path}")
     return arch, proc.stdout
+
+
+def _is_stacktasks_archive(disasm: str) -> bool:
+    """Return True if a std-archive disassembly was compiled for StackTasks (RtMode.Program).
+
+    In RtMode.Program, emit_current_tid (compiler/llvm/llvm_rt_glue.blood) loads
+    @__blood_tls_tid and selects between the task id and the slot address using
+    a compare/select instruction. In RtMode.Stackless, mutex_self_tid only
+    returns &@__blood_tls_tid with no compare or conditional select.
+    """
+    in_self_tid = False
+    for line in disasm.splitlines():
+        m_fn = _FUNC_HEADER_RE.match(line)
+        if m_fn:
+            if in_self_tid:
+                return False
+            name = m_fn.group(1)
+            in_self_tid = "mutex_self_tid" in name
+            continue
+        if not in_self_tid:
+            continue
+        m_in = _INSN_LINE_RE.match(line)
+        if m_in:
+            ml = m_in.group(2).lower()
+            if ml.startswith(("cmp", "test", "cmov", "csel", "cbz", "cbnz", "je", "jne")):
+                return True
+    return False
+
+
+def discover_binaries(target: pathlib.Path) -> tuple[list[pathlib.Path], bool]:
+    """Return (artifact_paths, is_std_store) for a binary file or std-store directory."""
+    if target.is_file():
+        return [target], False
+    if not target.is_dir():
+        raise FileNotFoundError(f"binary target does not exist: {target}")
+    found = sorted(target.rglob("libblood_std-*.a"))
+    if not found:
+        raise RuntimeError(f"no libblood_std-*.a archives found under {target}")
+    return found, True
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Scan x86-64/arm64 binaries for stale TLS across switches.")
-    parser.add_argument("binary", nargs="?", type=pathlib.Path, help="Compiled ELF or Mach-O binary/object")
+    parser.add_argument(
+        "binaries",
+        nargs="*",
+        type=pathlib.Path,
+        help="Compiled ELF/Mach-O binary, .a archive, or std-store directory",
+    )
     parser.add_argument("--disasm", type=pathlib.Path, help="Pre-disassembled text file")
     parser.add_argument("--arch", choices=("x86-64", "arm64"), help="Architecture (required with --disasm)")
     parser.add_argument("--allow", action="append", default=[], help="Allowlist function name")
@@ -649,20 +770,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.disasm is not None:
         if not args.arch:
             parser.error("--arch is required when using --disasm")
-        arch = args.arch
-        disasm = args.disasm.read_text(encoding="utf-8")
-    elif args.binary is not None:
-        arch, disasm = disassemble_binary(args.binary)
-    else:
-        parser.error("provide either a binary path or --disasm")
+        findings = scan_disassembly(args.disasm.read_text(encoding="utf-8"), arch=args.arch, allowlist=allowlist)
+        for item in findings:
+            print(item.format())
+        if findings:
+            print(f"stask-check binary ({args.arch}): {len(findings)} finding(s)", file=sys.stderr)
+            return 1
+        print(f"stask-check binary ({args.arch}): ok (0 findings)")
+        return 0
 
-    findings = scan_disassembly(disasm, arch=arch, allowlist=allowlist)
-    for item in findings:
-        print(item.format())
-    if findings:
-        print(f"stask-check binary ({arch}): {len(findings)} finding(s)", file=sys.stderr)
+    if not args.binaries:
+        parser.error("provide at least one binary/std-store path or --disasm")
+
+    total_findings: list[tuple[pathlib.Path, BinaryFinding]] = []
+    arches: set[str] = set()
+    scanned = 0
+    skipped_stackless = 0
+    for target in args.binaries:
+        files, is_std_store = discover_binaries(target)
+        store_scanned = 0
+        for path in files:
+            arch, disasm = disassemble_binary(path)
+            if is_std_store and not _is_stacktasks_archive(disasm):
+                skipped_stackless += 1
+                continue
+            arches.add(arch)
+            scanned += 1
+            store_scanned += 1
+            for f in scan_disassembly(disasm, arch=arch, allowlist=allowlist):
+                total_findings.append((path, f))
+        if is_std_store and store_scanned == 0:
+            raise RuntimeError(f"no StackTasks (RtMode.Program) libblood_std-*.a archive found under {target}")
+
+    for path, item in total_findings:
+        print(f"{path.name}: {item.format()}")
+    arch_label = ",".join(sorted(arches))
+    skip_note = f", skipped {skipped_stackless} stackless" if skipped_stackless else ""
+    if total_findings:
+        print(
+            f"stask-check binary ({arch_label}, {scanned} file(s){skip_note}): {len(total_findings)} finding(s)",
+            file=sys.stderr,
+        )
         return 1
-    print(f"stask-check binary ({arch}): ok (0 findings)")
+    print(f"stask-check binary ({arch_label}, {scanned} file(s){skip_note}): ok (0 findings)")
     return 0
 
 

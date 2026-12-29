@@ -67,6 +67,85 @@ class SourceScannerTests(unittest.TestCase):
         findings = check_source.scan_cached_tls_text("std/rt/clean.blood", src)
         self.assertEqual(findings, [])
 
+    def test_returning_if_branch_does_not_taint_fallthrough(self) -> None:
+        src = """
+        fn pool_start_like(trap: u8, r0: u64) -> u64 {
+            let tls: u64 = rt_tls_addr<RtTls>();
+            if trap != 0u8 {
+                if r0 != 0u64 {
+                    let _ = rt_try_run(0u64);
+                }
+                rt_trap(trap, 0u64);
+                return 1u64
+            }
+            let flags = rt_load_u64(tls, TLS_FLAGS);
+            flags
+        }
+        """
+        findings = check_source.scan_cached_tls_text("std/rt/sync.blood", src)
+        self.assertEqual(findings, [])
+
+    def test_stale_use_inside_returning_if_still_fails(self) -> None:
+        src = """
+        fn bad_inside_returning_if(trap: u8) -> u64 {
+            let tls: u64 = rt_tls_addr<RtTls>();
+            if trap != 0u8 {
+                let _ = rt_try_run(0u64);
+                rt_store_u64(tls, TLS_FLAGS, 0u64);
+                return 1u64
+            }
+            0u64
+        }
+        """
+        findings = check_source.scan_cached_tls_text("std/rt/sync.blood", src)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].function, "bad_inside_returning_if")
+
+    def test_non_returning_if_switch_still_fails_after_branch(self) -> None:
+        src = """
+        fn bad_fallthrough_if(cond: bool) -> u64 {
+            let tls: u64 = rt_tls_addr<RtTls>();
+            if cond {
+                let _ = rt_try_run(0u64);
+            }
+            rt_load_u64(tls, TLS_FLAGS)
+        }
+        """
+        findings = check_source.scan_cached_tls_text("std/rt/sync.blood", src)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].function, "bad_fallthrough_if")
+
+    def test_partial_reload_in_one_branch_still_fails_after_branch(self) -> None:
+        src = """
+        fn bad_partial_reload(cond: bool) -> u64 {
+            let mut tls: u64 = rt_tls_addr<RtTls>();
+            let _ = rt_try_run(0u64);
+            if cond {
+                tls = rt_tls_addr<RtTls>();
+            }
+            rt_load_u64(tls, TLS_FLAGS)
+        }
+        """
+        findings = check_source.scan_cached_tls_text("std/rt/sync.blood", src)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].function, "bad_partial_reload")
+
+    def test_loop_break_after_switch_still_flags_stale_tls(self) -> None:
+        src = """
+        fn bad_loop_break(hook_fn: u64, at: u64) -> u64 {
+            let tls: u64 = rt_tls_addr<RtTls>();
+            loop {
+                provide { JobSys } { JobSys.run(hook_fn, at) };
+                break
+            }
+            rt_load_u64(tls, TLS_FLAGS)
+        }
+        """
+        findings = check_source.scan_cached_tls_text("std/rt/sync.blood", src)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].function, "bad_loop_break")
+        self.assertIn("JobSys.run", findings[0].message)
+
     def test_detects_raw_llvm_threadlocal_call_but_ignores_declare(self) -> None:
         src = """
         fn emit_header() {
@@ -80,6 +159,26 @@ class SourceScannerTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].kind, "raw-llvm-threadlocal")
         self.assertEqual(findings[0].function, "emit_drop_drain")
+
+    def test_detects_raw_llvm_threadlocal_injected_into_stacktasks_emitter(self) -> None:
+        src = """
+        pub fn push_task_switch_runtime() {
+            out.push("  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\\n")
+        }
+        """
+        findings = check_source.scan_raw_llvm_tls_text("compiler/llvm/runtime/task_switch.blood", src)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].function, "push_task_switch_runtime")
+
+    def test_detects_raw_llvm_threadlocal_in_write_thread_arena_attach(self) -> None:
+        src = """
+        pub fn write_thread_arena_attach() {
+            out.push("  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\\n")
+        }
+        """
+        findings = check_source.scan_raw_llvm_tls_text("compiler/llvm/ffi/cdylib_embed.blood", src)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].function, "write_thread_arena_attach")
 
     def test_excludes_test_files_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,6 +223,85 @@ class BinaryScannerTests(unittest.TestCase):
         self.assertEqual(findings[0].function, "bad_x64_worker")
         self.assertEqual(findings[0].location, "rbx")
         self.assertEqual(findings[0].switch_call, "blood_task_switch")
+
+    def test_x64_detects_relocatable_archive_call_to_blood_rt_run_job(self) -> None:
+        disasm = """
+0000000000000000 <bad_x64_archive_obj>:
+   0: 64 48 8b 1c 25 00 00 00 00  mov %fs:0x0,%rbx
+   9: 48 03 1d 00 00 00 00        add 0x0(%rip),%rbx
+      c: R_X86_64_GOTTPOFF __blood_rt_tls-0x4
+  10: ff 15 00 00 00 00           call *0x0(%rip)
+      12: R_X86_64_GOTPCRELX blood_rt_run_job-0x4
+  16: 48 8b 43 10                 mov 0x10(%rbx),%rax
+  1a: c3                          ret
+"""
+        findings = check_binary.scan_disassembly(disasm, arch="x86-64")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].location, "rbx")
+        self.assertEqual(findings[0].switch_call, "blood_rt_run_job")
+
+    def test_x64_direct_fs_field_load_is_scalar_not_tls_pointer(self) -> None:
+        disasm = """
+0000000000000000 <ok_direct_fs_scalar>:
+   0: 4c 8b 35 00 00 00 00        mov 0x0(%rip),%r14
+      3: R_X86_64_GOTTPOFF __blood_rt_tls-0x4
+   7: 64 4d 8b a6 a0 00 00 00     mov %fs:0xa0(%r14),%r12
+   f: ff 15 00 00 00 00           call *0x0(%rip)
+      11: R_X86_64_GOTPCRELX blood_rt_run_job-0x4
+  15: 64 4d 89 a6 a0 00 00 00     mov %r12,%fs:0xa0(%r14)
+  1d: c3                          ret
+"""
+        findings = check_binary.scan_disassembly(disasm, arch="x86-64")
+        self.assertEqual(findings, [])
+
+    def test_x64_noreturn_trap_does_not_bleed_into_fallthrough_and_epilogue_pop_xor_are_writes(self) -> None:
+        disasm = """
+0000000000000000 <ok_noreturn_trap_and_epilogue>:
+   0: 64 48 8b 1c 25 00 00 00 00  mov %fs:0x0,%rbx
+   9: 85 ff                       test %edi,%edi
+   b: 74 12                       je 1f <ok_noreturn_trap_and_epilogue+0x1f>
+   d: e8 00 00 00 00              call 12 <ok_noreturn_trap_and_epilogue+0x12>
+      e: R_X86_64_PLT32 blood$std.rt.rt_try_run$abc-0x4
+  12: e8 00 00 00 00              call 17 <ok_noreturn_trap_and_epilogue+0x17>
+      13: R_X86_64_PLT32 __blood_rt_trap-0x4
+  1f: 48 8b 43 10                 mov 0x10(%rbx),%rax
+  23: 31 db                       xor %ebx,%ebx
+  25: 5b                          pop %rbx
+  26: c3                          ret
+"""
+        findings = check_binary.scan_disassembly(disasm, arch="x86-64")
+        self.assertEqual(findings, [])
+
+    def test_x64_reloc_target_beats_placeholder_symbol_in_rt_try_run(self) -> None:
+        disasm = """
+0000000000000000 <blood$std.rt.rt_try_run$abc>:
+   0: 64 48 8b 1c 25 00 00 00 00  mov %fs:0x0,%rbx
+   9: e8 00 00 00 00              call e <blood$std.rt.rt_try_run$abc+0xe>
+      a: R_X86_64_PLT32 blood$std.rt.unwind_self_lock_mask$def-0x4
+   e: 48 8b 43 10                 mov 0x10(%rbx),%rax
+  12: c3                          ret
+"""
+        findings = check_binary.scan_disassembly(disasm, arch="x86-64")
+        self.assertEqual(findings, [])
+
+    def test_is_stacktasks_archive_distinguishes_program_from_stackless(self) -> None:
+        prog_x64 = """
+0000000000000000 <blood$std.sync.mutex_self_tid$abc>:
+   0: 64 48 8b 0c 25 00 00 00 00  mov %fs:0x0,%rcx
+   9: 48 03 0d 00 00 00 00        add 0x0(%rip),%rcx
+  10: 48 8b 01                    mov (%rcx),%rax
+  13: 48 83 f8 00                 cmp $0x0,%rax
+  17: 48 0f 44 c1                 cmove %rcx,%rax
+  1b: c3                          ret
+"""
+        stackless_x64 = """
+0000000000000000 <blood$std.sync.mutex_self_tid$abc>:
+   0: 64 48 8b 04 25 00 00 00 00  mov %fs:0x0,%rax
+   9: 48 03 05 00 00 00 00        add 0x0(%rip),%rax
+  10: c3                          ret
+"""
+        self.assertTrue(check_binary._is_stacktasks_archive(prog_x64))
+        self.assertFalse(check_binary._is_stacktasks_archive(stackless_x64))
 
     def test_x64_detects_macos_gs_tls_and_intel_syntax(self) -> None:
         disasm = """

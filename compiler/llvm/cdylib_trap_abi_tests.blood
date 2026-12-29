@@ -106,7 +106,7 @@ test "a library @export or @c_fn arms its own trap boundary under an outer one, 
         let arena_free_decl: str = if target_uses_mmap_arena(target) { "declare i32 @munmap(i64, i64)\n" } else { "declare void @free(ptr)\n" }
         mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\n${arena_free_decl}declare i64 @c_inner_recovers(i64, i64)\n${sj.setjmp_decl}\n${sj.longjmp_decl}\n")
         write_embed_globals(mut mod_ir, "internal ", target)
-        write_thread_arena_attach(mut mod_ir, "internal ", target)
+        write_thread_arena_attach(mut mod_ir, "internal ", RtMode.Library, target)
         write_thread_arena_dtor(mut mod_ir, "internal ", target, .None)
         write_trap_guard_reset(mut mod_ir, "internal ")
         write_arena_scratch_reset(mut mod_ir, "internal ", RtMode.Library, target, Option<UnitSym>.None)
