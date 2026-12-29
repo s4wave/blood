@@ -516,7 +516,8 @@ priv fn block_release(k: u64, addr: u64, bytes: u64, scrub: bool) {
 priv fn cache_scrub_intact(addr: u64, k: u64) -> bool { scrub_intact(addr, BUF_CACHE_LINK_BYTES, alloc_size(k)) }
 
 /// Whether the words `from..end` of `addr` all read `0xDD`.
-@overflow(trap)
+@cold
+@overflow(wrap)
 priv fn scrub_intact(addr: u64, from: u64, end: u64) -> bool {
     loop (i: u64 = from) {
         if i >= end { break true }

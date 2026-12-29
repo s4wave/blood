@@ -591,8 +591,9 @@ pub fn thread_spawn_raw(
     let job_parts = rt_job_parts_fn(job)
     let pay_len = job_parts.2
 
-    // Latch multi-threaded slow frees and resolve sanitizer flags before allocating or spawning.
+    // Latch multi-threaded slow frees and cross-thread slab reuse before allocating or spawning.
     rt_latch_slow_free()
+    slab_reuse_enable()
 
     let (cb, name_off, alloc_errno) = thread_alloc_control(pay_len, name, parts_addr)
     if cb == 0 {

@@ -11,27 +11,55 @@ namespace std.rt;
 /// pointer in bits `1..64` and the ring spinlock in bit `0` (`RtRoot` gap `240..248`, cache line 3).
 pub const ROOT_SLAB_SHARED: u64 = 240u64
 
-/// SLAB_COLLECT_SEQ is the cache-line-2 header offset for the owner-maintained collection sequence
-/// counter: even while idle and odd while [[slab_collect]] sweeps `SLAB_RFREED` into `SLAB_BITS`.
-pub const SLAB_COLLECT_SEQ: u64 = 72u64
-
-/// SLAB_SHARED_PREV is the cache-line-2 header offset holding the previous slab on `ROOT_SLAB_SHARED`.
-pub const SLAB_SHARED_PREV: u64 = 80u64
-
-/// SLAB_SHARED_NEXT is the cache-line-2 header offset holding the next slab on `ROOT_SLAB_SHARED`.
-pub const SLAB_SHARED_NEXT: u64 = 88u64
-
-/// SLAB_SHARED_FLAG is the cache-line-2 header offset holding `1` while linked on `ROOT_SLAB_SHARED`.
-pub const SLAB_SHARED_FLAG: u64 = 96u64
-
-/// SLAB_ABANDON_OUT is the cache-line-2 header offset storing the atomic `SLAB_OUT` snapshot written by [[slab_abandon]].
-pub const SLAB_ABANDON_OUT: u64 = 104u64
-
 /// SLAB_SHARED_LOCK is the spinlock bit (bit 0) in `RtRoot[ROOT_SLAB_SHARED]`.
 priv const SLAB_SHARED_LOCK: u64 = 1u64
 
 /// SLAB_SHARED_PTR_MASK clears [[SLAB_SHARED_LOCK]] from `RtRoot[ROOT_SLAB_SHARED]`; slabs are 16 KiB-aligned.
 priv const SLAB_SHARED_PTR_MASK: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+/// Symbol lookup seam for `@c_fn("blood_rt_slab_reuse_hook")`.
+@target(os = "linux", os = "macos", os = "windows")
+priv shareable extern service SlabReuseHookSys {
+    @c_symbol("blood_rt_slab_reuse_hook") fn hook() -> std.ffi.CFn<u64>;
+}
+
+/// Installs `@c_fn("blood_rt_slab_reuse_hook")` into `RtRoot[ROOT_SLAB_REUSE_HOOK]` before a
+/// multi-threaded runtime or thread spawn starts workers. Single-threaded programs and WebAssembly
+/// never call this function, keeping `slab_reuse.blood` out of their binaries.
+@cold
+@overflow(wrap)
+priv fn slab_reuse_enable() {
+    if std.os.target_os() == 3u8 { return () }
+    if std.rt.atomic_load_at<u64>(root_at(ROOT_SLAB_REUSE_HOOK), std.sync.Ordering.Acquire) != 0u64 { return () }
+    if false { let _ = slab_reuse_hook_entry(0u64, 0u64, 0u64, 0u64, 0u64) }
+    let fp: u64 = std.ffi.CFn.raw(provide { SlabReuseHookSys } { SlabReuseHookSys.hook() })
+    std.rt.atomic_store_at<u64>(root_at(ROOT_SLAB_REUSE_HOOK), fp, std.sync.Ordering.Release)
+}
+
+/// Indirect dispatch entry installed at `RtRoot[ROOT_SLAB_REUSE_HOOK]` by [[slab_reuse_enable]].
+/// Emitted bare (no `setjmp` or export frame) by `compiler/llvm/unit/export.blood`.
+@c_fn("blood_rt_slab_reuse_hook")
+@cold
+@overflow(wrap)
+pub fn slab_reuse_hook_entry(op: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    if std.os.target_os() == 3u8 { return 0u64 }
+    if op == SLAB_REUSE_OP_COLLECT_IF_WORTH {
+        if slab_worth_collect(a, b) { let _ = slab_collect(a, b, c != 0u64) }
+        0u64
+    } else if op == SLAB_REUSE_OP_REUSE_OR_ADOPT {
+        let scrub: bool = c != 0u64
+        let reused: u64 = slab_find_reusable(a, b, scrub)
+        if reused != 0u64 { reused } else { slab_adopt(a, b, scrub) }
+    } else if op == SLAB_REUSE_OP_REMOTE_FINISH {
+        slab_remote_finish(a, b)
+        0u64
+    } else if op == SLAB_REUSE_OP_ABANDON {
+        slab_abandon_reuse(a, b, c)
+        0u64
+    } else {
+        0u64
+    }
+}
 
 /// slab_capacity returns the block count for a slab of class `k < SLAB_ALL_CLASSES` (`500`, `250`, or `1000`).
 @inline(always)
@@ -39,7 +67,7 @@ priv const SLAB_SHARED_PTR_MASK: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
 priv fn slab_capacity(k: u64) -> u64 { (SLAB_BYTES - SLAB_HEADER) >> slab_shift(k) }
 
 /// slab_worth returns the 25% remotely-freed threshold for class `k` (`125` for 32 B, `62` for 64 B, `250` for 16 B).
-@inline(always)
+@cold
 @overflow(wrap)
 priv fn slab_worth(k: u64) -> u64 { slab_capacity(k) >> 2u64 }
 
@@ -60,62 +88,21 @@ priv fn slab_worth_collect(s: u64, k: u64) -> bool {
     slab_remote_load(s) >= slab_worth(k).to_i64()
 }
 
-/// slab_reuse_clear resets the cache-line-2 reuse header fields when `s` is cleared while exclusively owned.
-@inline(always)
-@overflow(trap)
-priv fn slab_reuse_clear(s: u64) {
-    // Zero sequence, shared-ring links, membership flag, and abandoned-out snapshot.
-    rt_atomic_store_u64(s, SLAB_COLLECT_SEQ, 0u64)
-    rt_store_u64(s, SLAB_SHARED_PREV, 0u64)
-    rt_store_u64(s, SLAB_SHARED_NEXT, 0u64)
-    rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 0u64)
-    rt_atomic_store_u64(s, SLAB_ABANDON_OUT, 0u64)
-}
-
-/// slab_lowest_bits returns a bitmask containing the lowest `count` set bits of `word` (`count < 64`).
-@overflow(wrap)
-priv fn slab_lowest_bits(word: u64, count: u64) -> u64 {
-    loop (rem: u64 = word, left: u64 = count, out: u64 = 0u64) {
-        if left == 0u64 || rem == 0u64 { break out }
-        let lsb: u64 = rem & (0u64 - rem)
-        continue(rem ^ lsb, left - 1u64, out | lsb)
-    }
-}
-
-/// slab_take_rfreed_word atomically claims up to `max_bits` set bits from the `SLAB_RFREED` word at `s + at`.
-@overflow(wrap)
-priv fn slab_take_rfreed_word(s: u64, at: u64, max_bits: u64) -> u64 {
-    loop (old: u64 = rt_atomic_load_u64(s, at)) {
-        if old == 0u64 { break 0u64 }
-        let take: u64 = if max_bits >= 64u64 {
-            old
-        } else {
-            let pop: u64 = std.u64.popcount(old)
-            if pop <= max_bits { old } else { slab_lowest_bits(old, max_bits) }
-        }
-        let want: u64 = old & (take ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            s + at, old, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-        )
-        if won { break take } else { continue(rt_atomic_load_u64(s, at)) }
-    }
-}
-
 /// slab_collect sweeps up to the currently observed `SLAB_REMOTE` count of blocks from `SLAB_RFREED`
 /// onto the owner's `SLAB_FREE` list and `SLAB_BITS` bitmap, keeping `SLAB_REMOTE >= 0` while owned.
 @cold
-@overflow(trap)
+@overflow(wrap)
 priv fn slab_collect(s: u64, k: u64, scrub: bool) -> u64 {
     // Bound collection by the completed remote count so SLAB_REMOTE never drops below zero while owned.
-    let rem_i: i64 = slab_remote_load(s)
-    if rem_i <= 0 { return 0u64 }
-    let budget: u64 = rem_i.to_u64()
     let out: u64 = rt_load_u64(s, SLAB_OUT)
-    if budget >= out {
+    let rem_i: i64 = slab_remote_load(s)
+    if out == 0u64 || (rem_i > 0 && rem_i.to_u64() >= out) {
         slab_check_listed(s, k, scrub)
         slab_clear(s)
         return out
     }
+    if rem_i <= 0 { return 0u64 }
+    let budget: u64 = rem_i.to_u64()
 
     // Mark collection active (odd sequence) so a concurrent remote Dekker check cannot false-trap.
     let seq: u64 = rt_load_u64(s, SLAB_COLLECT_SEQ)
@@ -124,29 +111,48 @@ priv fn slab_collect(s: u64, k: u64, scrub: bool) -> u64 {
     let collected: u64 = 0u64
     let shift: u64 = slab_shift(k)
     let sz: u64 = 1u64 << shift
-    let words: u64 = slab_bitmap_words(k)
+    let words: u64 = std.u64.black_box(slab_bitmap_words(k))
 
     // Harvest remotely freed bits word by word, checking disjointness and scrub integrity.
-    for w: u64 in 0..words {
-        if collected >= budget { break }
+    loop (w: u64 = 0u64) {
+        if w >= words || collected >= budget { break }
         let off: u64 = w << 3u64
-        if rt_atomic_load_u64(s, SLAB_RFREED + off) == 0u64 { continue }
-        let taken: u64 = slab_take_rfreed_word(s, SLAB_RFREED + off, budget - collected)
-        if taken == 0u64 { continue }
-        let bits: u64 = rt_atomic_load_u64(s, SLAB_BITS + off)
-        if (bits & taken) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-        rt_atomic_store_u64(s, SLAB_BITS + off, bits | taken)
-        let base_idx: u64 = w << 6u64
-        let m: u64 = taken
-        while m != 0u64 {
-            let tz: u64 = std.u64.trailing_zeros(m)
-            let addr: u64 = s + SLAB_HEADER + ((base_idx + tz) << shift)
-            if scrub && !scrub_intact(addr, 0u64, sz) { rt_trap(TRAP_USE_AFTER_FREE, 0u64) }
-            rt_store_u64(addr, 0u64, cache_encode_link(addr, free_head))
-            free_head = addr
-            collected += 1u64
-            m = m & (m - 1u64)
+        let at: u64 = SLAB_RFREED + off
+        let max_bits: u64 = budget - collected
+        let taken: u64 = loop (old: u64 = rt_atomic_load_u64(s, at)) {
+            if old == 0u64 { break 0u64 }
+            let take: u64 = if max_bits >= 64u64 {
+                old
+            } else {
+                loop (rem: u64 = old, left: u64 = max_bits, pick: u64 = 0u64) {
+                    if left == 0u64 || rem == 0u64 { break pick }
+                    let lsb: u64 = rem & (0u64 - rem)
+                    continue(rem ^ lsb, left - 1u64, pick | lsb)
+                }
+            }
+            let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                s + at, old, old & (take ^ 0xFFFF_FFFF_FFFF_FFFFu64),
+                std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            )
+            if won { break take } else { continue(rt_atomic_load_u64(s, at)) }
         }
+        if taken != 0u64 {
+            let bits: u64 = rt_atomic_load_u64(s, SLAB_BITS + off)
+            if (bits & taken) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+            rt_atomic_store_u64(s, SLAB_BITS + off, bits | taken)
+            let base_idx: u64 = w << 6u64
+            let m: u64 = taken
+            while m != 0u64 {
+                let tz: u64 = std.u64.trailing_zeros(m)
+                let addr: u64 = s + SLAB_HEADER + ((base_idx + tz) << shift)
+                if scrub && !scrub_intact(addr, 0u64, sz) { rt_trap(TRAP_USE_AFTER_FREE, 0u64) }
+                rt_store_u64(addr, 0u64, cache_encode_link(addr, free_head))
+                free_head = addr
+                collected += 1u64
+                m = m & (m - 1u64)
+            }
+        }
+        continue(w + 1u64)
     }
 
     // Commit updated owner free list, outstanding count, signed remote count, and even sequence.
@@ -162,7 +168,7 @@ priv fn slab_collect(s: u64, k: u64, scrub: bool) -> u64 {
 /// slab_find_reusable scans up to [[SLAB_SCAN]] slabs on `SLAB_FULL` for an empty slab or one at
 /// >= 25% remotely freed, rotating the ring head and collecting the chosen slab before returning it.
 @cold
-@overflow(trap)
+@overflow(wrap)
 priv fn slab_find_reusable(table: u64, k: u64, scrub: bool) -> u64 {
     // Load the class's full-slab ring head and bail out when none are queued.
     let cell: u64 = slab_cell(k, SLAB_FULL)
@@ -170,7 +176,7 @@ priv fn slab_find_reusable(table: u64, k: u64, scrub: bool) -> u64 {
     if head == 0u64 { return 0u64 }
 
     // Walk up to SLAB_SCAN entries, prioritizing empty or >= 25% remotely freed slabs.
-    let found: u64 = loop (s: u64 = head, left: u64 = SLAB_SCAN) {
+    let found: u64 = loop (s: u64 = head, left: u64 = std.u64.black_box(SLAB_SCAN)) {
         if left == 0u64 {
             rt_store_u64(table, cell, s)
             break 0u64
@@ -188,18 +194,13 @@ priv fn slab_find_reusable(table: u64, k: u64, scrub: bool) -> u64 {
     if after != found && rt_load_u64(table, cell) != 0u64 {
         rt_store_u64(table, cell, after)
     }
-    if slab_empty(found) {
-        slab_check_listed(found, k, scrub)
-        slab_clear(found)
-    } else {
-        let _ = slab_collect(found, k, scrub)
-    }
+    let _ = slab_collect(found, k, scrub)
     found
 }
 
 /// slab_shared_lock acquires the `ROOT_SLAB_SHARED` bit-lock and returns the ring head pointer (bit 0 clear).
 @cold
-@overflow(trap)
+@overflow(wrap)
 priv fn slab_shared_lock() -> u64 {
     let slot: u64 = root_at(ROOT_SLAB_SHARED)
     loop (spins: u64 = 0u64) {
@@ -218,7 +219,6 @@ priv fn slab_shared_lock() -> u64 {
 
 /// slab_shared_unlock releases the `ROOT_SLAB_SHARED` bit-lock, publishing `head` as the ring head.
 @inline
-@overflow(trap)
 priv fn slab_shared_unlock(head: u64) {
     std.rt.atomic_store_at<u64>(
         root_at(ROOT_SLAB_SHARED),
@@ -228,7 +228,7 @@ priv fn slab_shared_unlock(head: u64) {
 }
 
 /// slab_shared_push links slab `s` onto the head of the locked `ROOT_SLAB_SHARED` doubly-linked ring.
-@overflow(trap)
+@cold
 priv fn slab_shared_push(head: u64, s: u64) -> u64 {
     if head == 0u64 {
         rt_store_u64(s, SLAB_SHARED_PREV, s)
@@ -244,7 +244,7 @@ priv fn slab_shared_push(head: u64, s: u64) -> u64 {
 }
 
 /// slab_shared_unlink removes slab `s` from the locked `ROOT_SLAB_SHARED` ring and clears its link words.
-@overflow(trap)
+@cold
 priv fn slab_shared_unlink(head: u64, s: u64) -> u64 {
     // Splice neighbours around s (or empty the ring when s is the sole node) and clear s's links.
     let next: u64 = rt_load_u64(s, SLAB_SHARED_NEXT)
@@ -261,40 +261,13 @@ priv fn slab_shared_unlink(head: u64, s: u64) -> u64 {
     new_head
 }
 
-/// slab_shared_try_publish publishes abandoned slab `s` onto `ROOT_SLAB_SHARED` while the caller
-/// still holds an uncounted remote-free pin (before `SLAB_REMOTE += 1`), preventing release during insert.
+/// slab_abandon_reuse completes slab abandonment after [[slab_abandon]] has checked listed blocks,
+/// recorded `SLAB_ABANDON_OUT`, and cleared `SLAB_OWNER`: publishes onto `ROOT_SLAB_SHARED` when
+/// >= 25% remotely freed, releases immediately if empty, or waits for remote frees to finish.
 @cold
-@overflow(trap)
-priv fn slab_shared_try_publish(s: u64, k: u64) {
-    // Re-check abandoned threshold under the shared ring lock before inserting s once.
-    let head: u64 = slab_shared_lock()
+@overflow(wrap)
+priv fn slab_abandon_reuse(s: u64, k: u64, out: u64) {
     let rem: i64 = slab_remote_load(s)
-    let out: u64 = rt_atomic_load_u64(s, SLAB_ABANDON_OUT)
-    let already: u64 = rt_atomic_load_u64(s, SLAB_SHARED_FLAG)
-    let owner: u64 = rt_atomic_load_u64(s, SLAB_OWNER)
-    let new_head: u64 = if owner == 0u64 && already == 0u64 && rem < -1
-        && out.to_i64() + rem + 1 >= slab_worth(k).to_i64() {
-        rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 1u64)
-        slab_shared_push(head, s)
-    } else {
-        head
-    }
-    slab_shared_unlock(new_head)
-}
-
-/// slab_abandon_reuse abandons slab `s`, releasing immediately if empty, publishing onto
-/// `ROOT_SLAB_SHARED` when >= 25% remotely freed, or leaving it ownerless until remote frees finish.
-@cold
-@overflow(trap)
-priv fn slab_abandon_reuse(s: u64) {
-    // Check listed blocks under scrub and snapshot SLAB_OUT before clearing ownership.
-    let k: u64 = slab_class(s)
-    slab_check_listed(s, k, rt_scrub_enabled())
-    let out: u64 = rt_load_u64(s, SLAB_OUT)
-    let rem: i64 = slab_remote_load(s)
-    rt_atomic_store_u64(s, SLAB_ABANDON_OUT, out)
-    rt_atomic_store_u64(s, SLAB_OWNER, 0u64)
-
     // Publish under the shared ring lock when already at >= 25% remotely freed and not yet empty.
     if out > 0u64 && rem < out.to_i64() && k < SLAB_ALL_CLASSES && rem >= slab_worth(k).to_i64() {
         let head: u64 = slab_shared_lock()
@@ -320,76 +293,44 @@ priv fn slab_abandon_reuse(s: u64) {
     }
 }
 
-/// slab_remote_release unlinks `s` from `ROOT_SLAB_SHARED` if still linked and releases `s` after `SLAB_REMOTE` hit `0`.
-@cold
-@overflow(trap)
-priv fn slab_remote_release(s: u64) {
-    if rt_atomic_load_u64(s, SLAB_SHARED_FLAG) != 0u64 {
-        let head: u64 = slab_shared_lock()
-        let new_head: u64 = if rt_atomic_load_u64(s, SLAB_SHARED_FLAG) != 0u64 {
-            let h: u64 = slab_shared_unlink(head, s)
-            rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 0u64)
-            h
-        } else {
-            head
-        }
-        slab_shared_unlock(new_head)
-    }
-    slab_release(s)
-}
-
 /// slab_remote_finish completes step 2 of a remote free: publishes an abandoned slab once it crosses
 /// 25% remotely freed (while this thread still pins `s`), increments `SLAB_REMOTE`, and releases at `0`.
-@inline
-@overflow(trap)
+@cold
+@overflow(wrap)
 priv fn slab_remote_finish(s: u64, k: u64) {
     let cur: i64 = slab_remote_load(s)
     if cur < -1 && rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 0u64 {
         let out: u64 = rt_atomic_load_u64(s, SLAB_ABANDON_OUT)
         if out.to_i64() + cur + 1 >= slab_worth(k).to_i64() {
-            slab_shared_try_publish(s, k)
+            // Re-check abandoned threshold under the shared ring lock before inserting s once.
+            let head: u64 = slab_shared_lock()
+            let rem: i64 = slab_remote_load(s)
+            let new_head: u64 = if rt_atomic_load_u64(s, SLAB_OWNER) == 0u64
+                && rt_atomic_load_u64(s, SLAB_SHARED_FLAG) == 0u64 && rem < -1
+                && rt_atomic_load_u64(s, SLAB_ABANDON_OUT).to_i64() + rem + 1 >= slab_worth(k).to_i64()
+            {
+                rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 1u64)
+                slab_shared_push(head, s)
+            } else {
+                head
+            }
+            slab_shared_unlock(new_head)
         }
     }
-    let prev: i64 = rt_atomic_add_i64(s, SLAB_REMOTE, 1)
-    if prev == -1 { slab_remote_release(s) }
-}
-
-/// slab_claim_remote attempts to claim ownership of an abandoned slab on `ROOT_SLAB_SHARED` by
-/// moving `SLAB_REMOTE` from `< 0` back to `old + out >= 0`; returns `false` if a final free hit `0`.
-@overflow(trap)
-priv fn slab_claim_remote(s: u64, out: u64) -> bool {
-    loop (old: i64 = slab_remote_load(s)) {
-        if old >= 0 { break false }
-        let want: i64 = old + out.to_i64()
-        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            s + SLAB_REMOTE,
-            old.to_u64(),
-            want.to_u64(),
-            std.sync.Ordering.AcqRel,
-            std.sync.Ordering.Acquire,
-        )
-        if won { break true } else { continue(slab_remote_load(s)) }
+    if rt_atomic_add_i64(s, SLAB_REMOTE, 1) == -1 {
+        if rt_atomic_load_u64(s, SLAB_SHARED_FLAG) != 0u64 {
+            let head: u64 = slab_shared_lock()
+            let new_head: u64 = if rt_atomic_load_u64(s, SLAB_SHARED_FLAG) != 0u64 {
+                let h: u64 = slab_shared_unlink(head, s)
+                rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 0u64)
+                h
+            } else {
+                head
+            }
+            slab_shared_unlock(new_head)
+        }
+        slab_release(s)
     }
-}
-
-/// slab_give_remote handles the cross-thread remote-free arm of [[slab_give]] out of line so the
-/// local owner free path stays compact and spills no extra registers.
-@cold
-@overflow(trap)
-priv fn slab_give_remote(s: u64, k: u64, addr: u64, scrub: bool) {
-    // Capture collection sequence and check double-free before scrubbing or marking SLAB_RFREED.
-    let seq0: u64 = rt_atomic_load_u64(s, SLAB_COLLECT_SEQ)
-    if slab_give_remote_freed(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if scrub { rt_scrub_fill(addr, slab_block_bytes(k)) }
-    if slab_mark_remote(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-
-    // Dekker check with slab_give_own; skip trapping if slab_collect overlapped and moved this block.
-    std.sync.fence(std.sync.Ordering.SeqCst)
-    if slab_listed(s, addr, k) {
-        let seq1: u64 = rt_atomic_load_u64(s, SLAB_COLLECT_SEQ)
-        if (seq0 & 1u64) == 0u64 && seq1 == seq0 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    }
-    slab_remote_finish(s, k)
 }
 
 /// slab_shared_nonempty reports whether `ROOT_SLAB_SHARED` currently points to at least one slab.
@@ -402,7 +343,7 @@ priv fn slab_shared_nonempty() -> bool {
 /// slab_adopt adopts an abandoned slab of class `k` from `ROOT_SLAB_SHARED` onto `table`, sweeping
 /// its remotely freed blocks onto `SLAB_FREE`. Returns `0` immediately when the ring is empty.
 @cold
-@overflow(trap)
+@overflow(wrap)
 priv fn slab_adopt(table: u64, k: u64, scrub: bool) -> u64 {
     // Fast unlocked peek: empty shared ring costs one atomic load and no CAS.
     if !slab_shared_nonempty() { return 0u64 }
@@ -418,27 +359,35 @@ priv fn slab_adopt(table: u64, k: u64, scrub: bool) -> u64 {
     let adopted: u64 = 0u64
     let cur_head: u64 = head
     let s: u64 = head
-    let left: u64 = SLAB_SCAN
+    let left: u64 = std.u64.black_box(SLAB_SCAN)
     while left > 0u64 && cur_head != 0u64 {
         let next: u64 = rt_load_u64(s, SLAB_SHARED_NEXT)
         let sole: bool = next == s
         if slab_class(s) == k {
             let out: u64 = rt_atomic_load_u64(s, SLAB_ABANDON_OUT)
-            if slab_claim_remote(s, out) {
-                cur_head = slab_shared_unlink(cur_head, s)
-                rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 0u64)
+            let claimed: bool = loop (old: i64 = slab_remote_load(s)) {
+                if old >= 0 { break false }
+                let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                    s + SLAB_REMOTE,
+                    old.to_u64(),
+                    (old + out.to_i64()).to_u64(),
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                if won { break true } else { continue(slab_remote_load(s)) }
+            }
+            let was_head: bool = s == cur_head
+            cur_head = slab_shared_unlink(cur_head, s)
+            rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 0u64)
+            if claimed {
                 adopted = s
                 break
-            } else {
-                // Final remote free hit 0 before our CAS: unlink and release our last touch of s.
-                let was_head: bool = s == cur_head
-                cur_head = slab_shared_unlink(cur_head, s)
-                rt_atomic_store_u64(s, SLAB_SHARED_FLAG, 0u64)
-                if cur_head == 0u64 || sole || (!was_head && next == cur_head) { break }
-                s = next
-                left -= 1u64
-                continue
             }
+            // Final remote free hit 0 before our CAS: unlinked above, release our last touch of s.
+            if cur_head == 0u64 || sole || (!was_head && next == cur_head) { break }
+            s = next
+            left -= 1u64
+            continue
         }
         if sole || next == cur_head {
             cur_head = next

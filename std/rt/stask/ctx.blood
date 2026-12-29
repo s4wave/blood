@@ -232,6 +232,7 @@ pub fn task_current() -> u64 {
 @inline(always)
 @overflow(wrap)
 pub fn task_coop_step() {
+    if std.os.target_os() == 3u8 { return }
     if task_current() == 0u64 { return }
     let w = tls_get(TLS_TASK_WORKER)
     if w == 0u64 { return }

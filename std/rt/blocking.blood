@@ -582,6 +582,7 @@ priv fn blocking_node_new(live: u64, code: u64, env: u64, pay: u64) -> u64 {
 /// waiter's) to take off `live`.
 @overflow(trap)
 pub fn blocking_fork(live: u64, code: u64, env: u64, pay: u64) -> std.Result<(), BlockingForkError> {
+    slab_reuse_enable()
     let nc = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 };
     let nc_a: u64 = job_env_addr(nc);
     let pt: u8 = rt_try_run(rt_job_parts_fn(|| -> () {

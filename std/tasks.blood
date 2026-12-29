@@ -930,17 +930,17 @@ priv fn cancel_wait_wake_futex_chain(head: u64) {
             let _ = std.rt.atomic_fetch_add_at<u32>(wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst)
             std.rt.wake_all_u32(wn.futex_u32_addr)
         }
-        if wn.carrier_hub != 0u64 {
+        let next2 = if wn.carrier_hub != 0u64 {
             if wn.carrier_fired != 0u64 {
                 std.rt.atomic_store_at<u32>(wn.carrier_fired, 1u32, std.sync.Ordering.Release)
             }
             if wn.carrier_cell != 0u64 {
                 std.rt.atomic_store_at<u64>(wn.carrier_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
             }
-            det_cancel_hub_fire_at(wn.carrier_hub)
-        }
+            cancel_hub_detach_tree(wn.carrier_hub, 0u64, next, true)
+        } else { next }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
-        continue(next)
+        continue(next2)
     }
 }
 
@@ -956,17 +956,17 @@ priv fn cancel_wait_wake_native_chain(head: u64) {
             std.rt.wake_all_u32(wn.futex_u32_addr)
         }
         if wn.wake_cell != 0u64 { std.rt.poll_cancel_wake(wn.wake_cell) }
-        if wn.carrier_hub != 0u64 {
+        let next2 = if wn.carrier_hub != 0u64 {
             if wn.carrier_fired != 0u64 {
                 std.rt.atomic_store_at<u32>(wn.carrier_fired, 1u32, std.sync.Ordering.Release)
             }
             if wn.carrier_cell != 0u64 {
                 std.rt.atomic_store_at<u64>(wn.carrier_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
             }
-            std.rt.fire_native_tree(wn.carrier_hub, 0u64)
-        }
+            cancel_hub_detach_tree(wn.carrier_hub, 0u64, next, false)
+        } else { next }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
-        continue(next)
+        continue(next2)
     }
 }
 
@@ -995,17 +995,17 @@ priv fn det_cancel_hub_fire_at(hub_a: u64) {
             std.rt.task_tls_write(std.rt.TLS_POLL_CANCEL_WAKE, wn.wake_cell)
             std.rt.pool_block_hint()
         }
-        if wn.carrier_hub != 0u64 {
+        let next2 = if wn.carrier_hub != 0u64 {
             if wn.carrier_fired != 0u64 {
                 std.rt.atomic_store_at<u32>(wn.carrier_fired, 1u32, std.sync.Ordering.Release)
             }
             if wn.carrier_cell != 0u64 {
                 std.rt.atomic_store_at<u64>(wn.carrier_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
             }
-            det_cancel_hub_fire_at(wn.carrier_hub)
-        }
+            cancel_hub_detach_tree(wn.carrier_hub, 0u64, next, false)
+        } else { next }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
-        continue(next)
+        continue(next2)
     }
 }
 

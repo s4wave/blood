@@ -137,6 +137,7 @@ priv fn blood_rt_slab_reuse_adopt_entry(arg: u64) -> u64 {
 /// Spawns one POSIX thread running `entry_raw(arg)` and returns its thread handle.
 @overflow(trap)
 priv fn sr_spawn_raw(entry_raw: u64, arg: u64) -> u64 {
+    slab_reuse_enable()
     let attr_mem: u64 = rt_alloc_host(THREAD_ATTR_BYTES)
     assert attr_mem != 0u64
     let tid: u64 = 0u64
@@ -158,6 +159,7 @@ priv fn sr_spawn_raw(entry_raw: u64, arg: u64) -> u64 {
 /// and returns `(peak_distinct_slabs, end_chunks_live, end_rss_bytes)`.
 @overflow(trap)
 priv fn sr_run_cross_thread_rounds(k: u64, rounds: u64) -> (u64, u64, u64) {
+    slab_reuse_enable()
     if false { let _ = blood_rt_slab_reuse_consumer_entry(0u64) }
     buf_flush()
     let keep_every: u64 = 500u64
@@ -241,6 +243,7 @@ test "slab_capacity, slab_worth, and slab_bitmap_words match 16B, 32B, and 64B c
 
 test "slab_collect reclaims remotely freed blocks at >= 25% across all three classes and keeps SLAB_REMOTE non-negative" {
     if std.os.target() is .Wasm { return }
+    slab_reuse_enable()
     let table: u64 = cache_ext()
     let scrub: bool = rt_scrub_enabled()
     for k: u64 in 0..SLAB_ALL_CLASSES {
@@ -306,6 +309,7 @@ test "slab_collect reclaims remotely freed blocks at >= 25% across all three cla
 
 test "abandoned slabs publish to ROOT_SLAB_SHARED at >= 25% and adopt cleanly onto another table" {
     if std.os.target() is .Wasm { return }
+    slab_reuse_enable()
     let scrub: bool = rt_scrub_enabled()
     let scratch_a: u64 = sr_host_zero(BUF_CACHE_EXT_BYTES)
     let scratch_b: u64 = sr_host_zero(BUF_CACHE_EXT_BYTES)
@@ -378,6 +382,7 @@ test "abandoned slabs publish to ROOT_SLAB_SHARED at >= 25% and adopt cleanly on
 
 test "slab_collect under BLOOD_RT_SCRUB traps use_after_free on corrupted remotely freed blocks" {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    slab_reuse_enable()
     let table: u64 = cache_ext()
     provide { std.os.Libc, std.r#test.TrapChild } {
         std.r#test.expect_trap_msg("use_after_free", || {
@@ -401,6 +406,7 @@ test "slab_collect under BLOOD_RT_SCRUB traps use_after_free on corrupted remote
 
 test "slab_collect preserves double-free detection for both owner and remote frees" {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    slab_reuse_enable()
     let table: u64 = cache_ext()
     provide { std.os.Libc, std.r#test.TrapChild } {
         std.r#test.expect_trap_msg("double_free", || {
@@ -530,6 +536,26 @@ test "two-size cross-thread Box<u64> scaling (10k vs 100k, 1 live per 500) keeps
         let code: i32 = (status >> 8i32) & 255i32
         if sig != 0i32 || code != 0i32 || msg.len() != 0u64 {
             std.test.fail_msg("slab_reuse scaling child failed (code=${code}, sig=${sig}): ${msg}")
+        }
+    }
+}
+
+test "PoolTasks worker spawn installs ROOT_SLAB_REUSE_HOOK for cross-thread slab reuse" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let t = fork { 42u64 }
+                    assert std.tasks.Task.join_ok(move t) == 42u64
+                }
+            }
+            assert std.rt.atomic_load_at<u64>(root_at(ROOT_SLAB_REUSE_HOOK), std.sync.Ordering.Acquire) != 0u64
+        })?
+        let sig: i32 = status & 127i32
+        let code: i32 = (status >> 8i32) & 255i32
+        if sig != 0i32 || code != 0i32 || msg.len() != 0u64 {
+            std.test.fail_msg("PoolTasks slab_reuse hook child failed (code=${code}, sig=${sig}): ${msg}")
         }
     }
 }

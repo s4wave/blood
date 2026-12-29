@@ -1113,6 +1113,7 @@ priv fn pool_page() -> u64 {
     let g0: u64 = u64_add_wrap(std.rt.atomic_fetch_add_at<u64>(root_at(ROOT_UNIQUE_ID), 1, std.sync.Ordering.Relaxed), 1);
     std.rt.atomic_store_at<u64>(got + POOL_PAGE_GEN_OFF, if g0 == 0 { 1 } else { g0 }, std.sync.Ordering.Release);
     std.rt.atomic_store_at<u64>(got + POOL_HOOK_OFF, pool_hook_addr(), std.sync.Ordering.Release);
+    slab_reuse_enable();
     let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, got, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
     if won { got } else {
         if std.os.target_os() == 2u8 {

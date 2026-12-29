@@ -1636,6 +1636,7 @@ priv fn task_sched_make() -> u64 {
     rt_store_u64(s, S_TLS_CHECK, if env_has(env, "BLOOD_STASK_TLS_CHECK=1") { 1u64 } else { 0u64 })
     // Worker threads allocate, so settle how a foreign free reaches its owner first.
     rt_latch_slow_free()
+    slab_reuse_enable()
     stask_install_sigquit()
     task_fault_install(s)
     s

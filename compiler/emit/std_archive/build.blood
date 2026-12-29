@@ -231,9 +231,18 @@ pub fn std_archive_resolve_cc(
         pgo: Option.Some(blood.drive_core.PgoMode.Off),
         opt: Option.Some(opt),
     }
-    let cc = cc_identity_from_digest(emit_cc_digest_with_knobs(
-        cc_path, triple, purpose, blood.drive_core.LinkKind.Executable, knobs,
-    )?)
+    // On ELF targets, compile sealed `std-archive` buckets through Clang (`-ffunction-sections`)
+    // rather than in-process libLLVM: LLVM's C API cannot set `TargetOptions.FunctionSections`, so
+    // libLLVM merges switch jump tables from every function in a bucket into one shared `.rodata`
+    // section, defeating `--gc-sections` and pulling unrelated `std` modules into small binaries.
+    // `BackingObjSpec` excludes `CcBackend`, so both libLLVM and Clang builds reuse the archive.
+    let use_clang_elf = cc_target_resolved(triple) is Option.Some(pt) && pt.is_elf()
+    let digest = if use_clang_elf {
+        emit_cc_digest_clang_with(cc_path, triple, purpose, blood.drive_core.LinkKind.Executable, knobs)?
+    } else {
+        emit_cc_digest_with_knobs(cc_path, triple, purpose, blood.drive_core.LinkKind.Executable, knobs)?
+    }
+    let cc = cc_identity_from_digest(digest)
     let spec = emit_backing_spec_for_std_archive(cc, purpose, false)
     if cc.trust is .Unverified || !emit_backing_spec_eligible(spec) {
         fail EmitFault.BodyGap { item: "std-archive", reason: "compiler configuration is not eligible for std archive" }

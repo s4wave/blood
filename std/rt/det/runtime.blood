@@ -339,6 +339,7 @@ priv fn det_raise(trap: u8) -> DetRunReport {
 priv fn det_alloc_run(bytes: u64, state_align: u64, parts_a: u64) {
     // Before any worker can own a slab, as in `spawn_worker_raw_publish`.
     rt_latch_slow_free()
+    slab_reuse_enable()
     rt_store_u64(parts_a, DET_PARTS_ENTRY, det_entry_addr())
     rt_store_u64(parts_a, DET_PARTS_RUN, cell_alloc_aligned(bytes, DET_RUN_ALIGN))
     rt_store_u64(parts_a, DET_PARTS_STATE, cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align))
