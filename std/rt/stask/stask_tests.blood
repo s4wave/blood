@@ -182,6 +182,9 @@ test "BLOOD_STASK_MIGRATE=1 migrates unpinned tasks across workers while keeping
                 let ping = std.sync.Channel.new<u64>(0)
                 let pong = std.sync.Channel.new<u64>(0)
                 let pin_ch = std.sync.Channel.new<u64>(0)
+                let gate = rt_alloc_host(8u64)
+                assert gate != 0u64
+                std.rt.atomic_store_at<u32>(gate, 0u32, std.sync.Ordering.SeqCst)
                 scope {
                     let unpinned = fork {
                         let prev_w = tls_get(TLS_TASK_WORKER)
@@ -199,26 +202,67 @@ test "BLOOD_STASK_MIGRATE=1 migrates unpinned tasks across workers while keeping
                             prev_w = now_w
                             prev_tls = now_tls
                         }
-                        for i in 0u64..12u64 {
-                            let _ = ping.send(i)
-                            let .Ok(v) = try pong.recv() else { assert false; break }
-                            assert v == i
+                        // Deterministic park/wake migration: peer waits until `gate`'s parking
+                        // bucket shows a parked waiter before waking, guaranteeing every round
+                        // parks once and migrates onto a different worker and RtTls.
+                        for i in 0u64..8u64 {
+                            let wait_v = (i * 2u64 + 1u64).to_u32()
+                            let done_v = (i * 2u64 + 2u64).to_u32()
+                            prev_w = tls_get(TLS_TASK_WORKER)
+                            prev_tls = rt_tls_addr<RtTls>()
+                            std.rt.atomic_store_at<u32>(gate, wait_v, std.sync.Ordering.Release)
+                            std.rt.park_u32(gate, wait_v)
+                            while std.rt.atomic_load_at<u32>(gate, std.sync.Ordering.Acquire) != done_v {
+                                std.rt.park_u32(gate, wait_v)
+                            }
                             let now_w = tls_get(TLS_TASK_WORKER)
                             let now_tls = rt_tls_addr<RtTls>()
+                            assert now_w != 0u64
                             if width > 1u64 {
                                 assert now_w != prev_w
                                 assert now_tls != prev_tls
                             }
-                            prev_w = now_w
-                            prev_tls = now_tls
+                        }
+                        // Also exercise Channel send/recv under migration; growable channels may
+                        // complete a round via their Vyukov ring spin without parking, so verify
+                        // value integrity and that every worker switch reloads RtTls.
+                        for i in 0u64..12u64 {
+                            let w0 = tls_get(TLS_TASK_WORKER)
+                            let tls0 = rt_tls_addr<RtTls>()
+                            let _ = ping.send(i)
+                            let .Ok(v) = try pong.recv() else { assert false; break }
+                            assert v == i
+                            let w1 = tls_get(TLS_TASK_WORKER)
+                            let tls1 = rt_tls_addr<RtTls>()
+                            assert w1 != 0u64
+                            if w1 != w0 { assert tls1 != tls0 }
                         }
                     }
                     let peer = fork {
+                        let s = task_sched()
+                        let bucket = lot_bucket(s, gate)
+                        for i in 0u64..8u64 {
+                            let wait_v = (i * 2u64 + 1u64).to_u32()
+                            let done_v = (i * 2u64 + 2u64).to_u32()
+                            while std.rt.atomic_load_at<u32>(gate, std.sync.Ordering.Acquire) != wait_v
+                                || std.rt.atomic_load_at<u32>(bucket + LOT_COUNT, std.sync.Ordering.Acquire) == 0u32
+                            {
+                                task_yield()
+                            }
+                            std.rt.atomic_store_at<u32>(gate, done_v, std.sync.Ordering.Release)
+                            std.rt.wake_one_u32(gate)
+                        }
                         for _ in 0u64..12u64 {
                             let .Ok(v) = try ping.recv() else { assert false; break }
                             let _ = pong.send(v)
                         }
                     }
+                    std.tasks.Task.join_ok(move unpinned)
+                    std.tasks.Task.join_ok(move peer)
+                }
+                // Run pinned tasks in a separate scope so `pin_ch` cannot share `lot_bucket(s, gate)`
+                // with the `gate` park/wake handshake above.
+                scope {
                     let pinned = fork {
                         let found = provide { StaskTestPosix } {
                             StaskTestPosix.bsearch(8u64, 64u64, 1u64, 8u64, |_k, _v| -> i32 {
@@ -240,18 +284,17 @@ test "BLOOD_STASK_MIGRATE=1 migrates unpinned tasks across workers while keeping
                         task_yield()
                         let _ = pin_ch.send(99u64)
                     }
-                    std.tasks.Task.join_ok(move unpinned)
-                    std.tasks.Task.join_ok(move peer)
                     std.tasks.Task.join_ok(move pinned)
                     std.tasks.Task.join_ok(move wake_pinned)
                 }
+                rt_free_host(gate)
                 std.sync.Channel.release(move ping)
                 std.sync.Channel.release(move pong)
                 std.sync.Channel.release(move pin_ch)
             }
         })?
     }
-    assert status == 0i32 && stderr == ""
+    assert stderr == "" && status == 0i32
 }
 
 test "BLOOD_STASK_TLS_CHECK=1 passes clean runs and traps on non-zero unlisted RtTls words" {

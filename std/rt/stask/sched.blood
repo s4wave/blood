@@ -664,8 +664,9 @@ priv fn worker_look(s: u64, w: u64, held: bool) -> u64 {
             && std.rt.atomic_load_at<u64>(s + S_INJ_LEN, std.sync.Ordering.SeqCst) != 0u64
         {
             // Migrated tasks remain in `S_INJ` with `T_LAST_WORKER == w`. Hand `SEARCH_ON` to an
-            // idle peer or start a fresh worker so `t` migrates even if peers are busy; fall back
-            // to running `t` locally only if the thread limit was exhausted.
+            // idle peer or start a fresh worker so `t` migrates even if peers are busy; when other
+            // workers are live and busy, yield so a peer claims `t` rather than bouncing it back
+            // onto `w`, falling back locally only if no second worker could start (`S_STARTED <= 1`).
             let other = idle_pop(s)
             if other != 0u64 {
                 std.rt.atomic_store_at<u32>(other + W_WAKE, WAKE_WORK, std.sync.Ordering.SeqCst)
@@ -673,12 +674,17 @@ priv fn worker_look(s: u64, w: u64, held: bool) -> u64 {
                 sleep_mine = false
             } else if worker_start(s) {
                 sleep_mine = false
-            } else {
+            } else if std.rt.atomic_load_at<u64>(s + S_STARTED, std.sync.Ordering.Acquire) <= 1u64 {
                 let fallback = inject_pop(s)
                 if fallback != 0u64 {
                     search_release(s)
                     break fallback
                 }
+            } else {
+                if !sched_has_room(s) { guard_ask(s) }
+                search_release(s)
+                pool_yield()
+                continue(search_claim(s))
             }
         }
         let next = worker_sleep(s, w, sleep_mine)
