@@ -480,6 +480,418 @@ priv fn fs_enter_blocking() -> std.rt.BlockToken {
     }
 }
 
+/// Runs blocking filesystem work `f` on the `BLOCK_FILES` helper pool when called from an
+/// unpinned stackful task (`std.rt.task_blocks_here()`), otherwise brackets `f` with
+/// `fs_enter_blocking()` / `exit_blocking()` on the calling thread.
+@inline
+priv fn fs_blocking<T: ?Discard>(f: () -> T from {}) -> T {
+    if std.rt.task_blocks_here() {
+        return std.tasks.blocking_as<T>(std.rt.BLOCK_FILES, f)
+    }
+    let tok = fs_enter_blocking()
+    defer std.rt.exit_blocking(tok)
+    f()
+}
+
+/// Runs blocking filesystem work `f(move arg)` on `BLOCK_FILES` when on an unpinned stackful task,
+/// moving owned buffers or handles without copying (`0 B` heap).
+@inline
+priv fn fs_blocking_with<A: ?Discard, T: ?Discard>(move arg: A, f: (move A) -> T) -> T {
+    if std.rt.task_blocks_here() {
+        return std.tasks.blocking_with_as<A, T>(std.rt.BLOCK_FILES, move arg, f)
+    }
+    let tok = fs_enter_blocking()
+    defer std.rt.exit_blocking(tok)
+    f(move arg)
+}
+
+/// Reads `path` into a fresh `Bytes` buffer via `BLOCK_FILES` on `StackTasks` (or inline with
+/// `enter_blocking` otherwise), returning `(errno, bytes)`.
+priv fn fs_read_bytes_blocking(path: str) -> (i32, std.bytes.Bytes) {
+    fs_blocking<(i32, std.bytes.Bytes)>({ =>
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new();
+        let c: i32 = provide { std.os.Libc } { read_code(path, mut buf) };
+        (c, move buf)
+    })
+}
+
+/// Reads `path` into `into` via `BLOCK_FILES` on `StackTasks`, returning `0` or an errno.
+priv fn fs_read_into_blocking(path: str, mut into: std.bytes.Bytes) -> i32 {
+    let cur: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut into, std.bytes.Bytes.new());
+    let (code, back): (i32, std.bytes.Bytes) = fs_blocking_with<(std.bytes.Bytes, str), (i32, std.bytes.Bytes)>(
+        (move cur, path.clone()),
+        { move req =>
+            let (buf, p) = move req;
+            let c: i32 = provide { std.os.Libc } { read_code(p, mut buf) };
+            (c, move buf)
+        },
+    );
+    into = move back;
+    code
+}
+
+/// Atomically writes `bytes` to `path` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_write_blocking(path: str, bytes: std.Vec<u8>) -> i32 {
+    fs_blocking<i32>({ => provide { std.os.Libc } { write_atomic(path, bytes) } })
+}
+
+/// Lists directory `dir` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_list_blocking(dir: str) -> (i32, std.Vec<std.sys.DirEntry>) {
+    fs_blocking<(i32, std.Vec<std.sys.DirEntry>)>({ =>
+        let entries: std.Vec<std.sys.DirEntry> = std.Vec.new();
+        let c: i32 = provide { std.os.Libc } { list_into(dir, mut entries) };
+        (c, move entries)
+    })
+}
+
+/// Lists directory `dir` losslessly via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_list_lossless_blocking(dir: str) -> std.Result<std.os.DirListing, std.sys.IoError> {
+    fs_blocking<std.Result<std.os.DirListing, std.sys.IoError>>({ =>
+        try {
+            std.Result.Ok(provide { std.os.Libc } { std.os.list_dir_lossless(dir)? })
+        } catch {
+            std.os.Errno { code } => std.Result.Err(std.sys.io_of(code, dir)),
+        }
+    })
+}
+
+/// Resolves symlinks and path segments for `path` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_resolve_blocking(flavor: std.path.PathFlavor, base: str, path: str) -> std.Result<str, std.sys.IoError> {
+    fs_blocking<std.Result<str, std.sys.IoError>>({ =>
+        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
+        let need_dir = resolve_needs_dir_in(flavor, path)
+        try {
+            let out_path: str = loop {
+                match std.path.resolve_next(mut w) {
+                    std.Option.None {} => break std.path.resolve_finish(w),
+                    std.Option.Some { value: cand } => {
+                        let step: LinkStep = try {
+                            match provide { std.os.Libc } { read_link_checked(cand)? } {
+                                LinkTarget.Text { value: link } => LinkStep.Link { target: link },
+                                LinkTarget.NonUtf8 => LinkStep.NonUtf8,
+                            }
+                        } catch {
+                            std.os.Errno { code } => if code == std.os.EINVAL {
+                                if flavor is .Windows {
+                                    win_require_literal_path(cand) catch {
+                                        std.os.Errno { code: c } => fail std.sys.io_of(c, path),
+                                    }
+                                }
+                                LinkStep.Plain
+                            } else if code == std.os.ENOENT {
+                                LinkStep.Missing
+                            } else {
+                                fail std.sys.io_of(code, path)
+                            },
+                        };
+                        match step {
+                            .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
+                            .NonUtf8 => fail std.sys.io(.Invalid, path),
+                            .Plain => if resolve_next_is_parent(w) || (need_dir && w.queue.is_empty()) {
+                                let st = try { provide { std.os.Libc } { std.os.lstat(cand)? } } catch {
+                                    std.os.Errno { code } => fail std.sys.io_of(code, path),
+                                }
+                                if !(mode_kind(std.sys.stat_mode(st)) is .Dir) {
+                                    fail std.sys.io(.NotDir, path)
+                                }
+                            },
+                            .Missing => if resolve_next_is_parent(w) {
+                                fail std.sys.io(.NotFound, path)
+                            },
+                        };
+                        continue
+                    },
+                }
+            }
+            std.Result.Ok(out_path)
+        } catch {
+            e => std.Result.Err(e),
+        }
+    })
+}
+
+/// Runs `mkdir_all(path)` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_make_dir_all_blocking(path: str) -> i32 {
+    fs_blocking<i32>({ =>
+        try {
+            provide { std.os.Libc } { std.os.mkdir_all(path)? }
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    })
+}
+
+/// Runs `remove_all_tracking(path)` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_remove_tree_blocking(path: str) -> std.Result<(), std.sys.IoError> {
+    fs_blocking<std.Result<(), std.sys.IoError>>({ =>
+        let failed_rel: Vec<Vec<u8>> = []
+        try {
+            provide { std.os.Libc } { remove_all_tracking(path, mut failed_rel)? }
+            std.Result.Ok(())
+        } catch {
+            std.os.Errno { code } => {
+                let shown = remove_tree_error_path_in(
+                    std.path.host_flavor(), path, failed_rel.view_of(),
+                )
+                std.Result.Err(std.sys.io_of(code, shown))
+            }
+        }
+    })
+}
+
+/// Opens `path` with `flags` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_open_blocking(path: str, flags: i32) -> std.Result<std.os.Fd, i32> {
+    fs_blocking<std.Result<std.os.Fd, i32>>({ =>
+        try {
+            std.Result.Ok(provide { std.os.Libc } { std.os.open(path, flags, 420)? })
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        }
+    })
+}
+
+/// Reads from `fd` into `into` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_read_some_blocking(fd: std.os.Fd, mut into: std.bytes.Bytes) -> std.Result<u64, i32> {
+    let raw: i32 = fd.borrow().raw_fd();
+    let cur: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut into, std.bytes.Bytes.new());
+    let (res, back): (std.Result<u64, i32>, std.bytes.Bytes) = fs_blocking_with<(std.bytes.Bytes, i32), (std.Result<u64, i32>, std.bytes.Bytes)>(
+        (move cur, raw),
+        { move req =>
+            let (buf, fd_raw) = move req;
+            let tmp_fd: std.os.Fd = std.os.from_raw(fd_raw);
+            let r: std.Result<u64, i32> = try {
+                std.Result.Ok(provide { std.os.Libc } { buf.read_from_fd(tmp_fd, std.sys.READ_SPARE)? })
+            } catch {
+                std.os.Errno { code } => std.Result.Err(code),
+            };
+            let _ = std.os.into_raw(move tmp_fd);
+            (r, move buf)
+        },
+    );
+    into = move back;
+    res
+}
+
+/// Writes all `bytes` to `fd` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_write_all_blocking(fd: std.os.Fd, bytes: [u8]) -> i32 {
+    fs_blocking<i32>({ =>
+        try {
+            provide { std.os.Libc } { std.os.write_all(fd, bytes)? }
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    })
+}
+
+/// Syncs `fd` with `how` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_sync_blocking(fd: std.os.Fd, how: std.os.SyncMode) -> i32 {
+    fs_blocking<i32>({ =>
+        try {
+            provide { std.os.Libc } { std.os.sync_as(fd, how)? }
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    })
+}
+
+/// Locks `fd` with blocking mode `how` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_lock_blocking(fd: std.os.Fd, how: std.os.FlockMode) -> i32 {
+    fs_blocking<i32>({ =>
+        try {
+            provide { std.os.Libc } { std.os.flock(fd, how)? }
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    })
+}
+
+/// Reads `len` bytes from `fd` at offset `at` into `into` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_read_at_blocking(fd: std.os.Fd, at: u64, len: u64, start: u64, mut into: std.bytes.Bytes) -> std.Result<u64, i32> {
+    let raw: i32 = fd.borrow().raw_fd();
+    let cur: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut into, std.bytes.Bytes.new());
+    let (res, back): (std.Result<u64, i32>, std.bytes.Bytes) = fs_blocking_with<(std.bytes.Bytes, i32, u64, u64, u64), (std.Result<u64, i32>, std.bytes.Bytes)>(
+        (move cur, raw, at, len, start),
+        { move req =>
+            let (buf, fd_raw, off, want_len, init_len) = move req;
+            let tmp_fd: std.os.Fd = std.os.from_raw(fd_raw);
+            let r: std.Result<u64, i32> = try {
+                let n: u64 = if std.os.target() is .Windows {
+                    std.rt.win_read_at_into(fd_raw, off, want_len, mut buf)?
+                } else {
+                    provide { std.os.Libc } {
+                        if want_len <= READ_STREAM_CHUNK || buf.cap() - init_len >= want_len {
+                            buf.read_at(fd_raw, off, want_len)?
+                        } else {
+                            let pre: u64 = regular_file_prealloc(tmp_fd);
+                            let total: u64 = 0;
+                            let first: bool = true;
+                            loop {
+                                let rem: u64 = want_len - total;
+                                if rem == 0 { break total };
+                                let step: u64 = if rem > READ_STREAM_CHUNK { READ_STREAM_CHUNK } else { rem };
+                                if first && pre > off {
+                                    let avail: u64 = pre - off;
+                                    let probe: u64 = if avail < READ_BACKED_PREALLOC_CAP { avail + 1 } else { avail };
+                                    step = if rem < probe { rem } else { probe };
+                                };
+                                first = false;
+                                let got: u64 = buf.read_at(fd_raw, off + total, step)?;
+                                total = total + got;
+                                if got < step { break total }
+                            }
+                        }
+                    }
+                };
+                std.Result.Ok(n)
+            } catch {
+                std.os.Errno { code } => {
+                    buf.truncate(init_len);
+                    std.Result.Err(code)
+                },
+            };
+            let _ = std.os.into_raw(move tmp_fd);
+            (r, move buf)
+        },
+    );
+    into = move back;
+    res
+}
+
+/// Writes `bytes` to `fd` at offset `at` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_write_at_blocking(fd: std.os.Fd, at: u64, bytes: [u8]) -> std.Result<u64, std.sys.IoError> {
+    std.tasks.blocking_as<std.Result<u64, std.sys.IoError>>(std.rt.BLOCK_FILES, { =>
+        try {
+            std.Result.Ok(provide { std.os.Libc } { write_at_host(fd.borrow(), at, bytes, true)? })
+        } catch {
+            e => std.Result.Err(e),
+        }
+    })
+}
+
+/// Truncates `raw` to `len` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_truncate_blocking(raw: i32, len: u64) -> i32 {
+    fs_blocking<i32>({ =>
+        if std.os.target() is .Windows {
+            try {
+                std.rt.win_ftruncate(raw, len)?;
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        } else {
+            try {
+                ftruncate_raw(raw, len.to_i64())?;
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        }
+    })
+}
+
+/// Copies `from` to `to` with `opts` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_copy_file_blocking(from: str, to: str, opts: std.sys.CopyOptions) -> std.Result<u64, std.sys.IoError> {
+    fs_blocking<std.Result<u64, std.sys.IoError>>({ =>
+        try {
+            std.Result.Ok(provide { std.os.Libc, std.sys.SystemFs } { fs_copy_host(from, to, opts)? })
+        } catch {
+            e => std.Result.Err(e),
+        }
+    })
+}
+
+/// Opens raw `OsPath` with `flags` and `mode` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_open_mode_os_blocking(path: std.path.OsPath, flags: i32, mode: u32) -> std.Result<std.os.Fd, i32> {
+    fs_blocking<std.Result<std.os.Fd, i32>>({ =>
+        try {
+            std.Result.Ok(provide { std.os.Libc } { std.os.open_bytes(path.view_of(), flags, mode)? })
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        }
+    })
+}
+
+/// Reads raw `OsPath` into `into` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_read_into_os_blocking(path: std.path.OsPath, mut into: std.bytes.Bytes) -> i32 {
+    let cur: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut into, std.bytes.Bytes.new());
+    let (code, back): (i32, std.bytes.Bytes) = fs_blocking_with<(std.bytes.Bytes, std.path.OsPath), (i32, std.bytes.Bytes)>(
+        (move cur, path.clone()),
+        { move req =>
+            let (buf, p) = move req;
+            let c: i32 = try {
+                provide { std.os.Libc } { std.os.read_file_bytes(p.view_of(), mut buf)? }
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            };
+            (c, move buf)
+        },
+    );
+    into = move back;
+    code
+}
+
+/// Atomically writes `bytes` to raw `OsPath` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_write_os_blocking(path: std.path.OsPath, bytes: std.Vec<u8>) -> i32 {
+    fs_blocking<i32>({ =>
+        try {
+            provide { std.os.Libc } { std.os.save_atomic_bytes(path.view_of(), bytes.view_of())? }
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    })
+}
+
+/// Syncs directory `dir` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_sync_dir_os_blocking(dir: std.path.OsPath) -> i32 {
+    fs_blocking<i32>({ =>
+        try {
+            provide { std.os.Libc } { std.os.sync_dir_bytes(dir.view_of())? }
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    })
+}
+
+/// Memory-maps `path` read-only via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_mmap_ro_os_blocking(path: std.path.OsPath) -> std.Result<std.ReadMap, i32> {
+    fs_blocking<std.Result<std.ReadMap, i32>>({ =>
+        try {
+            std.Result.Ok(provide { std.os.Libc } { std.os.mmap_ro_bytes(path.view_of())? })
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        }
+    })
+}
+
+/// Reads up to `want` bytes from `fd` into `into` via `BLOCK_FILES` on `StackTasks`.
+priv fn fs_read_some_max_blocking(fd: std.os.Fd, want: u64, mut into: std.bytes.Bytes) -> std.Result<u64, i32> {
+    let raw: i32 = fd.borrow().raw_fd();
+    let cur: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut into, std.bytes.Bytes.new());
+    let (res, back): (std.Result<u64, i32>, std.bytes.Bytes) = fs_blocking_with<(std.bytes.Bytes, i32, u64), (std.Result<u64, i32>, std.bytes.Bytes)>(
+        (move cur, raw, want),
+        { move req =>
+            let (buf, fd_raw, want_len) = move req;
+            let tmp_fd: std.os.Fd = std.os.from_raw(fd_raw);
+            let r: std.Result<u64, i32> = try {
+                std.Result.Ok(provide { std.os.Libc } { buf.read_from_fd_upto(tmp_fd, want_len)? })
+            } catch {
+                std.os.Errno { code } => std.Result.Err(code),
+            };
+            let _ = std.os.into_raw(move tmp_fd);
+            (r, move buf)
+        },
+    );
+    into = move back;
+    res
+}
+
 /// True only for blocking flock modes; `RangeShared` and `RangeExclusive` use non-blocking
 /// `F_OFD_SETLK` / `WIN_LOCKFILE_FAIL_IMMEDIATELY`.
 priv fn fs_flock_blocks(how: std.os.FlockMode) -> bool {
@@ -511,76 +923,48 @@ pub layer std.sys.SystemFs: std.sys.Fs {
     /// The file's bytes as one list: the read's buffer handed over whole, not copied byte by
     /// byte. A failed read fails before any of that, so it copies nothing.
     fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
-        let b: std.bytes.Bytes = std.bytes.Bytes.new();
-        {
-            let tok = fs_enter_blocking();
-            defer std.rt.exit_blocking(tok);
-            let code: i32 = provide { std.os.Libc } { read_code(path, mut b) };
-            if code != 0 {
-                fail io_of(code, path)
-            };
-        }
+        let (code, b): (i32, std.bytes.Bytes) = fs_read_bytes_blocking(path);
+        if code != 0 {
+            fail io_of(code, path)
+        };
         std.bytes.Bytes.into_vec(move b)
     }
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
-        {
-            let tok = fs_enter_blocking();
-            defer std.rt.exit_blocking(tok);
-            let code: i32 = provide { std.os.Libc } { read_code(path, mut into) };
-            if code != 0 {
-                fail io_of(code, path)
-            };
-        }
+        let code: i32 = fs_read_into_blocking(path, mut into);
+        if code != 0 {
+            fail io_of(code, path)
+        };
     }
     /// The file's bytes as an owned `str`: UTF-8 validated and transferred from the read buffer
     /// without copying. A failed read fails before validation; invalid UTF-8 drops the buffer and
     /// fails `Malformed`.
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
-        let b: std.bytes.Bytes = std.bytes.Bytes.new();
-        {
-            let tok = fs_enter_blocking();
-            defer std.rt.exit_blocking(tok);
-            let code: i32 = provide { std.os.Libc } { read_code(path, mut b) };
-            if code != 0 {
-                fail io_of(code, path)
-            };
-        }
+        let (code, b): (i32, std.bytes.Bytes) = fs_read_bytes_blocking(path);
+        if code != 0 {
+            fail io_of(code, path)
+        };
         std.bytes.Bytes.into_str(move b)?
     }
     fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
-        {
-            let tok = fs_enter_blocking();
-            defer std.rt.exit_blocking(tok);
-            let code: i32 = provide { std.os.Libc } { write_atomic(path, bytes) };
-            if code != 0 {
-                fail io_of(code, path)
-            };
-        }
+        let code: i32 = fs_write_blocking(path, bytes);
+        if code != 0 {
+            fail io_of(code, path)
+        };
     }
     fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-        let out: std.Vec<std.sys.DirEntry> = std.Vec.new();
-        {
-            let tok = fs_enter_blocking();
-            defer std.rt.exit_blocking(tok);
-            let code: i32 = provide { std.os.Libc } { list_into(dir, mut out) };
-            if code != 0 {
-                fail io_of(code, dir)
-            };
-        }
+        let (code, out): (i32, std.Vec<std.sys.DirEntry>) = fs_list_blocking(dir);
+        if code != 0 {
+            fail io_of(code, dir)
+        };
         out.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
             a.name.cmp(b.name)
         });
         out
     }
     fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
-        let listing: std.os.DirListing = {
-            let tok = fs_enter_blocking();
-            defer std.rt.exit_blocking(tok);
-            try {
-                provide { std.os.Libc } { std.os.list_dir_lossless(dir)? }
-            } catch {
-                std.os.Errno { code } => fail io_of(code, dir),
-            }
+        let listing: std.os.DirListing = match move fs_list_lossless_blocking(dir) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
         };
         listing.entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
             a.name.cmp(b.name)
@@ -648,51 +1032,9 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         } else {
             ""
         };
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
-        let need_dir = resolve_needs_dir_in(flavor, path)
-        loop {
-            match std.path.resolve_next(mut w) {
-                std.Option.None {} => break std.path.resolve_finish(w),
-                std.Option.Some { value: cand } => {
-                    let step: LinkStep = try {
-                        match provide { std.os.Libc } { read_link_checked(cand)? } {
-                            LinkTarget.Text { value: link } => LinkStep.Link { target: link },
-                            LinkTarget.NonUtf8 => LinkStep.NonUtf8,
-                        }
-                    } catch {
-                        std.os.Errno { code } => if code == std.os.EINVAL {
-                            if flavor is .Windows {
-                                win_require_literal_path(cand) catch {
-                                    std.os.Errno { code: c } => fail io_of(c, path),
-                                }
-                            }
-                            LinkStep.Plain
-                        } else if code == std.os.ENOENT {
-                            LinkStep.Missing
-                        } else {
-                            fail io_of(code, path)
-                        },
-                    };
-                    match step {
-                        .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
-                        .NonUtf8 => fail std.sys.io(.Invalid, path),
-                        .Plain => if resolve_next_is_parent(w) || (need_dir && w.queue.is_empty()) {
-                            let st = try { provide { std.os.Libc } { std.os.lstat(cand)? } } catch {
-                                std.os.Errno { code } => fail io_of(code, path),
-                            }
-                            if !(mode_kind(std.sys.stat_mode(st)) is .Dir) {
-                                fail std.sys.io(.NotDir, path)
-                            }
-                        },
-                        .Missing => if resolve_next_is_parent(w) {
-                            fail std.sys.io(.NotFound, path)
-                        },
-                    };
-                    continue
-                },
-            }
+        match move fs_resolve_blocking(flavor, base, path) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
         }
     }
     fn exists(path: str) -> bool fails { std.sys.IoError } {
@@ -703,73 +1045,51 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn make_dir_all(path: str) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.mkdir_all(path)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path),
-        }
+        let code: i32 = fs_make_dir_all_blocking(path);
+        if code != 0i32 { fail std.sys.io_of(code, path) }
     }
     fn remove_tree(path: str) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        let failed_rel: Vec<Vec<u8>> = []
-        try {
-            provide { std.os.Libc } { remove_all_tracking(path, mut failed_rel)? }
-        } catch {
-            std.os.Errno { code } => {
-                let shown = remove_tree_error_path_in(
-                    std.path.host_flavor(), path, failed_rel.view_of(),
-                )
-                fail std.sys.io_of(code, shown)
-            }
-        }
+        if fs_remove_tree_blocking(path) is .Err(e) { fail e }
     }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.open(path, std.sys.open_flags(how), 420)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        match move fs_open_blocking(path, std.sys.open_flags(how)) {
+            .Ok(fd) => fd,
+            .Err(code) => fail std.sys.io_of(code, path),
         }
     }
     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        match fs_read_some_blocking(fd, mut into) {
+            .Ok(n) => n,
+            .Err(code) => fail std.sys.io_of(code, ""),
         }
     }
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        let tok = if bytes.len > 0u64 { fs_enter_blocking() } else { std.rt.block_token_none() };
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.write_all(fd, bytes)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
-        }
+        if bytes.len == 0u64 {
+            try {
+                provide { std.os.Libc } { std.os.write_all(fd, bytes)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return
+        };
+        let code: i32 = fs_write_all_blocking(fd, bytes);
+        if code != 0i32 { fail std.sys.io_of(code, "") }
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.sync_as(fd, how)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
-        }
+        let code: i32 = fs_sync_blocking(fd, how);
+        if code != 0i32 { fail std.sys.io_of(code, "") }
     }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
-        let tok = if fs_flock_blocks(how) { fs_enter_blocking() } else { std.rt.block_token_none() };
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.flock(fd, how)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
-        }
+        if !fs_flock_blocks(how) {
+            try {
+                provide { std.os.Libc } { std.os.flock(fd, how)? }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return
+        };
+        let code: i32 = fs_lock_blocking(fd, how);
+        if code != 0i32 { fail std.sys.io_of(code, "") }
     }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
         let meta: std.sys.Stat = provide { std.os.Libc } { fstat_meta(fd)? };
@@ -781,76 +1101,36 @@ pub layer std.sys.SystemFs: std.sys.Fs {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         };
         if len == 0 { return 0 };
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        let raw: i32 = fd.borrow().raw_fd();
-        try {
-            if std.os.target() is .Windows {
-                std.rt.win_read_at_into(raw, at, len, mut into)?
-            } else {
-                provide { std.os.Libc } {
-                    if len <= READ_STREAM_CHUNK || into.cap() - start >= len {
-                        into.read_at(raw, at, len)?
-                    } else {
-                        let pre: u64 = regular_file_prealloc(fd);
-                        let total: u64 = 0;
-                        let first: bool = true;
-                        loop {
-                            let rem: u64 = len - total;
-                            if rem == 0 { break total };
-                            let step: u64 = if rem > READ_STREAM_CHUNK { READ_STREAM_CHUNK } else { rem };
-                            if first && pre > at {
-                                let avail: u64 = pre - at;
-                                let probe: u64 = if avail < READ_BACKED_PREALLOC_CAP { avail + 1 } else { avail };
-                                step = if rem < probe { rem } else { probe };
-                            };
-                            first = false;
-                            let got: u64 = into.read_at(raw, at + total, step)?;
-                            total = total + got;
-                            if got < step { break total }
-                        }
-                    }
-                }
-            }
-        } catch {
-            std.os.Errno { code } => {
-                into.truncate(start);
-                fail std.sys.io_of(code, "")
-            },
+        match fs_read_at_blocking(fd, at, len, start, mut into) {
+            .Ok(n) => n,
+            .Err(code) => fail std.sys.io_of(code, ""),
         }
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len > 0u64 && std.rt.task_blocks_here() {
+            return match move fs_write_at_blocking(fd, at, bytes) {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+        };
         provide { std.os.Libc } { write_at_host(fd.borrow(), at, bytes, true)? }
     }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
         if len > std.sys.MAX_FILE_LEN {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         };
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        let raw: i32 = fd.borrow().raw_fd();
-        if std.os.target() is .Windows {
-            try {
-                std.rt.win_ftruncate(raw, len)?
-            } catch {
-                std.os.Errno { code } => fail std.sys.io_of(code, ""),
-            };
-            return
-        };
-        try {
-            ftruncate_raw(raw, len.to_i64())?
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
-        }
+        let code: i32 = fs_truncate_blocking(fd.borrow().raw_fd(), len);
+        if code != 0i32 { fail std.sys.io_of(code, "") }
     }
     fn temp_seed(leaf: str) -> (i32, u64) {
         let p: i32 = std.os.current_pid().to_i32();
         (p, std.rt.temp_nonce(p, leaf))
     }
     fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        provide { std.os.Libc, std.sys.SystemFs } { fs_copy_host(from, to, opts)? }
+        match move fs_copy_file_blocking(from, to, opts) {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
     }
     fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
         std.Option.Some { value: std.sys.NativeFileFd.from_host(fd) }
@@ -867,31 +1147,18 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.open_bytes(path.view_of(), std.sys.open_flags(how), mode)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        match move fs_open_mode_os_blocking(path, std.sys.open_flags(how), mode) {
+            .Ok(fd) => fd,
+            .Err(code) => fail std.sys.io_of(code, path.display_safe()),
         }
     }
     fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.read_file_bytes(path.view_of(), mut into)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
-        }
+        let code: i32 = fs_read_into_os_blocking(path, mut into);
+        if code != 0i32 { fail std.sys.io_of(code, path.display_safe()) }
     }
     fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.save_atomic_bytes(path.view_of(), bytes.view_of())? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
-        }
+        let code: i32 = fs_write_os_blocking(path, bytes);
+        if code != 0i32 { fail std.sys.io_of(code, path.display_safe()) }
     }
     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
         let st: std.sys.CStat = try {
@@ -951,21 +1218,13 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.sync_dir_bytes(dir.view_of())? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, dir.display_safe()),
-        }
+        let code: i32 = fs_sync_dir_os_blocking(dir);
+        if code != 0i32 { fail std.sys.io_of(code, dir.display_safe()) }
     }
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { std.os.mmap_ro_bytes(path.view_of())? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+        match move fs_mmap_ro_os_blocking(path) {
+            .Ok(m) => m,
+            .Err(code) => fail std.sys.io_of(code, path.display_safe()),
         }
     }
     fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
@@ -983,12 +1242,9 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         let spare: u64 = into.cap() - into.len();
         let budget: u64 = if spare > std.sys.READ_SPARE { spare } else { std.sys.READ_SPARE };
         let want: u64 = if max_bytes < budget { max_bytes } else { budget };
-        let tok = fs_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        try {
-            provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        match fs_read_some_max_blocking(fd, want, mut into) {
+            .Ok(n) => n,
+            .Err(code) => fail std.sys.io_of(code, ""),
         }
     }
     fn exchange(from: str, to: str) fails { std.sys.IoError } {

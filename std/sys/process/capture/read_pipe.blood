@@ -96,7 +96,27 @@ pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: s
         return 0u64
     };
     let fd: std.os.Fd = std.os.from_raw(raw);
-    let got: std.Result<u64, i32> = {
+    let got: std.Result<u64, i32> = if std.rt.task_polls_here() {
+        loop {
+            let fds: std.os.PollBatch = std.os.poll_batch(raw, std.os.POLLIN);
+            let rc: i32 = try {
+                provide { std.os.Libc } { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0i32)? }
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { 1i32 },
+            };
+            if rc != 0i32 { break () };
+            let at = std.rt.task_poll_word(raw, std.rt.TASK_POLL_READ);
+            if at == 0u64 { break () };
+            let seen = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst);
+            if !std.rt.task_poll_arm(raw, std.rt.TASK_POLL_READ) { break () };
+            std.rt.park_u32(at, seen)
+        };
+        try {
+            std.Result.Ok(provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? })
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        }
+    } else {
         let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
         defer std.rt.exit_blocking(tok);
         // While the pool has no confirmed-running rescue thread (`pool_host_wait_slice_ns`

@@ -169,6 +169,60 @@ priv fn pipe_poll_read(target_fd: i32, sibling_fd: i32, ms: i32, deadline: std.O
     } else {
         1u64
     };
+    if std.rt.task_polls_here() && ms != 0i32 {
+        let probe_r: i32 = try {
+            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(nfds), 0i32)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) },
+        }
+        if probe_r > 0i32 {
+            return (fds.items[0].revents != 0i16, sibling_fd >= 0 && fds.items[1].revents != 0i16)
+        }
+        if sibling_fd < 0i32 {
+            let at = std.rt.task_poll_word(target_fd, std.rt.TASK_POLL_READ)
+            if at != 0u64 {
+                let seen = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst)
+                if std.rt.task_poll_arm(target_fd, std.rt.TASK_POLL_READ) {
+                    let bound: Option<u64> = match deadline {
+                        std.Option.None => if ms < 0i32 { .None } else { .Some(ms.to_u64() * 1_000_000u64) },
+                        std.Option.Some { value: end } => {
+                            let now = std.rt.monotonic_ns()
+                            if now >= end { return (false, false) }
+                            .Some(end - now)
+                        },
+                    }
+                    let _ = std.rt.park_cancel(at, seen, bound)
+                    let post_r: i32 = try {
+                        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 0i32)?
+                    } catch {
+                        std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) },
+                    }
+                    return (post_r > 0i32 && fds.items[0].revents != 0i16, false)
+                }
+            }
+        }
+        if std.rt.task_blocks_here() {
+            let left_ms: i32 = match deadline {
+                std.Option.None => ms,
+                std.Option.Some { value: end } => std.os.remaining_ms(end, std.rt.monotonic_ns()),
+            }
+            let (off_r, off_e0, off_e1, off_err): (i32, i16, i16, i32) = std.tasks.blocking_as<(i32, i16, i16, i32)>(std.rt.BLOCK_FILES, { =>
+                let local_fds = std.os.poll_batch(target_fd, std.os.POLLIN)
+                if sibling_fd >= 0i32 {
+                    local_fds.items[1] = std.os.PollFd { fd: sibling_fd, events: std.os.POLLIN, revents: 0i16 }
+                }
+                try {
+                    let r = provide { std.os.Libc } { std.os.Libc.poll(mut local_fds, std.ffi.CNfds.from_u64(nfds), left_ms)? }
+                    (r, local_fds.items[0].revents, local_fds.items[1].revents, 0i32)
+                } catch {
+                    std.os.Errno { code } => if code == std.os.EINTR { (0i32, 0i16, 0i16, 0i32) } else { (-1i32, 0i16, 0i16, code) },
+                }
+            })
+            if off_err != 0i32 { fail std.sys.io_of(off_err, program) }
+            if off_r <= 0i32 { return (false, false) }
+            return (off_e0 != 0i16, sibling_fd >= 0 && off_e1 != 0i16)
+        }
+    }
     let ready: i32 = {
         let tok: std.rt.BlockToken = if ms != 0 { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() };
         defer std.rt.exit_blocking(tok);

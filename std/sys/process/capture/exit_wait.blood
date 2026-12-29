@@ -233,10 +233,82 @@ priv fn proc_exit_wait_darwin(kq: i32, wait_ns: u64) -> ProcExitStep needs { std
     step
 }
 
-/// Waits up to `wait_ns` on Linux `pidfd` `fd`, slicing by `pool_host_wait_slice_ns`.
+/// Parks a stackful task on Linux `pidfd` `fd` via `poll.blood` for up to `wait_ns` (`0` for no
+/// timeout), returning `.None` if the kernel queue cannot watch `fd` so caller falls back to `poll`.
+priv fn proc_poll_pidfd_task(fd: i32, wait_ns: u64) -> Option<ProcExitStep> needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) || !std.rt.task_polls_here() {
+        return .None
+    }
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    let probe: ProcExitStep = try {
+        let rc: i32 = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0i32)?
+        if rc > 0i32 { .Ready } else { .Timeout }
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { .Interrupted } else { .Failed },
+    }
+    if !(probe is .Timeout) {
+        return .Some(probe)
+    }
+    let at = std.rt.task_poll_word(fd, std.rt.TASK_POLL_READ)
+    if at == 0u64 {
+        return .None
+    }
+    let seen = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst)
+    if !std.rt.task_poll_arm(fd, std.rt.TASK_POLL_READ) {
+        return .None
+    }
+    let bound: Option<u64> = if wait_ns == 0u64 { .None } else { .Some(wait_ns) }
+    let _ = std.rt.park_cancel(at, seen, bound)
+    let after: ProcExitStep = try {
+        let rc: i32 = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0i32)?
+        if rc > 0i32 { .Ready } else { .Timeout }
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { .Interrupted } else { .Failed },
+    }
+    .Some(after)
+}
+
+/// Waits for `pid` to exit on Linux under `StackTasks` by opening a `pidfd` and parking on it in
+/// `poll.blood` without holding a scheduler worker thread. Returns `.None` if unavailable so caller
+/// falls back to offloaded or blocking `waitpid`.
+priv fn proc_wait_pidfd_blocking_linux(pid: std.sys.SpawnPid) -> Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
+    if !(std.os.target() is .Linux) || !std.rt.task_polls_here() || pid.value <= 0i32 {
+        return .None
+    }
+    let first: Option<std.sys.Exit> = try { poll_exit(pid)? } catch { std.sys.IoError { .. } => .None }
+    if first is .Some(_) {
+        return first
+    }
+    let opened = provide { PidfdSys } { proc_exit_open_linux(pid.value) }
+    let pfd: i32 = match opened {
+        .ProbeFirst(.Pidfd(fd)) => fd,
+        .ProbeFirst(_) => {
+            return try { poll_exit(pid)? } catch { std.sys.IoError { .. } => .None }
+        },
+        .Ready(_) => return .None,
+    }
+    defer std.sys.close_raw(pfd)
+    loop {
+        let got: Option<std.sys.Exit> = try { poll_exit(pid)? } catch { std.sys.IoError { .. } => .None }
+        if got is .Some(_) { break got }
+        let at = std.rt.task_poll_word(pfd, std.rt.TASK_POLL_READ)
+        if at == 0u64 { break .None }
+        let seen = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst)
+        if !std.rt.task_poll_arm(pfd, std.rt.TASK_POLL_READ) { break .None }
+        let again: Option<std.sys.Exit> = try { poll_exit(pid)? } catch { std.sys.IoError { .. } => .None }
+        if again is .Some(_) { break again }
+        std.rt.park_u32(at, seen)
+    }
+}
+
+/// Waits up to `wait_ns` on Linux `pidfd` `fd`, parking in `poll.blood` on `StackTasks` and
+/// otherwise slicing by `pool_host_wait_slice_ns`.
 priv fn proc_exit_wait_linux(fd: i32, wait_ns: u64) -> ProcExitStep needs { std.os.Libc } {
     if !(std.os.target() is .Linux) {
         return .Failed
+    }
+    if proc_poll_pidfd_task(fd, wait_ns) is .Some(step) {
+        return step
     }
     let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
     let sliced: bool = pool_slice != 0 && pool_slice < wait_ns

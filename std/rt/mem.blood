@@ -345,6 +345,9 @@ pub const TLS_FLAG_PREEMPT_ACTIVE: u64 = 0x80_0000_0000u64;
 /// so the allocation profiler treats them as managed workers rather than foreign threads while
 /// keeping `POOL_WORKER_BIT` and `BLK_WORKER_BIT` clear.
 pub const DEDICATED_THREAD_BIT: u64 = 1u64 << 41
+/// Bit 42 of [[TLS_FLAGS]]: set on `std/rt/stask/block.blood` helper threads so nested blocking OS
+/// calls run directly inline without re-enqueueing onto a helper class queue.
+pub const BLOCK_HELPER_BIT: u64 = 1u64 << 42
 /// The 32-byte class's free-list head.
 pub const TLS_BUF_HEAD_0: u64 = 8u64;
 /// The 64-byte class's free-list head.
@@ -750,9 +753,20 @@ pub const TASK_OP_NOW: u64 = 3u64
 /// `POLL(fd, direction, arm)` answers the address of the counter of a descriptor's events in a direction,
 /// and first asks the kernel for the next one when `arm` is not `0`. `0` when it cannot.
 pub const TASK_OP_POLL: u64 = 4u64
+/// `BLOCK(op_and_class, rec, flags)` serves the classified blocking helper pools (`std/rt/stask/block.blood`).
+pub const TASK_OP_BLOCK: u64 = 5u64
 /// The directions of a descriptor a task waits for one of.
 pub const TASK_POLL_READ: u64 = 1u64
 pub const TASK_POLL_WRITE: u64 = 2u64
+/// Classified blocking helper pool classes (`std/rt/stask/block.blood`).
+pub const BLOCK_FILES: u64 = 0u64
+pub const BLOCK_NAMES: u64 = 1u64
+pub const BLOCK_USER: u64 = 2u64
+pub const BLOCK_LOG: u64 = 3u64
+/// Sub-operations for [[TASK_OP_BLOCK]], encoded in bits 8..15 of `a0` with class in bits 0..7.
+pub const BLOCK_OP_ENQUEUE: u64 = 0u64
+pub const BLOCK_OP_CANCEL_QUEUED: u64 = 1u64
+pub const BLOCK_OP_STATS: u64 = 2u64
 
 /// Whether stackful tasks are running, so parks and wakes must ask their scheduler first.
 @inline
@@ -850,6 +864,26 @@ pub fn task_try_poll(fd: i32, direction: u64, timeout_ns: u64) -> bool {
     if at == 0u64 { return false }
     let seen = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst)
     task_poll_arm(fd, direction) && task_try_park(at, seen, timeout_ns)
+}
+
+/// Whether the caller is an unpinned stackful task whose blocking OS calls should offload to the
+/// classified helper pools (`std/rt/stask/block.blood`) instead of holding a scheduler worker.
+@inline
+@overflow(wrap)
+pub fn task_blocks_here() -> bool {
+    if std.os.target_os() >= 2u8 || !tasks_hooked() { return false }
+    let tls = rt_tls_addr<RtTls>()
+    rt_load_u64(tls, TLS_TASK) != 0u64
+        && rt_load_u64(tls, TLS_TASK_PIN) == 0u64
+        && (rt_load_u64(tls, TLS_FLAGS) & BLOCK_HELPER_BIT) == 0u64
+}
+
+/// Dispatches a [[TASK_OP_BLOCK]] sub-operation to the active stackful scheduler without pulling
+/// `std/rt/stask/block.blood` into `RtMode.Stackless` binaries.
+@overflow(wrap)
+pub fn task_block_dispatch(op: u64, class: u64, rec: u64, flags: u64) -> u64 {
+    if std.os.target_os() >= 2u8 || !tasks_hooked() { return 0u64 }
+    task_dispatch(TASK_OP_BLOCK, (op << 8u64) | (class & 0xFFu64), rec, flags)
 }
 
 /// Counts a thread into ([[ROOT_THREAD_PARKS]]) or out of a kernel park. Counted before the kernel

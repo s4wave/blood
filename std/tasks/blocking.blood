@@ -1,0 +1,477 @@
+/// Blocking helper pool APIs for stackful tasks (`std.tasks.blocking`, `blocking_cancel`,
+/// `blocking_leave`, and class-specific variants).
+///
+/// Offloads blocking OS or user work to four independent bounded helper pools
+/// (`Files` 64, `Names` 32, `User` 512 lazy, `Log` 4) via `std.rt.task_block_dispatch`, keeping
+/// `std/rt/stask/block.blood` unlinked from `RtMode.Stackless` binaries.
+namespace std.tasks;
+
+/// Blocking helper pool class identifiers matching `std/rt/stask/block.blood`.
+pub const BLOCK_FILES: u64 = std.rt.BLOCK_FILES
+pub const BLOCK_NAMES: u64 = std.rt.BLOCK_NAMES
+pub const BLOCK_USER: u64 = std.rt.BLOCK_USER
+pub const BLOCK_LOG: u64 = std.rt.BLOCK_LOG
+
+/// Snapshot of one blocking helper class and the scheduler's `TaskGuard` room/width.
+@derive(std.Eq, std.Show, Copy)
+pub struct BlockClassStats {
+    pub servers: u64,
+    pub running: u64,
+    pub idle: u64,
+    pub queued: u64,
+    pub completed: u64,
+    pub sched_room: u64,
+    pub sched_width: u64,
+}
+
+/// Stack-pinned result container for non-detachable blocking calls (`0 B` heap).
+@interior_mut
+priv struct BlockSlot<T> {
+    value: std.Option<T>,
+}
+
+priv fn block_slot_addr<T: ?Discard>(s: BlockSlot<T>) -> u64 = @intrinsic("atomic_addr");
+
+/// Traps if a completed blocking call failed to populate its output slot.
+priv fn block_slot_check(ok: bool) requires ok {}
+
+/// Unreachable helper for impossible empty-slot paths.
+priv fn block_slot_unreachable<T: ?Discard>() -> T {
+    block_slot_check(false)
+    block_slot_unreachable<T>()
+}
+
+/// Extracts the result from `slot` after a blocking call completed cleanly.
+priv fn block_slot_take<T: ?Discard>(move slot: BlockSlot<T>) -> T {
+    let BlockSlot { value } = move slot
+    match move value {
+        .Some(v) => v,
+        .None => block_slot_unreachable<T>(),
+    }
+}
+
+/// Non-returning trap helper that consumes an unexpected linear value on unreachable paths.
+priv fn block_slot_trap_consume<T: ?Discard>(move x: T) {
+    block_slot_check(false)
+    block_slot_trap_consume<T>(move x)
+}
+
+/// Consumes an empty `slot` after a queued call was cancelled before running.
+priv fn block_slot_discard_empty<T: ?Discard>(move slot: BlockSlot<T>) {
+    let BlockSlot { value } = move slot
+    match move value {
+        .None => (),
+        .Some(v) => block_slot_trap_consume<T>(move v),
+    }
+}
+
+/// Runs `f` on blocking helper class `class` when running under `StackTasks`, leaving scheduler
+/// worker threads free for other tasks. Outside `StackTasks` (or inside a helper thread, C
+/// callback, VM, Wasm, or Windows), brackets `f` with `std.rt.enter_blocking(.Syscall)` inline.
+pub fn blocking_as<T: ?Discard>(class: u64, f: () -> T from {}) -> T {
+    if !std.rt.task_blocks_here() {
+        if std.os.target() is .Wasm { return f() }
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return f()
+    }
+    let slot = BlockSlot<T> { value: .None }
+    let slot_addr = block_slot_addr<T>(slot)
+    let (code, env, _pay) = std.rt.rt_job_parts_fn({ =>
+        let out = f()
+        std.rt.cell_store_at<std.Option<T>>(slot_addr, move std.Option<T>.Some { value: out })
+    })
+    let ran = std.rt.block_call_stack(class, code, env, false)
+    let _ = std.u64.black_box(env)
+    let _ = std.u64.black_box(slot_addr)
+    if ran == std.rt.CALL_ENDED {
+        block_slot_take<T>(move slot)
+    } else {
+        block_slot_discard_empty<T>(move slot)
+        f()
+    }
+}
+
+/// Runs `f(move arg)` on blocking helper class `class` with stack-allocated input/output slots
+/// (`0 B` heap), supporting linear or owned inputs and outputs without copying.
+pub fn blocking_with_as<A: ?Discard, T: ?Discard>(class: u64, move arg: A, f: (move A) -> T) -> T {
+    if !std.rt.task_blocks_here() {
+        if std.os.target() is .Wasm { return f(move arg) }
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return f(move arg)
+    }
+    let in_slot = BlockSlot<A> { value: std.Option<A>.Some { value: move arg } }
+    let in_addr = block_slot_addr<A>(in_slot)
+    let out_slot = BlockSlot<T> { value: .None }
+    let out_addr = block_slot_addr<T>(out_slot)
+    let (code, env, _pay) = std.rt.rt_job_parts_fn({ =>
+        let taken: std.Option<A> = std.rt.cell_load_at<std.Option<A>>(in_addr)
+        std.rt.cell_store_at<std.Option<A>>(in_addr, move std.Option<A>.None)
+        match move taken {
+            .Some(a) => {
+                let out = f(move a)
+                std.rt.cell_store_at<std.Option<T>>(out_addr, move std.Option<T>.Some { value: out })
+            },
+            .None => block_slot_check(false),
+        }
+    })
+    let ran = std.rt.block_call_stack(class, code, env, false)
+    let _ = std.u64.black_box(env)
+    let _ = std.u64.black_box(in_addr)
+    let _ = std.u64.black_box(out_addr)
+    if ran == std.rt.CALL_ENDED {
+        block_slot_discard_empty<A>(move in_slot)
+        block_slot_take<T>(move out_slot)
+    } else {
+        let restored = block_slot_take<A>(move in_slot)
+        block_slot_discard_empty<T>(move out_slot)
+        f(move restored)
+    }
+}
+
+/// Runs `f` on the `BLOCK_USER` helper pool (up to 512 lazy helper threads) without holding a
+/// `StackTasks` scheduler worker thread.
+pub fn blocking<T: ?Discard>(f: () -> T from {}) -> T {
+    blocking_as<T>(BLOCK_USER, f)
+}
+
+/// Runs `f` on blocking helper class `class`, cancelling immediately with [[Cancelled]] if the
+/// caller's scope is already cancelled or cancels while the call is still queued before a helper
+/// thread claims it. Once a helper thread starts running `f`, waits for completion to preserve
+/// `NoStackUAF`.
+pub fn blocking_cancel_as<T: ?Discard>(class: u64, f: () -> T from {}) -> T fails { Cancelled } {
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail Cancelled {}
+    }
+    if !std.rt.task_blocks_here() {
+        if std.os.target() is .Wasm { return f() }
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return f()
+    }
+    let slot = BlockSlot<T> { value: .None }
+    let slot_addr = block_slot_addr<T>(slot)
+    let (code, env, _pay) = std.rt.rt_job_parts_fn({ =>
+        let out = f()
+        std.rt.cell_store_at<std.Option<T>>(slot_addr, move std.Option<T>.Some { value: out })
+    })
+    let st = std.rt.block_call_stack(class, code, env, true)
+    let _ = std.u64.black_box(env)
+    let _ = std.u64.black_box(slot_addr)
+    if st == std.rt.CALL_CANCELLED {
+        block_slot_discard_empty<T>(move slot)
+        fail Cancelled {}
+    }
+    if st == std.rt.CALL_ENDED {
+        block_slot_take<T>(move slot)
+    } else {
+        block_slot_discard_empty<T>(move slot)
+        f()
+    }
+}
+
+/// Runs `f` on the `BLOCK_USER` helper pool with queued cancellation support.
+pub fn blocking_cancel<T: ?Discard>(f: () -> T from {}) -> T fails { Cancelled } {
+    blocking_cancel_as<T>(BLOCK_USER, f)?
+}
+
+/// Runs `f(move arg)` on blocking helper class `class` inside a detachable heap record
+/// (`BlockPools.tla` `Heap` call). If the caller's scope is cancelled while `f` is queued or
+/// already running, detaches immediately and fails [[Cancelled]]: queued records are dropped and
+/// freed by the caller, while running records transfer ownership atomically to the helper thread
+/// so the helper drops `T` and frees the record once `f` eventually returns.
+pub fn blocking_leave_as<A: std.Portable, T: std.Portable>(
+    class: u64,
+    move arg: A,
+    f: (move A) -> T,
+) -> T fails { Cancelled } {
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail Cancelled {}
+    }
+    if !std.rt.task_blocks_here() {
+        if std.os.target() is .Wasm { return f(move arg) }
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return f(move arg)
+    }
+
+    // Reserve a single heap block holding the BlockCall header, copied job/drop closure envs,
+    // and an aligned payload slot shared by A (input) and T (output).
+    let slot_size = std.num.max<u64>(std.num.max<u64>(std.mem.size_of<A>(), std.mem.size_of<T>()), 1u64)
+    let slot_align = std.num.max<u64>(std.num.max<u64>(std.mem.align_of<A>(), std.mem.align_of<T>()), 16u64)
+    let probe_slot: u64 = 0u64
+    let (_, _, pay) = std.rt.rt_job_parts_fn({ =>
+        let a = std.rt.cell_load_at<A>(probe_slot)
+        let out = f(move a)
+        std.rt.cell_store_at<T>(probe_slot, move out)
+    })
+    let (_, _, drop_pay) = std.rt.rt_job_parts_fn({ =>
+        let _dead: T = std.rt.cell_load_at<T>(probe_slot)
+    })
+    let (rec, slot_addr) = std.rt.block_heap_alloc(pay, drop_pay, slot_size, slot_align)
+    if rec == 0u64 {
+        if std.os.target() is .Wasm { return f(move arg) }
+        let tok = std.rt.enter_blocking(.Syscall)
+        defer std.rt.exit_blocking(tok)
+        return f(move arg)
+    }
+
+    std.rt.cell_store_at<A>(slot_addr, move arg)
+    let (code, env, real_pay) = std.rt.rt_job_parts_fn({ =>
+        let a = std.rt.cell_load_at<A>(slot_addr)
+        let out = f(move a)
+        std.rt.cell_store_at<T>(slot_addr, move out)
+    })
+    let (drop_code, drop_env, real_drop_pay) = std.rt.rt_job_parts_fn({ =>
+        let _dead: T = std.rt.cell_load_at<T>(slot_addr)
+    })
+    std.rt.block_heap_fill(rec, code, env, real_pay, drop_code, drop_env, real_drop_pay)
+    let _ = std.u64.black_box(env)
+    let _ = std.u64.black_box(drop_env)
+
+    let st = std.rt.block_call_heap(class, rec)
+    if st == std.rt.CALL_LEFT {
+        // Ownership transferred to the helper thread; caller never touches `rec` again.
+        fail Cancelled {}
+    }
+    if st == std.rt.CALL_CANCELLED {
+        // Removed while still queued; helper never ran, so `slot_addr` still holds `A`.
+        let _dead_a: A = std.rt.cell_load_at<A>(slot_addr)
+        std.rt.block_heap_free(rec)
+        fail Cancelled {}
+    }
+    if st == std.rt.CALL_FALLBACK {
+        let a = std.rt.cell_load_at<A>(slot_addr)
+        std.rt.block_heap_free(rec)
+        return f(move a)
+    }
+    // `st == CALL_ENDED` and `BR_WAKING == 0`: caller owns reading `T` and freeing `rec`.
+    let out = std.rt.cell_load_at<T>(slot_addr)
+    std.rt.block_heap_free(rec)
+    out
+}
+
+/// Runs `f(move arg)` on the `BLOCK_USER` helper pool inside a detachable heap record.
+pub fn blocking_leave<A: std.Portable, T: std.Portable>(
+    move arg: A,
+    f: (move A) -> T,
+) -> T fails { Cancelled } {
+    blocking_leave_as<A, T>(BLOCK_USER, move arg, f)?
+}
+
+/// Returns a live snapshot of blocking helper class `class` and scheduler room/width.
+pub fn block_class_stats(class: u64) -> BlockClassStats {
+    let raw = std.rt.block_stats_raw(class)
+    BlockClassStats {
+        servers: raw.0,
+        running: raw.1,
+        idle: raw.2,
+        queued: raw.3,
+        completed: raw.4,
+        sched_room: raw.5,
+        sched_width: raw.6,
+    }
+}
+
+namespace std.rt;
+
+/// Stack-pinned 112-byte `BlockCall` buffer (`14 * u64`, matches `BR_BYTES`).
+@repr(C)
+@align(16)
+@interior_mut
+priv struct BlockCallBuf {
+    words: [u64; 14],
+}
+
+priv fn block_call_buf_addr(b: BlockCallBuf) -> u64 = @intrinsic("atomic_addr");
+
+/// Stack-pinned 56-byte stats buffer (`7 * u64`, matches `BS_BYTES`).
+@repr(C)
+@interior_mut
+priv struct BlockStatsBuf {
+    words: [u64; 7],
+}
+
+priv fn block_stats_buf_addr(b: BlockStatsBuf) -> u64 = @intrinsic("atomic_addr");
+
+/// Waits for a server thread's final wake touch (`BR_WAKING == 0`) with Acquire ordering so every
+/// server access to `rec` happens-before caller reclamation.
+@inline
+@overflow(wrap)
+priv fn block_wait_waking_done(rec: u64) {
+    while std.rt.atomic_load_at<u32>(rec + BR_WAKING, std.sync.Ordering.Acquire) != 0u32 {
+        pool_yield()
+    }
+}
+
+/// Submits a stack-allocated `BlockCall` to class `class` and waits until completion, queued
+/// cancellation (when `cancellable`), or `CALL_FALLBACK`.
+@overflow(wrap)
+pub fn block_call_stack(class: u64, code: u64, env: u64, cancellable: bool) -> u32 {
+    let buf = BlockCallBuf { words: [0u64; 14] }
+    let rec = block_call_buf_addr(buf)
+    std.rt.atomic_store_at<u32>(rec + BR_STATE, CALL_QUEUED, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(rec + BR_WAKE, 0u32, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(rec + BR_WAKING, 0u32, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(rec + BR_KIND, CALL_KIND_STACK, std.sync.Ordering.Relaxed)
+    rt_store_u64(rec, BR_CODE, code)
+    rt_store_u64(rec, BR_ENV, env)
+    rt_store_u64(rec, BR_CANCEL_CELL, tls_get(TLS_CANCEL_CELL))
+    rt_store_u64(rec, BR_CANCEL_HUB, tls_get(TLS_CANCEL_HUB))
+    rt_store_u64(rec, BR_MASK_DEPTH, tls_get(TLS_MASK_DEPTH))
+
+    if task_block_dispatch(BLOCK_OP_ENQUEUE, class, rec, 0u64) == 0u64 {
+        let _ = std.u64.black_box(rec)
+        return CALL_FALLBACK
+    }
+
+    let st: u32 = loop {
+        let seq = std.rt.atomic_load_at<u32>(rec + BR_WAKE, std.sync.Ordering.SeqCst)
+        let cur = std.rt.atomic_load_at<u32>(rec + BR_STATE, std.sync.Ordering.SeqCst)
+        if cur == CALL_ENDED || cur == CALL_FALLBACK { break cur }
+        if cancellable && cur == CALL_QUEUED && cancel_scope_state() == CANCEL_SCOPE_CANCELLED {
+            if task_block_dispatch(BLOCK_OP_CANCEL_QUEUED, class, rec, 0u64) != 0u64 {
+                break CALL_CANCELLED
+            }
+            continue
+        }
+        if cancellable && cur == CALL_QUEUED {
+            let _ = std.rt.park_cancel(rec + BR_WAKE, seq, .None)
+        } else {
+            std.rt.park_u32(rec + BR_WAKE, seq)
+        }
+    }
+    if st != CALL_CANCELLED {
+        block_wait_waking_done(rec)
+    }
+    let _ = std.u64.black_box(rec)
+    st
+}
+
+/// Rounds `v` up to a multiple of power-of-two `align`.
+@inline
+@overflow(wrap)
+priv fn block_align_up(v: u64, align: u64) -> u64 {
+    (v + align - 1u64) & (~(align - 1u64))
+}
+
+/// Allocates one contiguous host-heap block for a detachable `Heap` call record, returning
+/// `(rec_addr, aligned_slot_addr)` or `(0, 0)` on OOM.
+@overflow(wrap)
+pub fn block_heap_alloc(pay: u64, drop_pay: u64, slot_size: u64, slot_align: u64) -> (u64, u64) {
+    let env_off = BR_BYTES
+    let drop_off = block_align_up(env_off + pay, 16u64)
+    let raw_slot_off = drop_off + drop_pay
+    let total = raw_slot_off + slot_align + slot_size
+    let rec = rt_alloc_host(total)
+    if rec == 0u64 { return (0u64, 0u64) }
+    for i in 0u64..(BR_BYTES / 8u64) {
+        rt_store_u64(rec, i * 8u64, 0u64)
+    }
+    let slot_addr = block_align_up(rec + raw_slot_off, slot_align)
+    rt_store_u64(rec, BR_SLOT, slot_addr)
+    (rec, slot_addr)
+}
+
+/// Populates a detachable `Heap` call record's job and drop closures inside `rec`.
+@overflow(wrap)
+pub fn block_heap_fill(
+    rec: u64,
+    code: u64,
+    env: u64,
+    pay: u64,
+    drop_code: u64,
+    drop_env: u64,
+    drop_pay: u64,
+) {
+    let env_off = BR_BYTES
+    let drop_off = block_align_up(env_off + pay, 16u64)
+    let dst_env = if pay > 0u64 {
+        rt_memcpy(rec, env_off, env, 0u64, pay)
+        rec + env_off
+    } else {
+        0u64
+    }
+    let dst_drop_env = if drop_pay > 0u64 {
+        rt_memcpy(rec, drop_off, drop_env, 0u64, drop_pay)
+        rec + drop_off
+    } else {
+        0u64
+    }
+    std.rt.atomic_store_at<u32>(rec + BR_STATE, CALL_QUEUED, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(rec + BR_WAKE, 0u32, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(rec + BR_WAKING, 0u32, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(rec + BR_KIND, CALL_KIND_HEAP, std.sync.Ordering.Relaxed)
+    rt_store_u64(rec, BR_CODE, code)
+    rt_store_u64(rec, BR_ENV, dst_env)
+    rt_store_u64(rec, BR_DROP_CODE, drop_code)
+    rt_store_u64(rec, BR_DROP_ENV, dst_drop_env)
+    rt_store_u64(rec, BR_CANCEL_CELL, 0u64)
+    rt_store_u64(rec, BR_CANCEL_HUB, 0u64)
+    rt_store_u64(rec, BR_MASK_DEPTH, 0u64)
+}
+
+/// Enqueues detachable `Heap` record `rec` on class `class` and waits with cancellation/detach.
+@overflow(wrap)
+pub fn block_call_heap(class: u64, rec: u64) -> u32 {
+    if task_block_dispatch(BLOCK_OP_ENQUEUE, class, rec, 0u64) == 0u64 {
+        return CALL_FALLBACK
+    }
+    let st: u32 = loop {
+        let seq = std.rt.atomic_load_at<u32>(rec + BR_WAKE, std.sync.Ordering.SeqCst)
+        let cur = std.rt.atomic_load_at<u32>(rec + BR_STATE, std.sync.Ordering.SeqCst)
+        if cur == CALL_ENDED || cur == CALL_FALLBACK { break cur }
+        if cancel_scope_state() == CANCEL_SCOPE_CANCELLED {
+            if cur == CALL_QUEUED {
+                if task_block_dispatch(BLOCK_OP_CANCEL_QUEUED, class, rec, 0u64) != 0u64 {
+                    break CALL_CANCELLED
+                }
+                continue
+            }
+            // CallerLeave(k): transfer heap record ownership atomically to the running server.
+            let (_, left) = std.rt.atomic_cas_at<u32>(
+                rec + BR_STATE,
+                CALL_RUNNING,
+                CALL_LEFT,
+                std.sync.Ordering.SeqCst,
+                std.sync.Ordering.Acquire,
+            )
+            if left { break CALL_LEFT }
+            continue
+        }
+        let _ = std.rt.park_cancel(rec + BR_WAKE, seq, .None)
+    }
+    if st == CALL_ENDED || st == CALL_FALLBACK {
+        block_wait_waking_done(rec)
+    }
+    st
+}
+
+/// Frees a detachable `Heap` call record owned by the caller.
+pub fn block_heap_free(rec: u64) {
+    rt_free_host(rec)
+}
+
+/// Reads a raw 7-word stats snapshot for `class` via [[BLOCK_OP_STATS]].
+pub fn block_stats_raw(class: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let buf = BlockStatsBuf { words: [0u64; 7] }
+    let addr = block_stats_buf_addr(buf)
+    if task_block_dispatch(BLOCK_OP_STATS, class, addr, 0u64) == 0u64 {
+        let _ = std.u64.black_box(addr)
+        return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let out = (
+        rt_load_u64(addr, BS_SERVERS),
+        rt_load_u64(addr, BS_RUNNING),
+        rt_load_u64(addr, BS_IDLE),
+        rt_load_u64(addr, BS_QUEUED),
+        rt_load_u64(addr, BS_COMPLETED),
+        rt_load_u64(addr, BS_SCHED_ROOM),
+        rt_load_u64(addr, BS_SCHED_WIDTH),
+    )
+    let _ = std.u64.black_box(addr)
+    out
+}
+
+namespace std.tasks;

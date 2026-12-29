@@ -306,10 +306,54 @@ priv fn dns_enter_blocking() -> std.rt.BlockToken {
     }
 }
 
+/// Runs POSIX `getaddrinfo`, collects unique canonical addresses, and frees `addrinfo` on every
+/// exit path. Safe to run on a detachable `BLOCK_NAMES` helper thread because `host` is owned and
+/// `freeaddrinfo` runs before returning even if the caller already detached.
+priv fn dns_resolve_posix_inner(host: str, hints: std.sys.CAddrInfo) -> Result<Vec<str>, std.sys.DnsError> {
+    let res: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = Option.None
+    let rc: i32 = provide { Arena } {
+        let cnode: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(host)?
+        } catch {
+            std.Malformed { .. } => return Result<Vec<str>, std.sys.DnsError>.Err {
+                error: std.sys.DnsError.InvalidHost { host: host.clone() },
+            },
+        }
+        provide { std.sys.DnsSys } {
+            std.sys.DnsSys.getaddrinfo(cnode, Option.None, hints, mut res)
+        }
+    }
+    if rc != 0 {
+        return Result<Vec<str>, std.sys.DnsError>.Err { error: std.sys.dns_error_of(host, rc) }
+    }
+    let Option.Some(head) = res else {
+        return Result<Vec<str>, std.sys.DnsError>.Err {
+            error: std.sys.DnsError.NotFound { host: host.clone() },
+        }
+    }
+    defer {
+        provide { std.sys.DnsSys } { std.sys.DnsSys.freeaddrinfo(head) }
+    }
+    let layout = if std.os.linux() {
+        linux_addrinfo_layout(std.rt.dns_read_u64(head.raw(), 24))
+    } else {
+        std.sys.addrinfo_layout()
+    }
+    let out: Vec<str> = collect_addrinfo(head.raw(), layout)
+    if out.len() == 0 {
+        return Result<Vec<str>, std.sys.DnsError>.Err {
+            error: std.sys.DnsError.NotFound { host: host.clone() },
+        }
+    }
+    Result<Vec<str>, std.sys.DnsError>.Ok { value: out }
+}
+
 /// The machine's resolver via `getaddrinfo`. Calls `std.sys.wsa_ensure()` first on Windows and
 /// frees the `addrinfo` list via `freeaddrinfo` on every exit path once `getaddrinfo` succeeds.
-/// Brackets `getaddrinfo` with `std.rt.enter_blocking` / `std.rt.exit_blocking` on non-Wasm
-/// targets so blocking DNS calls release their `PoolTasks` runnable slot.
+/// Under `StackTasks` on POSIX, routes through detachable `BLOCK_NAMES` (`blocking_leave_as`) so
+/// cancelled lookups to unresponsive DNS servers return immediately with `ECANCELED` without
+/// stalling scheduler workers or file I/O. Elsewhere, brackets `getaddrinfo` with
+/// `std.rt.enter_blocking` / `std.rt.exit_blocking` on non-Wasm targets.
 pub layer std.sys.Dns.Live: std.sys.Dns {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
         std.sys.dns_validate_host(host)?
@@ -359,6 +403,24 @@ pub layer std.sys.Dns.Live: std.sys.Dns {
                 fail std.sys.DnsError.NotFound { host: host.clone() }
             }
             return out
+        }
+        if std.rt.task_blocks_here() {
+            let offloaded: Result<Vec<str>, std.sys.DnsError> = try {
+                std.tasks.blocking_leave_as<(str, std.sys.CAddrInfo), Result<Vec<str>, std.sys.DnsError>>(
+                    std.rt.BLOCK_NAMES,
+                    (host.clone(), hints),
+                    { move req => dns_resolve_posix_inner(req.0, req.1) },
+                )?
+            } catch {
+                std.tasks.Cancelled {} => fail std.sys.DnsError.Platform {
+                    host: host.clone(),
+                    code: std.os.ECANCELED,
+                },
+            }
+            return match offloaded {
+                Result.Ok { value } => value,
+                Result.Err { error } => fail error,
+            }
         }
         let res: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = Option.None
         let rc: i32 = provide { Arena } {

@@ -764,10 +764,45 @@ priv fn spawn_child_with_mode(
         truncate_regular_stream(child.err, cmd.stderr)?
     };
     let rc: i32 = if use_linux_fork_cwd {
-        linux_fork_exec_prepared(mut pid, mut fork_fds, cmd, group, argv, envp)
+        if std.rt.task_blocks_here() {
+            let moved_fds = std.mem.replace<LinuxForkFds>(mut fork_fds, linux_fork_fds_closed())
+            let (fork_rc, fork_pid, back_fds) = std.tasks.blocking_with_as<
+                (LinuxForkFds, std.sys.Command, SpawnGroup, Vec<str>, Vec<str>),
+                (i32, std.sys.SpawnPid, LinuxForkFds),
+            >(
+                std.rt.BLOCK_FILES,
+                (move moved_fds, cmd.clone(), group, move argv, move envp),
+                { move req =>
+                    let (f, c, g, av, ev) = move req
+                    let p = std.sys.SpawnPid { value: 0 }
+                    let r = provide { std.os.Libc, std.sys.ProcSys } {
+                        linux_fork_exec_prepared(mut p, mut f, c, g, av, ev)
+                    }
+                    (r, p, move f)
+                },
+            )
+            let prev_empty = std.mem.replace<LinuxForkFds>(mut fork_fds, move back_fds)
+            linux_fork_fds_close(move prev_empty)
+            pid = fork_pid
+            fork_rc
+        } else {
+            linux_fork_exec_prepared(mut pid, mut fork_fds, cmd, group, argv, envp)
+        }
     } else {
         let actions: std.sys.SpawnActions = child.actions;
-        let spawned_rc: i32 = spawn_in(mut pid, cmd.program, actions, group, argv, envp);
+        let spawned_rc: i32 = if std.rt.task_blocks_here() {
+            let (r, p) = std.tasks.blocking_as<(i32, std.sys.SpawnPid)>(std.rt.BLOCK_FILES, { =>
+                let sp = std.sys.SpawnPid { value: 0 }
+                let code = provide { std.sys.ProcSys } {
+                    spawn_in(mut sp, cmd.program, actions, group, argv, envp)
+                }
+                (code, sp)
+            })
+            pid = p
+            r
+        } else {
+            spawn_in(mut pid, cmd.program, actions, group, argv, envp)
+        };
         close_actions(mut child);
         spawned_rc
     };

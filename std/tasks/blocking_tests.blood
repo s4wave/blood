@@ -1,0 +1,567 @@
+/// Tests for classified blocking helper pools (`std/rt/stask/block.blood`,
+/// `std/tasks/blocking.blood`), non-blocking `SystemFs` (`BLOCK_FILES`), detachable `Dns.Live`
+/// (`BLOCK_NAMES`), and non-blocking `Process` (`pidfd_open` + offloaded `posix_spawn`).
+namespace std.tasks;
+
+/// Joins all linear task handles in `tasks`.
+priv fn block_join_all(move tasks: Vec<Task<(), NoError>>) needs { Tasks } {
+    Vec.drain_with(move tasks) { move t => Task.join_ok(move t) }
+}
+
+/// Returns the temporary directory root (`TMPDIR` when set, else `/tmp`).
+priv fn block_test_tmp_dir() -> str {
+    let dir = provide { std.sys.Env.Snapshot } { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+    if dir.len == 0u64 { "/tmp" } else { dir }
+}
+
+/// Real-clock nap helper for tests measuring linger expiry and detached blocking calls.
+priv fn block_test_nap(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+@timeout(ms: 15000)
+test "blocking pools isolate classes so saturated Log and Names never stall Files or User" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let log_started = std.sync.Latch.new(4u64)
+        let log_release = std.sync.WaitFlag.new()
+        defer log_release.close()
+
+        let names_started = std.sync.Latch.new(32u64)
+        let names_release = std.sync.WaitFlag.new()
+        defer names_release.close()
+
+        scope {
+            let blockers = Vec.new_linear<Task<(), NoError>>()
+            // Saturate BLOCK_LOG (cap 4).
+            for _ in 0u64..4u64 {
+                blockers.push_linear(fork {
+                    blocking_as<()>(BLOCK_LOG, { =>
+                        log_started.count_down()
+                        let _ = log_release.wait_timeout(10_000_000_000u64)
+                    })
+                })
+            }
+            // Saturate BLOCK_NAMES (cap 32).
+            for _ in 0u64..32u64 {
+                blockers.push_linear(fork {
+                    blocking_as<()>(BLOCK_NAMES, { =>
+                        names_started.count_down()
+                        let _ = names_release.wait_timeout(10_000_000_000u64)
+                    })
+                })
+            }
+            log_started.wait()
+            names_started.wait()
+
+            // Verify BLOCK_FILES and BLOCK_USER complete rapidly while Log and Names are full.
+            let files_done = std.sync.Atomic.new(0u64)
+            let user_done = std.sync.Atomic.new(0u64)
+            let t0 = std.rt.monotonic_ns()
+            scope {
+                let workers = Vec.new_linear<Task<(), NoError>>()
+                for i in 0u64..16u64 {
+                    workers.push_linear(fork {
+                        let v = blocking_as<u64>(BLOCK_FILES, { => i + 1u64 })
+                        assert v == i + 1u64
+                        let _ = files_done.fetch_add(1u64, .SeqCst)
+                    })
+                    workers.push_linear(fork {
+                        let v = blocking<u64>({ => i * 2u64 })
+                        assert v == i * 2u64
+                        let _ = user_done.fetch_add(1u64, .SeqCst)
+                    })
+                }
+                block_join_all(move workers)
+            }
+            let elapsed_ms = (std.rt.monotonic_ns() - t0) / 1_000_000u64
+            assert std.sync.Atomic.into_inner(move files_done) == 16u64
+            assert std.sync.Atomic.into_inner(move user_done) == 16u64
+            assert elapsed_ms < 2000u64
+
+            log_release.notify_all()
+            names_release.notify_all()
+            block_join_all(move blockers)
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "blocking User pool grows lazily past 64 concurrent blocking calls and exits after 20 ms linger" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        // 80 concurrent blocking calls on BLOCK_USER (cap 512) must all enter simultaneously.
+        let n = 80u64
+        let arrived = std.sync.Latch.new(n)
+        let go = std.sync.WaitFlag.new()
+        defer go.close()
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let kids = Vec.new_linear<Task<(), NoError>>()
+            for i in 0u64..n {
+                kids.push_linear(fork {
+                    let v = blocking<u64>({ =>
+                        arrived.count_down()
+                        let _ = go.wait_timeout(10_000_000_000u64)
+                        i
+                    })
+                    assert v == i
+                    let _ = done.fetch_add(1u64, .SeqCst)
+                })
+            }
+            arrived.wait()
+            let peak = block_class_stats(BLOCK_USER)
+            assert peak.servers >= n
+            assert peak.running >= n
+            go.notify_all()
+            block_join_all(move kids)
+        }
+        assert std.sync.Atomic.into_inner(move done) == n
+
+        // After > 20 ms idle linger, helper servers exit back to 0, then restart cleanly.
+        let drained = for _ in 0u64..100u64 {
+            block_test_nap(10)
+            if block_class_stats(BLOCK_USER).servers == 0u64 { break true }
+        } else { false }
+        assert drained
+
+        // Subsequent calls respawn servers cleanly with zero stranded calls.
+        let after = scope {
+            let t = fork { blocking<u64>({ => 42u64 }) }
+            t.join_ok()
+        }
+        assert after == 42u64
+    }
+}
+
+@timeout(ms: 15000)
+test "blocking_cancel removes queued calls immediately and waits safely for running stack calls" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let held_up = std.sync.Latch.new(4u64)
+        let held_go = std.sync.WaitFlag.new()
+        defer held_go.close()
+        let ran_queued = std.sync.Atomic.new(0u64)
+        let cancelled_queued = std.sync.Atomic.new(0u64)
+
+        scope {
+            let holders = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0u64..4u64 {
+                holders.push_linear(fork {
+                    blocking_as<()>(BLOCK_LOG, { =>
+                        held_up.count_down()
+                        let _ = held_go.wait_timeout(10_000_000_000u64)
+                    })
+                })
+            }
+            held_up.wait()
+
+            // Enqueue 24 cancellable calls behind the 4 saturated BLOCK_LOG servers.
+            let cancel_latency_us: u64 = 0u64
+            scope {
+                let queued_tasks = Vec.new_linear<Task<(), NoError>>()
+                for _ in 0u64..24u64 {
+                    queued_tasks.push_linear(fork {
+                        let got: Result<u64, Cancelled> = try {
+                            .Ok(blocking_cancel_as<u64>(BLOCK_LOG, { =>
+                                let _ = ran_queued.fetch_add(1u64, .SeqCst)
+                                99u64
+                            })?)
+                        } catch {
+                            e => .Err(e),
+                        }
+                        if got is .Err(_) {
+                            let _ = cancelled_queued.fetch_add(1u64, .SeqCst)
+                        }
+                    })
+                }
+                for _ in 0u64..200u64 {
+                    if block_class_stats(BLOCK_LOG).queued == 24u64 { break }
+                    block_test_nap(1)
+                }
+                assert block_class_stats(BLOCK_LOG).queued == 24u64
+                let t0 = std.rt.monotonic_ns()
+                scope_token().cancel()
+                block_join_all(move queued_tasks)
+                cancel_latency_us = (std.rt.monotonic_ns() - t0) / 1000u64
+            }
+            assert std.sync.Atomic.into_inner(move cancelled_queued) == 24u64
+            assert std.sync.Atomic.into_inner(move ran_queued) == 0u64
+            assert cancel_latency_us < 50_000u64
+
+            // Release the 4 holders and also test cancelling a running stack call (NoStackUAF).
+            held_go.notify_all()
+            block_join_all(move holders)
+        }
+
+        // Cancelling while already running on a stack record must wait safely until the body finishes.
+        let running_entered = std.sync.Latch.new(1u64)
+        let running_release = std.sync.WaitFlag.new()
+        defer running_release.close()
+        let finished_val = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork {
+                let res = try {
+                    blocking_cancel_as<u64>(BLOCK_LOG, { =>
+                        running_entered.count_down()
+                        let _ = running_release.wait_timeout(10_000_000_000u64)
+                        777u64
+                    })?
+                } catch {
+                    Cancelled {} => 0u64,
+                }
+                finished_val.store(res, .SeqCst)
+            }
+            running_entered.wait()
+            scope_token().cancel()
+            block_test_nap(5)
+            // Still running safely on helper; release it now.
+            running_release.notify_all()
+            t.join_ok()
+        }
+        assert std.sync.Atomic.into_inner(move finished_val) == 777u64
+    }
+}
+
+@timeout(ms: 15000)
+test "cancelled detachable Names lookup returns in under 5 ms without stalling workers or file I/O" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Dns.Live, StackTasks } {
+        // 1. Live DNS via BLOCK_NAMES resolves numeric literal cleanly under StackTasks.
+        let resolved = scope {
+            let t = fork { try std.sys.Dns.resolve("127.0.0.1") }
+            t.join_ok()
+        }
+        assert resolved is .Ok(_)
+
+        // 2. Simulate an unresponsive DNS server on BLOCK_NAMES via detachable blocking_leave_as:
+        //    helper blocks for 250 ms; cancellation must return in < 5 ms while scheduler workers
+        //    and SystemFs keep running without waking TaskGuard extra workers.
+        let cancel_elapsed_ns = std.sync.Atomic.new(0u64)
+        let detached_ok = std.sync.Atomic.new(0u64)
+        let fs_ops_done = std.sync.Atomic.new(0u64)
+        let tmp_root = block_test_tmp_dir()
+        let pid = std.os.current_pid()
+        let tmp_path = "${tmp_root}/blood-p4-dns-cancel-io-${pid}.txt"
+        defer { let _ = try std.sys.Fs.remove(tmp_path) }
+
+        scope {
+            let inner = fork {
+                let req = "unresponsive.dns.test"
+                let got: Result<Vec<str>, Cancelled> = try {
+                    .Ok(blocking_leave_as<str, Vec<str>>(
+                        BLOCK_NAMES,
+                        move req,
+                        { move host_str =>
+                            provide { std.sys.Clock.Live } {
+                                block_test_nap(250)
+                            }
+                            let out: Vec<str> = Vec.new()
+                            out.push(host_str)
+                            out
+                        },
+                    )?)
+                } catch {
+                    e => .Err(e),
+                }
+                if got is .Err(_) {
+                    let _ = detached_ok.fetch_add(1u64, .SeqCst)
+                }
+            }
+            // Wait until the BLOCK_NAMES helper thread has claimed the call (Running).
+            for _ in 0u64..200u64 {
+                if block_class_stats(BLOCK_NAMES).running >= 1u64 { break }
+                block_test_nap(1)
+            }
+            assert block_class_stats(BLOCK_NAMES).running >= 1u64
+            let t0 = std.rt.monotonic_ns()
+            scope_token().cancel()
+            inner.join_ok()
+            cancel_elapsed_ns.store(std.rt.monotonic_ns() - t0, .SeqCst)
+        }
+
+        // While the detached BLOCK_NAMES helper is STILL blocked inside its 250 ms sleep,
+        // file I/O (BLOCK_FILES) and scheduler workers must run without stalling.
+        assert block_class_stats(BLOCK_NAMES).running >= 1u64
+        let io_t0 = std.rt.monotonic_ns()
+        scope {
+            let io_kids = Vec.new_linear<Task<(), NoError>>()
+            for i in 0u64..8u64 {
+                io_kids.push_linear(fork {
+                    let p = "${tmp_path}.${i}"
+                    let data: Vec<u8> = [65u8, 66u8, 67u8, 68u8]
+                    assert (try std.sys.Fs.write(p, data)) is .Ok(_)
+                    let got = try std.sys.Fs.read(p)
+                    assert got is .Ok(_)
+                    let _ = try std.sys.Fs.remove(p)
+                    let _ = fs_ops_done.fetch_add(1u64, .SeqCst)
+                })
+            }
+            block_join_all(move io_kids)
+        }
+        let io_ms = (std.rt.monotonic_ns() - io_t0) / 1_000_000u64
+        assert io_ms < 2000u64
+
+        // Wait for the detached helper to finish its 250 ms sleep, drop Vec<str>, and free rec.
+        let cleaned = for _ in 0u64..100u64 {
+            if block_class_stats(BLOCK_NAMES).running == 0u64 { break true }
+            block_test_nap(10)
+        } else { false }
+        assert cleaned
+
+        let elapsed_ns = std.sync.Atomic.into_inner(move cancel_elapsed_ns)
+        assert std.sync.Atomic.into_inner(move detached_ok) == 1u64
+        assert std.sync.Atomic.into_inner(move fs_ops_done) == 8u64
+        assert elapsed_ns < 5_000_000u64
+        let after_stats = block_class_stats(BLOCK_NAMES)
+        assert after_stats.sched_room == after_stats.sched_width
+
+        // 3. Also verify Dns.Live.resolve in an already-cancelled scope fails ECANCELED immediately.
+        let dns_cancel_ns = std.sync.Atomic.new(0u64)
+        let dns_got_ecanceled = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork {
+                scope {
+                    scope_token().cancel()
+                    let t0 = std.rt.monotonic_ns()
+                    let r = try std.sys.Dns.resolve("example.invalid")
+                    dns_cancel_ns.store(std.rt.monotonic_ns() - t0, .SeqCst)
+                    if r is .Err(std.sys.DnsError.Platform { code, .. }) && code == std.os.ECANCELED {
+                        dns_got_ecanceled.store(1u64, .SeqCst)
+                    }
+                }
+            }
+            t.join_ok()
+        }
+        assert std.sync.Atomic.into_inner(move dns_got_ecanceled) == 1u64
+        assert std.sync.Atomic.into_inner(move dns_cancel_ns) < 5_000_000u64
+    }
+}
+
+@timeout(ms: 20000)
+test "blocking_leave stress races cancel against completion across all four classes with zero double free" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, StackTasks } {
+        let completed = std.sync.Atomic.new(0u64)
+        let cancelled = std.sync.Atomic.new(0u64)
+        let classes: [u64; 4] = [BLOCK_FILES, BLOCK_NAMES, BLOCK_USER, BLOCK_LOG]
+
+        for round in 0u64..40u64 {
+            let cls = classes[round % 4u64]
+            scope {
+                let kids = Vec.new_linear<Task<(), NoError>>()
+                for i in 0u64..8u64 {
+                    kids.push_linear(fork {
+                        let payload = "round-${round}-item-${i}"
+                        let got: Result<str, Cancelled> = try {
+                            .Ok(blocking_leave_as<str, str>(cls, move payload, { move s =>
+                                // Brief work so some finish before cancel and some detach in flight.
+                                let acc: u64 = 0u64
+                                for k in 0u64..500u64 { acc = acc + std.u64.black_box(k) }
+                                if acc == 0u64 { s } else { "${s}-ok" }
+                            })?)
+                        } catch {
+                            e => .Err(e),
+                        }
+                        match got {
+                            .Ok(_) => { let _ = completed.fetch_add(1u64, .SeqCst) },
+                            .Err(_) => { let _ = cancelled.fetch_add(1u64, .SeqCst) },
+                        }
+                    })
+                }
+                if round % 2u64 == 0u64 {
+                    scope_token().cancel()
+                }
+                block_join_all(move kids)
+            }
+        }
+
+        let total = std.sync.Atomic.into_inner(move completed) + std.sync.Atomic.into_inner(move cancelled)
+        assert total == 320u64
+    }
+}
+
+@timeout(ms: 20000)
+test "concurrent SystemFs, Process pidfd wait and posix_spawn, and channels add zero TaskGuard workers" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, StackTasks } {
+        let tmp_root = block_test_tmp_dir()
+        let pid = std.os.current_pid()
+        let base_dir = "${tmp_root}/blood-p4-fs-proc-${pid}"
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+        assert (try std.sys.Fs.make_dir_all(base_dir)) is .Ok(_)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+
+        let before = block_class_stats(BLOCK_FILES)
+        let fs_done = std.sync.Atomic.new(0u64)
+        let proc_done = std.sync.Atomic.new(0u64)
+        let ch_hops = std.sync.Atomic.new(0u64)
+
+        let ch = std.sync.Channel.new<u64>(4u64)
+        scope {
+            let kids = Vec.new_linear<Task<(), NoError>>()
+
+            // Channel ping-pong tasks running throughout disk and subprocess work.
+            kids.push_linear(fork {
+                for i in 0u64..200u64 {
+                    let _ = ch.send(i)
+                }
+                std.sync.Channel.close(ch)
+            })
+            kids.push_linear(fork {
+                while (try ch.recv()) is .Ok(_) {
+                    let _ = ch_hops.fetch_add(1u64, .SeqCst)
+                }
+            })
+
+            // 16 concurrent file I/O tasks routed through BLOCK_FILES.
+            for i in 0u64..16u64 {
+                kids.push_linear(fork {
+                    let path = "${base_dir}/file-${i}.bin"
+                    let payload: Vec<u8> = Vec.filled<u8>(256u64, (i & 255u64).to_u8())
+                    assert (try std.sys.Fs.write(path, payload)) is .Ok(_)
+                    let fd = try std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)
+                    match move fd {
+                        .Ok(handle) => {
+                            let rx = std.bytes.Bytes.new()
+                            let n = try std.sys.Fs.read_at(handle, 0u64, 256u64, mut rx)
+                            assert n is .Ok(256u64)
+                            let w = try std.sys.Fs.write_at(handle, 128u64, b"blockpool")
+                            assert w is .Ok(9u64)
+                            assert (try std.sys.Fs.sync(handle, std.os.SyncMode.Ordered)) is .Ok(_)
+                            let _ = try std.sys.Fs.close(move handle)
+                            let _ = fs_done.fetch_add(1u64, .SeqCst)
+                        },
+                        .Err(_) => assert false,
+                    }
+                })
+            }
+
+            // 8 concurrent subprocesses exercising offloaded posix_spawn + Linux pidfd_open in poll.blood.
+            for i in 0u64..8u64 {
+                kids.push_linear(fork {
+                    let cmd = std.sys.command("/bin/sh")
+                    std.sys.arg(mut cmd, "-c")
+                    if i % 2u64 == 0u64 {
+                        std.sys.arg(mut cmd, "sleep 0.03 && echo ok-${i}")
+                    } else {
+                        std.sys.arg(mut cmd, "sleep 0.03")
+                        cmd.stdout = std.sys.Stream.Null
+                        cmd.stderr = std.sys.Stream.Null
+                        std.sys.timeout(mut cmd, 5_000_000_000u64)
+                    }
+                    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                    assert out is .Some(_)
+                    let _ = proc_done.fetch_add(1u64, .SeqCst)
+                })
+            }
+
+            block_join_all(move kids)
+        }
+        std.sync.Channel.release(move ch)
+
+        let after = block_class_stats(BLOCK_FILES)
+        assert std.sync.Atomic.into_inner(move fs_done) == 16u64
+        assert std.sync.Atomic.into_inner(move proc_done) == 8u64
+        assert std.sync.Atomic.into_inner(move ch_hops) == 200u64
+        assert after.completed > before.completed
+        // TaskGuard must not grow worker room during concurrent Fs + Process + channel load.
+        let base_room = if before.sched_room == 0u64 { after.sched_width } else { before.sched_room }
+        assert after.sched_room <= base_room
+    }
+}
+
+@timeout(ms: 15000)
+test "IoChild wait_within and ReadPipeChild park via Linux pidfd_open and poll without stalling workers" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, StackTasks } {
+        let before = block_class_stats(BLOCK_FILES)
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let kids = Vec.new_linear<Task<(), NoError>>()
+            for i in 0u64..8u64 {
+                kids.push_linear(fork {
+                    let cmd = std.sys.command("/bin/sh")
+                    std.sys.arg(mut cmd, "-c")
+                    std.sys.arg(mut cmd, "sleep 0.03")
+                    cmd.stdout = std.sys.Stream.Null
+                    cmd.stderr = std.sys.Stream.Null
+                    let opts = std.sys.SpawnOptions {
+                        stdin: std.sys.StdinMode.Null,
+                        stdout: std.sys.Stream.Null,
+                        stderr: std.sys.Stream.Null,
+                        own_group: true,
+                        reset_sigpipe: true,
+                    }
+                    let spawned: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, opts)
+                    match move spawned {
+                        .Some(child) => {
+                            let wait_res: Option<Option<std.sys.Exit>> = try std.sys.IoChild.wait_within(mut child, 5_000_000_000u64)
+                            assert wait_res is .Some(.Some(_))
+                            let _ = try std.sys.IoChild.close(move child)
+                            let _ = done.fetch_add(1u64, .SeqCst)
+                        },
+                        .None => assert false,
+                    }
+                })
+            }
+            block_join_all(move kids)
+        }
+        assert std.sync.Atomic.into_inner(move done) == 8u64
+        let st = block_class_stats(BLOCK_FILES)
+        let base_room = if before.sched_room == 0u64 { st.sched_width } else { before.sched_room }
+        assert st.sched_room <= base_room
+    }
+}
+
+@timeout(ms: 15000)
+test "PoolTasks and plain OS threads never offload to StackTasks blocking pools after tasks_hooked" {
+    if std.rt.fibers_active() || std.os.target_os() >= 2u8 { return }
+    // Start StackTasks first so ROOT_TASK_STATE stays TASK_STATE_ON for the process.
+    provide { StackTasks } {
+        let warm = scope {
+            let t = fork { blocking<u64>({ => 1u64 }) }
+            t.join_ok()
+        }
+        assert warm == 1u64
+    }
+    assert std.rt.tasks_hooked()
+
+    // Plain OS thread (`TLS_TASK == 0`) must not offload to StackTasks helper pools.
+    assert !std.rt.task_blocks_here()
+    let before_user = block_class_stats(BLOCK_USER).completed
+    let before_names = block_class_stats(BLOCK_NAMES).completed
+
+    provide { std.sys.Dns.Live } {
+        assert blocking<u64>({ => 7u64 }) == 7u64
+        let c1 = try blocking_cancel<u64>({ => 8u64 })
+        assert c1 is .Ok(8u64)
+        let l1 = try blocking_leave<u64, u64>(9u64, { move x => x + 1u64 })
+        assert l1 is .Ok(10u64)
+        let d1 = try std.sys.Dns.resolve("127.0.0.1")
+        assert d1 is .Ok(_)
+    }
+
+    // PoolTasks carriers (`TLS_TASK == 0`) must also run inline with enter_blocking, never offloading.
+    provide { std.sys.Dns.Live, PoolTasks } {
+        scope {
+            let kids = Vec.new_linear<Task<(), NoError>>()
+            for i in 0u64..4u64 {
+                kids.push_linear(fork {
+                    assert !std.rt.task_blocks_here()
+                    assert blocking<u64>({ => i + 10u64 }) == i + 10u64
+                    let c2 = try blocking_cancel<u64>({ => i + 20u64 })
+                    assert c2 is .Ok(_)
+                    let l2 = try blocking_leave<u64, u64>(i, { move x => x + 30u64 })
+                    assert l2 is .Ok(_)
+                    let d2 = try std.sys.Dns.resolve("127.0.0.1")
+                    assert d2 is .Ok(_)
+                })
+            }
+            block_join_all(move kids)
+        }
+    }
+
+    assert block_class_stats(BLOCK_USER).completed == before_user
+    assert block_class_stats(BLOCK_NAMES).completed == before_names
+}

@@ -1,0 +1,461 @@
+/// Classified blocking helper pools for stackful tasks (`BlockPools.tla`).
+///
+/// Four independent bounded helper classes keep blocking OS calls off scheduler worker threads
+/// without starving one another: `Files` (64), `Names` (32), `User` (512 lazy), and `Log` (4).
+/// Each class owns its own spinlock, FIFO doubly-linked call queue, idle wake counter, and lazy
+/// lingering helper threads (20 ms linger). `TaskGuard` stays intact for unannotated CPU loops
+/// and foreign C libraries.
+///
+/// Protocols proved in `std/rt/stask/BlockPools.tla`:
+/// - `NoStackUAF`: stack records (`CALL_KIND_STACK`) never transition to `CALL_LEFT`; callers wait
+///   until `CALL_ENDED` (or `CALL_FALLBACK` or queued cancellation) and `BR_WAKING == 0`.
+/// - `NoDoubleFree`: each detachable heap record (`CALL_KIND_HEAP`) transfers ownership atomically
+///   via `CAS(CALL_RUNNING -> CALL_ENDED)` vs `CAS(CALL_RUNNING -> CALL_LEFT)`, so either caller
+///   or server drops the payload and frees the record exactly once.
+/// - `ClassIsolation`: each server pops only from its own class queue.
+/// - `NoStrandedCall`: a lingering server exits only when its class queue is empty under `BC_LOCK`,
+///   and enqueue always wakes an idle server, spawns a server, relies on a saturated running class,
+///   or transitions queued calls to `CALL_FALLBACK` if the OS refuses even the first server thread.
+namespace std.rt;
+
+/// Number of independent blocking helper classes.
+priv const BLOCK_CLASS_COUNT: u64 = 4u64
+
+/// Maximum concurrent helper servers per class.
+priv const BLOCK_CAP_FILES: u64 = 64u64
+priv const BLOCK_CAP_NAMES: u64 = 32u64
+priv const BLOCK_CAP_USER: u64 = 512u64
+priv const BLOCK_CAP_LOG: u64 = 4u64
+
+/// Idle linger window before a helper server thread exits (20 ms).
+priv const BLOCK_LINGER_NS: u64 = 20_000_000u64
+
+/// Helper thread stack size (2 MiB on native POSIX, matching libc/resolver frames).
+priv const BLOCK_SERVER_STACK_BYTES: u64 = 2_097_152u64
+
+/// Call record kinds (`BR_KIND`).
+pub const CALL_KIND_STACK: u32 = 0u32
+pub const CALL_KIND_HEAP: u32 = 1u32
+
+/// Call record lifecycle states (`BR_STATE`), matching `BlockPools.tla`.
+pub const CALL_CANCELLED: u32 = 0u32
+pub const CALL_QUEUED: u32 = 1u32
+pub const CALL_RUNNING: u32 = 2u32
+pub const CALL_ENDED: u32 = 3u32
+pub const CALL_LEFT: u32 = 4u32
+pub const CALL_FALLBACK: u32 = 5u32
+
+/// Byte offsets within a 112-byte `BlockCall` header (stack or heap).
+pub const BR_PREV: u64 = 0u64
+pub const BR_NEXT: u64 = 8u64
+pub const BR_STATE: u64 = 16u64
+pub const BR_WAKE: u64 = 20u64
+pub const BR_WAKING: u64 = 24u64
+pub const BR_KIND: u64 = 28u64
+pub const BR_CODE: u64 = 32u64
+pub const BR_ENV: u64 = 40u64
+pub const BR_DROP_CODE: u64 = 48u64
+pub const BR_DROP_ENV: u64 = 56u64
+pub const BR_CANCEL_CELL: u64 = 64u64
+pub const BR_CANCEL_HUB: u64 = 72u64
+pub const BR_MASK_DEPTH: u64 = 80u64
+pub const BR_SLOT: u64 = 88u64
+pub const BR_BYTES: u64 = 112u64
+
+/// Byte offsets within one 128-byte cache-isolated `BlockClass` block.
+priv const BC_LOCK: u64 = 0u64
+priv const BC_WAKE: u64 = 4u64
+priv const BC_HEAD: u64 = 8u64
+priv const BC_TAIL: u64 = 16u64
+priv const BC_QUEUED: u64 = 24u64
+priv const BC_SERVERS: u64 = 32u64
+priv const BC_RUNNING: u64 = 40u64
+priv const BC_IDLE: u64 = 48u64
+priv const BC_CAP: u64 = 56u64
+priv const BC_COMPLETED: u64 = 64u64
+priv const BC_CLASS: u64 = 72u64
+priv const BC_BYTES: u64 = 128u64
+
+/// Byte offsets within the 56-byte stats snapshot filled by [[BLOCK_OP_STATS]].
+pub const BS_SERVERS: u64 = 0u64
+pub const BS_RUNNING: u64 = 8u64
+pub const BS_IDLE: u64 = 16u64
+pub const BS_QUEUED: u64 = 24u64
+pub const BS_COMPLETED: u64 = 32u64
+pub const BS_SCHED_ROOM: u64 = 40u64
+pub const BS_SCHED_WIDTH: u64 = 48u64
+pub const BS_BYTES: u64 = 56u64
+
+/// Symbol lookup seam for [[block_server_entry]].
+@target(os = "linux", os = "macos")
+priv shareable extern service BlockServerSys {
+    @c_symbol("blood_rt_block_server") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// Returns the server cap for blocking helper class `class`.
+priv fn block_class_cap(class: u64) -> u64 {
+    if class == BLOCK_FILES { BLOCK_CAP_FILES }
+    else if class == BLOCK_NAMES { BLOCK_CAP_NAMES }
+    else if class == BLOCK_USER { BLOCK_CAP_USER }
+    else { BLOCK_CAP_LOG }
+}
+
+/// Returns the lazily initialized 4-class `BlockPool` table for scheduler `s`, or `0` on OOM.
+@overflow(wrap)
+priv fn block_pool_get(s: u64) -> u64 {
+    let existing = std.rt.atomic_load_at<u64>(s + S_BLOCK, std.sync.Ordering.Acquire)
+    if existing != 0u64 { return existing }
+    block_pool_init(s)
+}
+
+/// Allocates and publishes the 4-class `BlockPool` table at `s + S_BLOCK`.
+@cold
+@overflow(wrap)
+priv fn block_pool_init(s: u64) -> u64 {
+    let bytes = BLOCK_CLASS_COUNT * BC_BYTES
+    let mem = rt_alloc_host(bytes)
+    if mem == 0u64 { return 0u64 }
+    task_zero_words(mem, bytes / 8u64)
+    for c in 0u64..BLOCK_CLASS_COUNT {
+        let cls = mem + c * BC_BYTES
+        rt_store_u64(cls, BC_CAP, block_class_cap(c))
+        rt_store_u64(cls, BC_CLASS, c)
+    }
+    let (prev, won) = std.rt.atomic_cas_at<u64>(
+        s + S_BLOCK,
+        0u64,
+        mem,
+        std.sync.Ordering.AcqRel,
+        std.sync.Ordering.Acquire,
+    )
+    if won { mem } else { rt_free_host(mem); prev }
+}
+
+/// Returns the address of class `class`'s `BlockClass` block, or `0` if invalid or OOM.
+@overflow(wrap)
+priv fn block_class_at(s: u64, class: u64) -> u64 {
+    if class >= BLOCK_CLASS_COUNT { return 0u64 }
+    let pool = block_pool_get(s)
+    if pool == 0u64 { 0u64 } else { pool + class * BC_BYTES }
+}
+
+/// Appends `rec` to the tail of `cls`'s FIFO queue. Caller holds `BC_LOCK`.
+@inline
+@overflow(wrap)
+priv fn block_queue_push_locked(cls: u64, rec: u64) {
+    let tail = rt_load_u64(cls, BC_TAIL)
+    rt_store_u64(rec, BR_PREV, tail)
+    rt_store_u64(rec, BR_NEXT, 0u64)
+    if tail == 0u64 {
+        rt_store_u64(cls, BC_HEAD, rec)
+    } else {
+        rt_store_u64(tail, BR_NEXT, rec)
+    }
+    rt_store_u64(cls, BC_TAIL, rec)
+    rt_store_u64(cls, BC_QUEUED, rt_load_u64(cls, BC_QUEUED) + 1u64)
+}
+
+/// Removes and returns the head of `cls`'s FIFO queue, or `0` if empty. Caller holds `BC_LOCK`.
+@inline
+@overflow(wrap)
+priv fn block_queue_pop_locked(cls: u64) -> u64 {
+    let rec = rt_load_u64(cls, BC_HEAD)
+    if rec == 0u64 { return 0u64 }
+    let next = rt_load_u64(rec, BR_NEXT)
+    rt_store_u64(cls, BC_HEAD, next)
+    if next == 0u64 {
+        rt_store_u64(cls, BC_TAIL, 0u64)
+    } else {
+        rt_store_u64(next, BR_PREV, 0u64)
+    }
+    rt_store_u64(rec, BR_PREV, 0u64)
+    rt_store_u64(rec, BR_NEXT, 0u64)
+    let queued = rt_load_u64(cls, BC_QUEUED)
+    rt_store_u64(cls, BC_QUEUED, if queued > 0u64 { queued - 1u64 } else { 0u64 })
+    rec
+}
+
+/// Removes `rec` from any position in `cls`'s FIFO queue in O(1). Caller holds `BC_LOCK`.
+@overflow(wrap)
+priv fn block_queue_unlink_locked(cls: u64, rec: u64) {
+    let prev = rt_load_u64(rec, BR_PREV)
+    let next = rt_load_u64(rec, BR_NEXT)
+    if prev == 0u64 {
+        rt_store_u64(cls, BC_HEAD, next)
+    } else {
+        rt_store_u64(prev, BR_NEXT, next)
+    }
+    if next == 0u64 {
+        rt_store_u64(cls, BC_TAIL, prev)
+    } else {
+        rt_store_u64(next, BR_PREV, prev)
+    }
+    rt_store_u64(rec, BR_PREV, 0u64)
+    rt_store_u64(rec, BR_NEXT, 0u64)
+    let queued = rt_load_u64(cls, BC_QUEUED)
+    rt_store_u64(cls, BC_QUEUED, if queued > 0u64 { queued - 1u64 } else { 0u64 })
+}
+
+/// Decides under `BC_LOCK` whether queued work in `cls` needs an idle wake and/or a new server,
+/// updating `BC_WAKE` and `BC_SERVERS` before returning `(do_wake, do_spawn)`.
+@overflow(wrap)
+priv fn block_need_more_locked(cls: u64) -> (bool, bool) {
+    let queued = rt_load_u64(cls, BC_QUEUED)
+    if queued == 0u64 { return (false, false) }
+    let idle = rt_load_u64(cls, BC_IDLE)
+    let servers = rt_load_u64(cls, BC_SERVERS)
+    let running = rt_load_u64(cls, BC_RUNNING)
+    let cap = rt_load_u64(cls, BC_CAP)
+    let do_wake = idle > 0u64
+    if do_wake {
+        let _ = std.rt.atomic_fetch_add_at<u32>(cls + BC_WAKE, 1u32, std.sync.Ordering.SeqCst)
+    }
+    let avail = if servers > running { servers - running } else { 0u64 }
+    let do_spawn = queued > avail && servers < cap
+    if do_spawn {
+        rt_store_u64(cls, BC_SERVERS, servers + 1u64)
+    }
+    (do_wake, do_spawn)
+}
+
+/// Starts one detached OS helper thread for `cls`. Returns `false` if the OS refuses.
+@cold
+@overflow(wrap)
+priv fn block_spawn_server(cls: u64) -> bool {
+    if std.os.target_os() >= 2u8 { return false }
+    if false { let _ = block_server_entry(0u64) }
+    let entry = std.ffi.CFn.raw(provide { BlockServerSys } { BlockServerSys.entry() })
+    let attr_mem = rt_alloc_host(THREAD_ATTR_BYTES)
+    if attr_mem == 0u64 { return false }
+    let made = provide { ThreadAttrSys, ThreadSys } {
+        let attr = ThreadPtr.Raw { addr: attr_mem }
+        if ThreadAttrSys.init(attr) != 0i32 {
+            false
+        } else {
+            let _ = ThreadAttrSys.stack(attr, BLOCK_SERVER_STACK_BYTES)
+            let tid: u64 = 0u64
+            let attrs = std.Option<ThreadPtr>.Some { value: attr }
+            let ok = ThreadSys.create(mut tid, attrs, ThreadPtr.Raw { addr: entry }, ThreadPtr.Raw { addr: cls }) == 0i32
+            if ok { let _ = ThreadSys.detach(ThreadPtr.Raw { addr: tid }) }
+            let _ = ThreadAttrSys.destroy(attr)
+            ok
+        }
+    }
+    rt_free_host(attr_mem)
+    made
+}
+
+/// Rolls back a failed server spawn on `cls`. If zero servers remain live, transitions all queued
+/// calls to `CALL_FALLBACK` so no call is ever stranded (`NoStrandedCall`).
+@cold
+@overflow(wrap)
+priv fn block_spawn_failed(cls: u64) {
+    task_spin_lock(cls + BC_LOCK)
+    let servers = rt_load_u64(cls, BC_SERVERS)
+    let left = if servers > 0u64 { servers - 1u64 } else { 0u64 }
+    rt_store_u64(cls, BC_SERVERS, left)
+    let fallback_head: u64 = 0u64
+    if left == 0u64 {
+        loop {
+            let rec = block_queue_pop_locked(cls)
+            if rec == 0u64 { break }
+            std.rt.atomic_store_at<u32>(rec + BR_WAKING, 1u32, std.sync.Ordering.Release)
+            std.rt.atomic_store_at<u32>(rec + BR_STATE, CALL_FALLBACK, std.sync.Ordering.SeqCst)
+            rt_store_u64(rec, BR_NEXT, fallback_head)
+            fallback_head = rec
+        }
+    }
+    task_spin_unlock(cls + BC_LOCK)
+    while fallback_head != 0u64 {
+        let rec = fallback_head
+        fallback_head = rt_load_u64(rec, BR_NEXT)
+        rt_store_u64(rec, BR_NEXT, 0u64)
+        let _ = std.rt.atomic_fetch_add_at<u32>(rec + BR_WAKE, 1u32, std.sync.Ordering.SeqCst)
+        std.rt.wake_all_u32(rec + BR_WAKE)
+        std.rt.atomic_store_at<u32>(rec + BR_WAKING, 0u32, std.sync.Ordering.Release)
+    }
+}
+
+/// Executes one claimed call `rec` on its class server thread and performs `ServerFinish(c)`.
+@overflow(wrap)
+priv fn block_exec_and_finish(cls: u64, rec: u64) {
+    let kind = std.rt.atomic_load_at<u32>(rec + BR_KIND, std.sync.Ordering.Relaxed)
+    let code = rt_load_u64(rec, BR_CODE)
+    let env = rt_load_u64(rec, BR_ENV)
+    let drop_code = rt_load_u64(rec, BR_DROP_CODE)
+    let drop_env = rt_load_u64(rec, BR_DROP_ENV)
+
+    // Stack calls keep the caller's scope frame alive, so cancel TLS is safe to propagate.
+    // Detachable heap calls may outlive the caller's scope frame, so cancel TLS stays zero.
+    if kind == CALL_KIND_STACK {
+        tls_set(TLS_CANCEL_CELL, rt_load_u64(rec, BR_CANCEL_CELL))
+        tls_set(TLS_CANCEL_HUB, rt_load_u64(rec, BR_CANCEL_HUB))
+        tls_set(TLS_MASK_DEPTH, rt_load_u64(rec, BR_MASK_DEPTH))
+    } else {
+        tls_set(TLS_CANCEL_CELL, 0u64)
+        tls_set(TLS_CANCEL_HUB, 0u64)
+        tls_set(TLS_MASK_DEPTH, 0u64)
+    }
+
+    provide { JobSys } { JobSys.run(code, env) }
+
+    if kind == CALL_KIND_STACK {
+        tls_set(TLS_CANCEL_CELL, 0u64)
+        tls_set(TLS_CANCEL_HUB, 0u64)
+        tls_set(TLS_MASK_DEPTH, 0u64)
+    }
+
+    task_spin_lock(cls + BC_LOCK)
+    let running = rt_load_u64(cls, BC_RUNNING)
+    rt_store_u64(cls, BC_RUNNING, if running > 0u64 { running - 1u64 } else { 0u64 })
+    rt_store_u64(cls, BC_COMPLETED, rt_load_u64(cls, BC_COMPLETED) + 1u64)
+    task_spin_unlock(cls + BC_LOCK)
+
+    // ServerFinish(c): Running -> Ended if caller still waiting, else free Left heap record.
+    std.rt.atomic_store_at<u32>(rec + BR_WAKING, 1u32, std.sync.Ordering.Release)
+    let (_, won) = std.rt.atomic_cas_at<u32>(
+        rec + BR_STATE,
+        CALL_RUNNING,
+        CALL_ENDED,
+        std.sync.Ordering.SeqCst,
+        std.sync.Ordering.Acquire,
+    )
+    if won {
+        let _ = std.rt.atomic_fetch_add_at<u32>(rec + BR_WAKE, 1u32, std.sync.Ordering.SeqCst)
+        std.rt.wake_all_u32(rec + BR_WAKE)
+        std.rt.atomic_store_at<u32>(rec + BR_WAKING, 0u32, std.sync.Ordering.Release)
+    } else {
+        if drop_code != 0u64 {
+            provide { JobSys } { JobSys.run(drop_code, drop_env) }
+        }
+        rt_free_host(rec)
+    }
+}
+
+/// Main loop of a blocking helper server thread for class `cls`: claim queued calls, linger for
+/// [[BLOCK_LINGER_NS]] (20 ms) while empty, and exit only when `BC_HEAD == 0` under `BC_LOCK`.
+@overflow(wrap)
+priv fn block_server_loop(cls: u64) {
+    let linger_deadline: u64 = 0u64
+    let was_idle: bool = false
+    loop {
+        task_spin_lock(cls + BC_LOCK)
+        if was_idle {
+            let idle = rt_load_u64(cls, BC_IDLE)
+            rt_store_u64(cls, BC_IDLE, if idle > 0u64 { idle - 1u64 } else { 0u64 })
+            was_idle = false
+        }
+        let rec = block_queue_pop_locked(cls)
+        if rec != 0u64 {
+            std.rt.atomic_store_at<u32>(rec + BR_STATE, CALL_RUNNING, std.sync.Ordering.SeqCst)
+            rt_store_u64(cls, BC_RUNNING, rt_load_u64(cls, BC_RUNNING) + 1u64)
+            let (do_wake, do_spawn) = block_need_more_locked(cls)
+            task_spin_unlock(cls + BC_LOCK)
+            if do_wake { std.rt.wake_one_u32_raw(cls + BC_WAKE) }
+            if do_spawn {
+                if !block_spawn_server(cls) { block_spawn_failed(cls) }
+            }
+            block_exec_and_finish(cls, rec)
+            linger_deadline = 0u64
+            continue
+        }
+        let now = std.rt.monotonic_ns()
+        if linger_deadline == 0u64 {
+            linger_deadline = add_sat_u64(now, BLOCK_LINGER_NS)
+        }
+        if now >= linger_deadline {
+            let servers = rt_load_u64(cls, BC_SERVERS)
+            rt_store_u64(cls, BC_SERVERS, if servers > 0u64 { servers - 1u64 } else { 0u64 })
+            task_spin_unlock(cls + BC_LOCK)
+            break
+        }
+        rt_store_u64(cls, BC_IDLE, rt_load_u64(cls, BC_IDLE) + 1u64)
+        let seq = std.rt.atomic_load_at<u32>(cls + BC_WAKE, std.sync.Ordering.SeqCst)
+        task_spin_unlock(cls + BC_LOCK)
+        park_u32_timeout_raw(cls + BC_WAKE, seq, linger_deadline - now)
+        was_idle = true
+    }
+}
+
+/// OS thread entry point for one blocking helper server belonging to class `cls`.
+@c_fn("blood_rt_block_server")
+@overflow(wrap)
+pub fn block_server_entry(cls: u64) -> u64 {
+    if std.os.target_os() >= 2u8 || cls == 0u64 { return 0u64 }
+    provide { ThreadSys } { ThreadSys.thread_init() }
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | BLOCK_HELPER_BIT)
+    block_server_loop(cls)
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (~BLOCK_HELPER_BIT))
+    worker_teardown(true)
+    if std.rt.lockdep_active_tls() { std.rt.lockdep_thread_exit() }
+    0u64
+}
+
+/// Enqueues call record `rec` onto class `class` (`Enqueue(k, c, kind)`). Returns `1` on success
+/// or `0` if the pool could not be initialized (caller runs inline).
+@overflow(wrap)
+priv fn block_enqueue(s: u64, class: u64, rec: u64) -> u64 {
+    let cls = block_class_at(s, class)
+    if cls == 0u64 { return 0u64 }
+    task_spin_lock(cls + BC_LOCK)
+    block_queue_push_locked(cls, rec)
+    let (do_wake, do_spawn) = block_need_more_locked(cls)
+    task_spin_unlock(cls + BC_LOCK)
+    if do_wake { std.rt.wake_one_u32_raw(cls + BC_WAKE) }
+    if do_spawn {
+        if !block_spawn_server(cls) { block_spawn_failed(cls) }
+    }
+    1u64
+}
+
+/// Attempts `CallerCancelQueued(k)`: unlinks `rec` under `BC_LOCK` if it is still `CALL_QUEUED`.
+/// Returns `1` if removed before any server claimed it, else `0`.
+@overflow(wrap)
+priv fn block_cancel_queued(s: u64, class: u64, rec: u64) -> u64 {
+    let cls = block_class_at(s, class)
+    if cls == 0u64 { return 0u64 }
+    task_spin_lock(cls + BC_LOCK)
+    let removed: u64 = if std.rt.atomic_load_at<u32>(rec + BR_STATE, std.sync.Ordering.Acquire) == CALL_QUEUED {
+        block_queue_unlink_locked(cls, rec)
+        std.rt.atomic_store_at<u32>(rec + BR_STATE, CALL_CANCELLED, std.sync.Ordering.SeqCst)
+        1u64
+    } else {
+        0u64
+    }
+    task_spin_unlock(cls + BC_LOCK)
+    removed
+}
+
+/// Snapshots class `class` counters and scheduler `TaskGuard` room/width into `out_buf`.
+@overflow(wrap)
+priv fn block_read_stats(s: u64, class: u64, out_buf: u64) -> u64 {
+    if out_buf == 0u64 || class >= BLOCK_CLASS_COUNT { return 0u64 }
+    let pool = std.rt.atomic_load_at<u64>(s + S_BLOCK, std.sync.Ordering.Acquire)
+    if pool != 0u64 {
+        let cls = pool + class * BC_BYTES
+        task_spin_lock(cls + BC_LOCK)
+        rt_store_u64(out_buf, BS_SERVERS, rt_load_u64(cls, BC_SERVERS))
+        rt_store_u64(out_buf, BS_RUNNING, rt_load_u64(cls, BC_RUNNING))
+        rt_store_u64(out_buf, BS_IDLE, rt_load_u64(cls, BC_IDLE))
+        rt_store_u64(out_buf, BS_QUEUED, rt_load_u64(cls, BC_QUEUED))
+        rt_store_u64(out_buf, BS_COMPLETED, rt_load_u64(cls, BC_COMPLETED))
+        task_spin_unlock(cls + BC_LOCK)
+    } else {
+        task_zero_words(out_buf, 5u64)
+    }
+    rt_store_u64(out_buf, BS_SCHED_ROOM, std.rt.atomic_load_at<u64>(s + S_ROOM, std.sync.Ordering.Acquire))
+    rt_store_u64(out_buf, BS_SCHED_WIDTH, rt_load_u64(s, S_WIDTH))
+    1u64
+}
+
+/// Dispatches `TASK_OP_BLOCK` sub-operations from [[task_hook]].
+@overflow(wrap)
+priv fn block_hook(s: u64, op_and_class: u64, rec: u64, _flags: u64) -> u64 {
+    if std.os.target_os() >= 2u8 { return 0u64 }
+    let op = op_and_class >> 8u64
+    let class = op_and_class & 0xFFu64
+    if op == BLOCK_OP_ENQUEUE { block_enqueue(s, class, rec) }
+    else if op == BLOCK_OP_CANCEL_QUEUED { block_cancel_queued(s, class, rec) }
+    else if op == BLOCK_OP_STATS { block_read_stats(s, class, rec) }
+    else { 0u64 }
+}
