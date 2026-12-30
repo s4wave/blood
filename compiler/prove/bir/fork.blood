@@ -8,9 +8,10 @@ priv const FORK_NONE: u32 = std.u32.MAX
 
 /// Authenticated `std.tasks` runtime fork helpers permitted to split a `JobOnce` parameter via
 /// `BirOp.RtJobParts`.
-priv const FK_RT_SINK_SYMS: [compiler.SymbolHash; 2] = [
+priv const FK_RT_SINK_SYMS: [compiler.SymbolHash; 3] = [
     compiler.symbol_hash(compiler.public_symbol("std.tasks.pool_fork_id")),
     compiler.symbol_hash(compiler.public_symbol("std.tasks.blocking_fork_id")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.stack_fork_id")),
 ]
 
 /// Shared read-only inputs for one function's fork check; `OwnMemo`/`AbiMemo` stay separate.

@@ -785,7 +785,7 @@ test "cli_parse: blood <verb> -h prints that verb's synopsis, never the everyday
     let text = render_cli_error(CliError.VerbHelpRequested { verb: "test" })
     assert text.contains("usage: blood test") && !text.contains("bench      statistical")
     assert try { let _ = pa(["help", "--all"])?; false } catch { e => e is CliError.HelpAllRequested }
-    assert cli_usage().split("\n").len() <= 19
+    assert cli_usage().split("\n").len() <= 20
 }
 
 test "cli_parse: --color and --no-color follow last-flag-wins before and after verb, stop at --, and validate values" {

@@ -2050,9 +2050,10 @@ test "fork verifier: is_valid_fork_candidate accepts valid Sink/JobOnce and reje
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_W_U64))
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_C_U64))
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_OPEN))
-    // is_std_tasks_rt_sink_name shares FK_RT_SINK_SYMS for the two vouched RtJobParts sinks.
+    // is_std_tasks_rt_sink_name shares FK_RT_SINK_SYMS for the vouched RtJobParts sinks.
     assert is_std_tasks_rt_sink_name("std.tasks.pool_fork_id")
     assert is_std_tasks_rt_sink_name("std.tasks.blocking_fork_id")
+    assert is_std_tasks_rt_sink_name("std.tasks.stack_fork_id")
     assert !is_std_tasks_rt_sink_name("std.tasks.det_fork_id")
     assert !is_std_tasks_rt_sink_name("std.tasks.fiber_spawn")
     assert !is_std_tasks_rt_sink_name("std.tasks.other_parts")

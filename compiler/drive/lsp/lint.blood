@@ -54,7 +54,7 @@ priv fn lsp_lint_span(
 priv fn lsp_lint_diagnostics(
     be: LspBackend, mut cs: blood.query.QuerySession, read: K2Read,
     plan: LspLintPlan, upstream_paths: Set<str>,
-    mut cache: Map<str, (str, blood.lsp.LineIndex)>, mut by_uri: Map<str, Vec<blood.lsp.Diagnostic>>,
+    mut cache: Map<str, Option<(str, blood.lsp.LineIndex)>>, mut by_uri: Map<str, Vec<blood.lsp.Diagnostic>>,
 ) needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let entries = plan.entries.view_of()
     let decls = read.decls.view_of()

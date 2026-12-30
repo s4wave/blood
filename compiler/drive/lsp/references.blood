@@ -151,7 +151,7 @@ priv fn lsp_references(
     }
     let out: Vec<blood.lsp.Location> = []
     let seen = Set.new<str>()
-    let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+    let cache: Map<str, Option<(str, blood.lsp.LineIndex)>> = Map.new()
     for d in be.defs {
         if symbol.local is .Some(_) && d.def_index != symbol.row { continue }
         for occ in d.uses {
