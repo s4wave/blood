@@ -320,7 +320,7 @@ pub fn IoSlot.chan<T: ?Discard + std.Portable>(mut s: IoSlot, rx: Receiver<T>) -
 priv fn io_slot_arm<T: ?Discard + std.Portable>(mut s: IoSlot, ptr: u64, state: u32) -> WaitSource {
     // `wait_any` drives the queue as `ChanQueue<u8>` (it never moves an item): same layout required.
     shared_check_live(std.mem.size_of<ChanQueue<T>>() == std.mem.size_of<ChanQueue<u8>>() && std.mem.align_of<ChanQueue<T>>() == std.mem.align_of<ChanQueue<u8>>());
-    shared_check_live(std.mem.size_of<ChanWait>() <= ARM_STATE && std.mem.size_of<ChanAddrs>() <= ARM_SLOT - ARM_ADDRS);
+    shared_check_live(std.mem.size_of<ChanWait>() <= ARM_STATE && std.mem.size_of<ChanAddrs>() <= ARM_ADMIT - ARM_ADDRS);
     let t_align = std.mem.align_of<T>();
     let slot_off = (ARM_SLOT + t_align - 1u64) & ~(t_align - 1u64);
     let align = if t_align > 16u64 { t_align } else { 16u64 };
@@ -391,6 +391,9 @@ pub fn IoSlot.chan_send<T: ?Discard + std.Portable>(mut s: IoSlot, tx: Sink<T>) 
     ring_prepare_demote(a, rp);
     chan_with_lock<T, ()>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, ()) { ring_demote_locked<T>(rp, mut q); (q, ()) });
     let src = io_slot_arm<T>(mut s, own.ptr, ARM_SEND_IDLE);
+    shared_check_live(std.mem.size_of<ArmAdmit<T>>() <= ARM_SLOT - ARM_ADMIT);
+    let admit = ArmAdmit<T> { take: { q => chan_admit_waiting<T>(mut q) }, fire: chan_admit_fire_waiting };
+    std.rt.cell_store_at<ArmAdmit<T>>(s.rows[chan_source_row<T>(s, src, own.ptr)].cell + ARM_ADMIT, admit);
     send_source_make<T>(src, move own)
 }
 

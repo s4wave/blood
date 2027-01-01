@@ -1879,13 +1879,17 @@ priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> 
 /// Moves the items of linked send waiters into the room the caller just made in `q`, oldest waiter
 /// first (caller holds the lock and has taken at least one item out). Returns the claimed nodes
 /// chained through `next` for [[chan_admit_fire]] once the lock is released.
+///
+/// Every waiter linked before the caller took an item is a send arm, because the queue was not empty. So
+/// the oldest one holds an [[ArmAdmit]].
 @inline(always)
 priv fn chan_admit_locked<T: ?Discard>(mut q: ChanQueue<T>) -> u64 {
-    if q.waiter_head == 0u64 { 0u64 } else { chan_admit_waiting<T>(mut q) }
+    if q.waiter_head == 0u64 { return 0u64 }
+    let admit = arm_admit<T>(q.waiter_head);
+    (admit.take)(mut q)
 }
 
 /// [[chan_admit_locked]] for a channel with linked waiters.
-@inline(never)
 priv fn chan_admit_waiting<T: ?Discard>(mut q: ChanQueue<T>) -> u64 {
     loop (chain: u64 = 0u64) {
         if q.waiter_head == 0u64 || queue_len<T>(q) >= q.max_cap { break chain }
@@ -1899,9 +1903,17 @@ priv fn chan_admit_waiting<T: ?Discard>(mut q: ChanQueue<T>) -> u64 {
     }
 }
 
-/// Fires a [[chan_admit_locked]] chain. Each admitted item is a send, so each also signals receivers:
-/// some may have parked before the queue filled up.
-priv fn chan_admit_fire(a: ChanAddrs, head: u64) {
+/// Fires a [[chan_admit_locked]] chain once the lock is released. Its first arm is pinned until then.
+@inline(always)
+priv fn chan_admit_fire<T: ?Discard>(a: ChanAddrs, head: u64) {
+    if head == 0u64 { return }
+    let admit = arm_admit<T>(head);
+    (admit.fire)(a, head)
+}
+
+/// [[chan_admit_fire]] for a chain that is not empty. Each admitted item is a send, so each also signals
+/// receivers: some may have parked before the queue filled up.
+priv fn chan_admit_fire_waiting(a: ChanAddrs, head: u64) {
     loop (node_a: u64 = head) {
         if node_a == 0u64 { break () }
         let next = chan_wait_load(node_a).next;
@@ -1985,7 +1997,7 @@ priv fn chan_wait_register<T: ?Discard + std.Portable>(ptr: u64, node_a: u64) ->
         std.rt.cell_store_at<ChanWait>(node_a, n);
         (q, (out.0, out.1, fire))
     });
-    chan_admit_fire(a, admitted);
+    chan_admit_fire<T>(a, admitted);
     if room { chan_signal_room(a) }
     st
 }
@@ -2144,24 +2156,16 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ar
             } else {
                 (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, 0, false, rem_inflight, pos_after, 0))
             }
-        } else if chan_buf_len<T>(q.out_buf) == 0 {
-            if b && chan_buf_len<T>(q.in_buf) == 1 {
-                let value = chan_buf_pop<T>(mut q.in_buf);
-                let fire = chan_admit_locked<T>(mut q);
-                (q, (std.Result<T, TryRecvError>.Ok { value }, fire == 0, 0, false, rem_inflight, pos_after, fire))
-            } else {
-                queue_flip<T>(mut q);
-                let value = chan_buf_pop<T>(mut q.out_buf);
-                let fire = chan_admit_locked<T>(mut q);
-                (q, (std.Result<T, TryRecvError>.Ok { value }, b && fire == 0, 0, false, rem_inflight, pos_after, fire))
-            }
         } else {
-            let value = chan_buf_pop<T>(mut q.out_buf);
+            // Oldest first: `out_buf` holds the older items.
+            let value = if chan_buf_len<T>(q.out_buf) != 0 { chan_buf_pop<T>(mut q.out_buf) }
+                else if b && chan_buf_len<T>(q.in_buf) == 1 { chan_buf_pop<T>(mut q.in_buf) }
+                else { queue_flip<T>(mut q); chan_buf_pop<T>(mut q.out_buf) };
             let fire = chan_admit_locked<T>(mut q);
             (q, (std.Result<T, TryRecvError>.Ok { value }, b && fire == 0, 0, false, rem_inflight, pos_after, fire))
         }
     });
-    if fire != 0 { chan_admit_fire(a, fire) }
+    chan_admit_fire<T>(a, fire);
     if signal_nf { chan_signal_room(a) }
     (res, sseq, armed, in_flight, head_pos)
 }
@@ -2556,7 +2560,7 @@ priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut o
         let fire = if m > 0u64 { chan_admit_locked<T>(mut q) } else { 0u64 };
         (q, (m, b, fire))
     });
-    chan_admit_fire(a, fire);
+    chan_admit_fire<T>(a, fire);
     (pre + moved, moved, bounded, rp != 0)
 }
 

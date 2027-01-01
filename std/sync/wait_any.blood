@@ -973,11 +973,13 @@ priv fn wait_decode(claim: u32) -> WaitOutcome {
 
 /// Arm layout (heap, owned by its slot row): the [[ChanWait]] node at `+0`, `state: u32` (an `ARM_*`
 /// state) at `+56`, the allocation alignment at `+60`, the channel's
-/// [[ChanAddrs]] at `+64`, the item slot from [[ARM_SLOT]] rounded up to `T`'s alignment.
+/// [[ChanAddrs]] at `+64`, a send arm's [[ArmAdmit]] at `+128`, the item slot from [[ARM_SLOT]] rounded up
+/// to `T`'s alignment.
 priv const ARM_STATE: u64 = 56u64;
 priv const ARM_ALIGN: u64 = 60u64;
 priv const ARM_ADDRS: u64 = 64u64;
-priv const ARM_SLOT: u64 = 128u64;
+priv const ARM_ADMIT: u64 = 128u64;
+priv const ARM_SLOT: u64 = 160u64;
 
 /// A receive arm with an empty slot, or with an item a send handed to it.
 priv const ARM_RECV: u32 = 0u32;
@@ -998,6 +1000,18 @@ priv fn arm_can_finish(q: ChanQueue<u8>, state: u32) -> bool {
 }
 
 @inline priv fn arm_addrs(arm: u64) -> ChanAddrs { std.rt.cell_load_at<ChanAddrs>(arm + ARM_ADDRS) }
+
+/// What a receive on a channel of `T` calls when send arms wait. [[IoSlot.chan_send]] writes it at
+/// [[ARM_ADMIT]] before the arm is ever linked, so a program without that function contains neither callee.
+@derive(Copy)
+priv struct ArmAdmit<T> {
+    /// [[chan_admit_waiting]]: takes their items, under the lock.
+    priv take: fn(mut ChanQueue<T>) -> u64,
+    /// [[chan_admit_fire_waiting]]: wakes them, after the lock is released.
+    priv fire: fn(ChanAddrs, u64) -> (),
+}
+
+@inline priv fn arm_admit<T: ?Discard>(arm: u64) -> ArmAdmit<T> { std.rt.cell_load_at<ArmAdmit<T>>(arm + ARM_ADMIT) }
 
 /// Whether the arm would finish now: a receive arm when it holds a handed-off item or its queue has
 /// one, a send arm when its item went out or there is room for it, and either when the channel is
