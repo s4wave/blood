@@ -270,7 +270,9 @@ pub fn task_host_exports(mut traps: TrapSiteTable, mode: RtMode) -> str {
     out.push("define void @blood_task_run(i32 %t) \"wasm-export-name\"=\"blood_task_run\" #0 {\nentry:\n  %w = zext i32 %t to i64\n  %p = inttoptr i32 %t to ptr\n  %bp = getelementptr inbounds i8, ptr %p, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  %bw = load i64, ptr %bp, align 8\n  %body = inttoptr i64 %bw to ptr\n  call void @blood_rt_task_resume(i64 %w)\n  call void @__blood_wasm_enter()\n  %r = call i64 %body(i64 %w)\n  call void @__blood_wasm_leave()\n  call void @blood_rt_task_leave(i64 %w)\n  ret void\n}\n\n")
     for (name, ret) in [("turn", "i32"), ("open", "i32"), ("due", "double")] {
         traps.sites.push(decl_row("@blood_rt_task_$name", "declare ${link}$ret @blood_rt_task_$name(i32)"))
-        out.push("define $ret @blood_task_$name(i32 %t) \"wasm-export-name\"=\"blood_task_$name\" #0 {\nentry:\n  %r = call $ret @blood_rt_task_$name(i32 %t)\n  ret $ret %r\n}\n\n")
+        // A trap outside every task retires the instance with a turn still on its way, which learns it here.
+        let guard = if name == "turn" { "  %l = load volatile i32, ptr @__blood_wasm_latch, align 4\n  %lt = and i32 %l, 3\n  %dead = icmp ne i32 %lt, 0\n  br i1 %dead, label %retired, label %live\n\nretired:\n  ret i32 -1\n\nlive:\n" } else { "" }
+        out.push("define $ret @blood_task_$name(i32 %t) \"wasm-export-name\"=\"blood_task_$name\" #0 {\nentry:\n$guard  %r = call $ret @blood_rt_task_$name(i32 %t)\n  ret $ret %r\n}\n\n")
     }
     out
 }

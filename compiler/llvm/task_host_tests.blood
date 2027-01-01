@@ -15,6 +15,7 @@ test "a page finds every task function it calls among the exports" {
         for row in traps.allocs { if row.kind is RowKind.Used && row.key == "@blood_task_$name" { kept = true } }
         assert kept
     }
+    assert ir.contains("retired:\n  ret i32 -1\n\nlive:\n  %r = call i32 @blood_rt_task_turn(i32 %t)\n")
     // A call from here is all that brings the scheduler's side into the link.
     for name in ["turn", "open", "due"] { assert ir.contains("@blood_rt_task_$name(i32 %t)") }
 }

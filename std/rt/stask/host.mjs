@@ -21,6 +21,8 @@ const macrotask = globalThis.setImmediate ?? (() => {
 
 const DEADLOCK = 21
 const STACK_OVERFLOW = 14
+// What blood_task_turn answers in a module that trapped.
+const RETIRED = -1
 
 export function bloodTasks({ sliceMs = 8 } = {}) {
   if (!WebAssembly.Suspending || !WebAssembly.promising) {
@@ -46,22 +48,29 @@ export function bloodTasks({ sliceMs = 8 } = {}) {
     return error
   }
 
-  // fail stops every task, because a trapped module no longer keeps its own promises.
-  const fail = (error) => {
-    failure = explain(error)
+  // stop ends every task, because a trapped module no longer keeps its own promises, and answers how many
+  // calls it rejected.
+  const stop = (error) => {
+    failure = error
     clearTimeout(timer)
     parked.clear()
     const open = [...calls.values()]
     calls.clear()
-    if (open.length === 0) throw failure
     for (const { reject } of open) reject(failure)
+    return open.length
   }
+
+  const fail = (error) => { if (stop(explain(error)) === 0) throw failure }
+
+  // retire follows a trap in an export that the page called directly. Its caller has that error already.
+  const retire = () => { stop(new Error('this module trapped in an export outside a task, so it can run no more')) }
 
   // turn retires the task that ended, if any, and lets the next one run.
   const turn = (done) => {
     if (failure) return
     let next
     try { next = ex.blood_task_turn(done) } catch (error) { return fail(error) }
+    if (next === RETIRED) return retire()
     if (next === 0) {
       busy = false
       clearTimeout(timer)

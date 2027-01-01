@@ -59,8 +59,14 @@ export async function check(bloodTasks, load, log) {
   // Outside a task nothing could end the wait.
   const other = await open()
   let message = ''
+  const asleep = other.tasks.call('w_sleep', 50n).catch((error) => error)
+  await new Promise((resolve) => setTimeout(resolve, 10))
   try { other.ex.w_consumer_first(4n) } catch (error) { message = String(error) }
   want('a wait outside a task traps', message, message.includes('RuntimeError'))
+  message = String(await asleep)
+  want('that trap ends the calls still waiting', message, message.includes('trapped in an export outside a task'))
+  message = String(await other.tasks.call('w_sleep', 1n).catch((error) => error))
+  want('and refuses later ones', message, message.includes('trapped in an export outside a task'))
 
   // JavaScript that a task calls holds the page until it returns, so nothing could end this wait either.
   const nested = await open()
