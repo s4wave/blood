@@ -5,6 +5,10 @@ namespace compiler;
 test "a page finds every task function it calls among the exports" {
     let traps = trap_table()
     let ir = task_host_exports(mut traps, RtMode.Library)
+    // The shard may hold no other function that declares what these read.
+    for sym in ["@__blood_rt_tls", "@__blood_wasm_latch", "@__blood_wasm_enter", "@__blood_wasm_leave"] {
+        assert ir.contains(sym) && trap_has_site_key(mut traps, sym)
+    }
     for name in ["enter", "leave", "run", "turn", "open", "due"] {
         assert ir.contains("@blood_task_$name(i32 %t) \"wasm-export-name\"=\"blood_task_$name\"")
         let kept = false

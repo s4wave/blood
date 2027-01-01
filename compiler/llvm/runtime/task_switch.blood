@@ -256,6 +256,7 @@ pub fn task_host_exports(mut traps: TrapSiteTable, mode: RtMode) -> str {
     traps.sites.push(decl_row("@blood_rt_task_resume", "declare ${link}void @blood_rt_task_resume(i64) noinline nounwind"))
     traps.sites.push(decl_row("@blood_rt_task_leave", "declare ${link}void @blood_rt_task_leave(i64) noinline nounwind"))
     for name in ["enter", "leave", "run", "turn", "open", "due"] { traps.allocs.push(used_row("@blood_task_$name")) }
+    trap_push_site(mut traps, rt_cell_row(mode, .Wasm32Unknown, .Tls))
     push_wasm_entry_latch_decls(mut traps, mode)
     trap_push_site(mut traps, external_global_row("@__blood_wasm_latch", "@__blood_wasm_latch = external ${link}global i32, align 4"))
     let out: str = ""
