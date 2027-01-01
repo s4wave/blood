@@ -1,18 +1,20 @@
 namespace std.rt;
 
 test "a stackful task's thread-local list names every hot-lease word" {
-    let (lease, abi): (bool, bool) = (false, false)
+    let (lease, abi, tid): (bool, bool, bool) = (false, false, false)
     for i in 0u64..TASK_TLS_WORDS.len() {
         if TASK_TLS_WORDS[i] == std.hot.TLS_HELD_HOT_LEASE { lease = true }
         if TASK_TLS_WORDS[i] == std.hot.TLS_HOT_LEASE_UNWIND_ABI { abi = true }
+        if TASK_TLS_WORDS[i] == TLS_HOT_TID { tid = true }
         for j in 0u64..i { assert TASK_TLS_WORDS[i] != TASK_TLS_WORDS[j] }
     }
-    assert lease && abi
+    assert lease && abi && tid
     assert TASK_CTX_SELF == TASK_CTX_SAVED + (TASK_TLS_WORDS.len() - 1u64) * 8u64
     assert TASK_TLS_WORDS[TASK_TLS_WORDS.len() - 1u64] == TLS_TASK
-    // Ten more thread-locals follow the words. A WebAssembly library has five after those.
+    // Ten more thread-locals follow the words. A WebAssembly library has five after those, and every
+    // WebAssembly module the instance latch last.
     assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 10u64) * 8u64 <= TASK_CTX_FIBER
-    assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 15u64) * 8u64 <= TASK_CTX_BYTES
+    assert TASK_CTX_SAVED + (TASK_TLS_WORDS.len() + 16u64) * 8u64 <= TASK_CTX_BYTES
     assert TASK_CTX_BYTES <= T_NEXT && T_PACKET + JOB_INLINE <= TASK_REC_BYTES
     assert T_PACKET + JOB_INLINE <= T_PARKED_AT && T_PARKED_AT + 8u64 <= T_ENQUEUED_NS
     assert T_ENQUEUED_NS + 8u64 <= T_CLASS && T_CLASS + 8u64 <= T_LIVE_STATE && T_LIVE_STATE + 8u64 <= T_LAST_WORKER && T_LAST_WORKER + 8u64 <= TASK_REC_BYTES
@@ -34,7 +36,7 @@ test "a stackful task's thread-local list names every hot-lease word" {
         mask = mask | bit
     }
     assert mask == STASK_TLS_ALLOW_MASK
-    for unlisted in [192u64, 208u64, 232u64, 248u64, TLS_DET_SCHED, TLS_PREEMPT_PTR, TLS_STEPS_RESERVE, TLS_CONTRACT_STEPS, 376u64, 400u64, 480u64, TLS_TASK_PIN] {
+    for unlisted in [192u64, 208u64, 232u64, 248u64, TLS_DET_SCHED, TLS_PREEMPT_PTR, TLS_STEPS_RESERVE, TLS_CONTRACT_STEPS, 480u64, TLS_TASK_PIN] {
         assert (STASK_TLS_ALLOW_MASK & (1u64 << (unlisted / 8u64))) == 0u64
     }
 }
@@ -317,8 +319,8 @@ test "BLOOD_STASK_TLS_CHECK=1 passes clean runs and traps on non-zero unlisted R
             provide { std.tasks.StackTasks } {
                 scope {
                     let t = fork {
-                        // Word 50 (offset 400) is in the free tail (376..480) and must stay zero.
-                        tls_set(400u64, 0xDEAD_BEEF_CAFE_BABEu64)
+                        // Word 60 (offset 480) is the one free word and must stay zero.
+                        tls_set(480u64, 0xDEAD_BEEF_CAFE_BABEu64)
                         task_yield()
                     }
                     std.tasks.Task.join_ok(move t)
@@ -327,7 +329,7 @@ test "BLOOD_STASK_TLS_CHECK=1 passes clean runs and traps on non-zero unlisted R
         })?
     }
     assert trap_status != 0i32
-    assert stask_test_contains(trap_err, "blood: unlisted RtTls word non-zero at task switch: offset=400 value=0xdeadbeefcafebabe")
+    assert stask_test_contains(trap_err, "blood: unlisted RtTls word non-zero at task switch: offset=480 value=0xdeadbeefcafebabe")
 }
 
 test "stask_log2_bucket maps nanosecond durations into 0..31" {

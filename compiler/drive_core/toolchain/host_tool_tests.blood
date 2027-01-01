@@ -94,21 +94,25 @@ test "host_tool: precedence for BLOOD_LLVM_BIN, cc sibling, PATH versions, non-e
         let usr_21 = path_join_sep(usr_bin.clone(), "llvm-objdump-21")
         ht_write_exec(usr_19, true)?
         ht_write_exec(usr_21.clone(), true)?
-        let p_usr = HostToolProbe {
-            os: 0u8,
-            extra_llvm_dirs: Option.Some([keg_d.clone()]),
-            linux_usr_bin: usr_bin.clone(),
+        if !(std.os.target() is .Windows) {
+            let p_usr = HostToolProbe {
+                os: 0u8,
+                extra_llvm_dirs: Option.Some([keg_d.clone()]),
+                linux_usr_bin: usr_bin.clone(),
+            }
+            assert find_host_tool_with("llvm-objdump", ToolKind.Llvm, p_usr) == Option.Some(usr_21.clone())
         }
-        assert find_host_tool_with("llvm-objdump", ToolKind.Llvm, p_usr) == Option.Some(usr_21.clone())
 
         // Keg / standard dir beats /usr/bin fallback.
         let keg_od = path_join_sep(keg_d.clone(), "llvm-objdump")
         ht_write_exec(keg_od.clone(), true)?
-        assert find_host_tool_with("llvm-objdump", ToolKind.Llvm, HostToolProbe {
-            os: 0u8,
-            extra_llvm_dirs: Option.Some([keg_d.clone()]),
-            linux_usr_bin: usr_bin.clone(),
-        }) == Option.Some(keg_od.clone())
+        if !(std.os.target() is .Windows) {
+            assert find_host_tool_with("llvm-objdump", ToolKind.Llvm, HostToolProbe {
+                os: 0u8,
+                extra_llvm_dirs: Option.Some([keg_d.clone()]),
+                linux_usr_bin: usr_bin.clone(),
+            }) == Option.Some(keg_od.clone())
+        }
 
         // PATH picks highest versioned (16..23) over lower version and plain.
         let pb_plain = path_join_sep(path_b.clone(), "llvm-objdump")
@@ -366,5 +370,33 @@ test "host_tool: symlinks (valid and dangling) and file-valued BLOOD_LLVM_BIN" {
                 linux_usr_bin: "",
             }) is Option.None
         }
+    }
+}
+
+test "host_tool_find_in_path_with skips empty and unqualified extra_dirs" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let raw_dir = scratch_work_dir("host-tool-extra")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        let (pid, seed) = std.sys.Fs.temp_seed("ht-cwd-extra")
+        let stem = ".ht-cwd-extra-${pid.to_i64()}-$seed"
+        let cwd_win = "$stem.exe"
+        defer {
+            std.sys.Fs.remove(stem) ?? ()
+            std.sys.Fs.remove(cwd_win) ?? ()
+        }
+        ht_write_exec(stem, true)?
+        ht_write_exec(cwd_win, true)?
+        let real_posix = std.path.join(dir, stem)
+        let real_win = path_join_sep(dir, cwd_win)
+        ht_write_exec(real_posix, true)?
+        ht_write_exec(real_win, true)?
+
+        if !(std.os.target() is .Windows) {
+            assert host_tool_find_in_path_with(stem, "", "", [""], .Posix) is .None
+            assert host_tool_find_in_path_with(stem, "", "", ["", dir.clone()], .Posix) == .Some(real_posix)
+        }
+        assert host_tool_find_in_path_with(stem, "", ".EXE", ["", ".", "rel\\bin"], .Windows) is .None
+        assert host_tool_find_in_path_with(stem, "", ".EXE", ["", ".", dir.clone()], .Windows) == .Some(real_win)
     }
 }

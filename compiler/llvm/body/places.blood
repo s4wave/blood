@@ -519,7 +519,7 @@ priv fn emit_staged_const_str_load(mut out: str, mut fe: FnEmitter, m: BirModule
 pub fn rt_bounds_trap_idx(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
     if fe.bounds is BoundsPolicy.Unchecked {
         inst_push(mut out, fe, "  unreachable")
-    } else if fe.signal_safe {
+    } else if fe_aborts_traps(fe) {
         emit_ir0(mut out, fe, SIGNAL_TRAP_IR, 0)
     } else if fe.ptr_width is PtrWidth.B32 {
         rt_bounds_trap(mut out, mut fe)
@@ -707,7 +707,7 @@ priv fn compact_place(m: BirModule, memo: AbiMemo, f: BirFunction, place: BirPla
     if place.root.to_u64() >= f.slots.len() { return false }
     let ty = f.slots[place.root.to_u64()].ty
     for proj in place.projections {
-        let next = projection_ty(proj)
+        let next = proj_ty(proj)
         let is_compact = match proj {
             .Field | .UnionField => compact_field(m, memo, ty, next) is .Some
             .Variant { variant_idx, .. } => ty.to_u64() < m.types.len()
@@ -831,7 +831,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                 && m.types[actual.to_u64()] is .Struct
                 && compact_c_words(m, memo.abi, .C { nopad: false }, actual) == .Some(1u64)
             if through_wrapper {
-                ty = projection_ty(place.projections[i])
+                ty = proj_ty(place.projections[i])
                 continue
             }
             if !(place.projections[i] is .Index) {
@@ -992,8 +992,6 @@ pub fn place_has_union_field(place: BirPlace) -> bool {
     } else { false }
 }
 
-priv const UNION_WALK_DEPTH: u32 = 32
-
 /// Strips a single outer `view` or `mut` wrapper from `ty`.
 pub fn peel_ref_ty(m: BirModule, ty: u32) -> u32 {
     if ty.to_u64() >= m.types.len() { return ty }
@@ -1001,59 +999,6 @@ pub fn peel_ref_ty(m: BirModule, ty: u32) -> u32 {
         BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => elem,
         _ => ty,
     }
-}
-
-priv fn struct_contains_union_seen(m: BirModule, memo: AbiMemo, def: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
-    if depth > UNION_WALK_DEPTH { return true }
-    if spill_u32_has(seen, mut spill, def) { return false }
-    spill_u32_push(mut seen, mut spill, def)
-    if memo_struct_row(memo, def) is Option.Some(row) {
-        if m.structs[row.to_u64()].repr is BirRepr.Union { return true }
-        for f in m.structs[row.to_u64()].fields {
-            if ty_contains_union_seen(m, memo, f.ty, depth + 1, mut seen, mut spill) { return true }
-        }
-        return false
-    }
-    let Option.Some(row) = memo_enum_row(memo, def) else { return false }
-    for v in m.enums[row.to_u64()].variants {
-        for f in v.fields {
-            if ty_contains_union_seen(m, memo, f.ty, depth + 1, mut seen, mut spill) { return true }
-        }
-    }
-    false
-}
-
-priv fn ty_contains_union_seen(m: BirModule, memo: AbiMemo, ty: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
-    if depth > UNION_WALK_DEPTH { return true }
-    if ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => struct_contains_union_seen(m, memo, def, depth, mut seen, mut spill),
-        BirTypeNode.Array { elem, len } => len != 0 && ty_contains_union_seen(m, memo, elem, depth + 1, mut seen, mut spill),
-        BirTypeNode.Tuple { items } => {
-            for it in items {
-                if ty_contains_union_seen(m, memo, it, depth + 1, mut seen, mut spill) { return true }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Whether struct or enum `def` is a `@repr(C, union)` or contains one inline (directly or
-/// through nested structs, enums, tuples or non-empty fixed arrays). Cycle-safe; returns `false`
-/// for non-union records within `UNION_WALK_DEPTH`, and fails closed (`true`) past the cap.
-pub fn struct_contains_union(m: BirModule, memo: AbiMemo, def: u32, depth: u32) -> bool {
-    let seen: Vec<u32> = Vec.new()
-    let spill = SpillU32Set {}
-    struct_contains_union_seen(m, memo, def, depth, mut seen, mut spill)
-}
-
-/// Whether `ty` is or contains a `@repr(C, union)` inline. Cycle-safe; returns `false` for
-/// non-union types within `UNION_WALK_DEPTH`, and fails closed (`true`) past the cap.
-pub fn ty_contains_union(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> bool {
-    let seen: Vec<u32> = Vec.new()
-    let spill = SpillU32Set {}
-    ty_contains_union_seen(m, memo, ty, depth, mut seen, mut spill)
 }
 
 /// Size and alignment of struct or enum definition `def`.
@@ -1068,56 +1013,6 @@ pub fn def_size_align(m: BirModule, mut memo: AbiMemo, def: u32) -> TypeLayout {
         Option.Some(value) => value.total,
         Option.None => TypeLayout { size: 0, align: 1 },
     }
-}
-
-priv fn ty_may_have_padding_seen(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
-    if depth > UNION_WALK_DEPTH { return true }
-    if ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => false,
-        BirTypeNode.Array { elem, len } => len != 0 && ty_may_have_padding_seen(m, mut memo, elem, depth + 1, mut seen, mut spill),
-        BirTypeNode.Tuple { items } => {
-            if items.len() == 0 { return true }
-            let no_align: Vec<u32> = Vec.new()
-            match plan_layout(m, mut memo, items, no_align, 0) {
-                Option.Some(plan) => { if plan.holes > 0 { return true } }
-                Option.None => { return true }
-            }
-            for it in items {
-                if ty_may_have_padding_seen(m, mut memo, it, depth + 1, mut seen, mut spill) { return true }
-            }
-            false
-        }
-        BirTypeNode.Struct { def } => {
-            if spill_u32_has(seen, mut spill, def) { return false }
-            spill_u32_push(mut seen, mut spill, def)
-            let Option.Some(row) = memo_struct_row(memo, def) else { return true }
-            if m.structs[row.to_u64()].fields.len() == 0 { return true }
-            let Option.Some(plan) = struct_plan(m, mut memo, def) else { return true }
-            if plan.holes > 0 { return true }
-            if m.structs[row.to_u64()].repr is BirRepr.Union { return false }
-            for f in m.structs[row.to_u64()].fields {
-                if ty_may_have_padding_seen(m, mut memo, f.ty, depth + 1, mut seen, mut spill) { return true }
-            }
-            false
-        }
-        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
-            Option.Some(el) => match el.encoding {
-                EnumEncoding.Fieldless | EnumEncoding.Uninhabited => false,
-                EnumEncoding.Tagged | EnumEncoding.Niche { .. } => true,
-            },
-            Option.None => true,
-        },
-        _ => uses_reg_cell(m, mut memo, ty),
-    }
-}
-
-/// Whether writing a value of `ty` into a `@repr(C, union)` may copy unwritten padding or
-/// inactive variant bytes (`undef`/`poison`) into the union's storage.
-pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) -> bool {
-    let seen: Vec<u32> = Vec.new()
-    let spill = SpillU32Set {}
-    ty_may_have_padding_seen(m, mut memo, ty, depth, mut seen, mut spill)
 }
 
 @derive(Copy)
@@ -1332,6 +1227,7 @@ priv fn maybe_push_vec_cast_array(
         let r = elems[k]
         if reg_is_dest_field(fe, r, dst, k) { return false }
         let .Some(cast_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, r) else { return false }
+        if insts[cast_pos.index].ownership is .Some(_) { return false }
         let .Cast { dst: cdst, src_ty, dst_ty, kind, src } = insts[cast_pos.index].op else { return false }
         if cdst != r { return false }
         let .Some((ck, sc)) = vec_cast_src(m, fe, target, kind, src_ty, dst_ty) else {
@@ -1375,18 +1271,22 @@ priv fn maybe_push_vec_cast_array(
     true
 }
 
+priv fn push_field_at(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, dty: u32, i: u64, reg: u32, prefix: str) fails { BodyGap } {
+    if reg_is_dest_field(fe, reg, dst, i) {
+        finish_copy(mut out, mut fe, c, m, mut memo, reg, reg_cell(fe, reg), CopyMode.Move)?
+        return
+    }
+    let name: str = "%"; name.push(prefix); name.push("_"); name.push_u64(fresh_tmp(mut fe))
+    let ptr = field_gep(mut out, fe, m, mut memo, dty, i, name, reg_cell(fe, dst))
+    if compact_field(m, memo.abi, dty, body_reg_ty(c, reg)) is .Some(count) {
+        copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, reg_cell(fe, reg))
+    } else { init_value(mut out, mut fe, c, m, mut memo, reg, ptr, CopyMode.Move)? }
+}
+
 pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, regs: Vec<u32>, prefix: str) fails { BodyGap } {
     let dty = body_reg_ty(c, dst)
     for i in 0..regs.len() {
-        if reg_is_dest_field(fe, regs[i], dst, i) {
-            finish_copy(mut out, mut fe, c, m, mut memo, regs[i], reg_cell(fe, regs[i]), CopyMode.Move)?
-            continue
-        }
-        let name: str = "%"; name.push(prefix); name.push("_"); name.push_u64(fresh_tmp(mut fe))
-        let ptr = field_gep(mut out, fe, m, mut memo, dty, i, name, reg_cell(fe, dst))
-        if compact_field(m, memo.abi, dty, body_reg_ty(c, regs[i])) is .Some(count) {
-            copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, reg_cell(fe, regs[i]))
-        } else { init_value(mut out, mut fe, c, m, mut memo, regs[i], ptr, CopyMode.Move)? }
+        push_field_at(mut out, mut fe, c, m, mut memo, dst, dty, i, regs[i], prefix)?
     }
 }
 

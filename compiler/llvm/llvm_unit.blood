@@ -24,6 +24,7 @@ pub fn write_arena_scratch_reset(mut out: str, link: str, mode: RtMode, target: 
         Option.None => ""
     }
     let base_call = rt_tls_addr_call(mode, target, "@__blood_arena_base")
+    // Read after the release call, which may resume the task on another thread.
     let wm_call = rt_tls_addr_call(mode, target, "@__blood_arena_wm")
     out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = ${base_call}\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${release_call}  %wm_p = ${wm_call}\n  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
@@ -157,14 +158,19 @@ priv fn unit_input_fill_module(mut m: BirModule, input: UnitInput, f: BirFunctio
 pub fn emit_fn_unit_in_shard(move input: UnitInput, mut shard_md: ShardMetadata, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
     verify_unit_input(input)?
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
+    let apple_app_def = unit_apple_app_def(input.callees)
     // Every scan of a leaf (`self_called`, `heap_clean_bodies`, `fn_may_read_never_static`) and every
     // emitted leaf body reads it as it runs on `target`: cut once, here.
     let queries = task_query_defs(input.rt_mode, input.taskless, input.steps, input.callees)
     for li in 0..input.leaves.len() {
         fold_task_queries(mut input.leaves[li].function, input.types, queries)
-        if needs_target_prune(input.leaves[li].function) { prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target)? }
+        if needs_target_prune(input.leaves[li].function, apple_app_def) {
+            prune_target_blocks(
+                mut input.leaves[li].function, input.types, target, input.target, apple_app_def,
+            )?
+        }
     }
-    emit_unit_on_target(move input, target, mut shard_md, mut shard_glue)?
+    emit_unit_on_target(move input, target, apple_app_def, mut shard_md, mut shard_glue)?
 }
 
 /// What a unit reads of its own function once `emit_unit_on_target` has moved the body out: its
@@ -187,6 +193,7 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
 priv fn emit_unit_on_target(
     move input: UnitInput,
     target: LlvmTarget,
+    apple_app_def: Option<u32>,
     mut shard_md: ShardMetadata,
     mut shard_glue: Set<str>,
 ) -> UnitEmission fails { Malformed, BodyGap } {
@@ -194,7 +201,7 @@ priv fn emit_unit_on_target(
     let head = unit_fn_head(input.function)
     let f = std.mem.replace<BirFunction>(mut input.function, move head)
     fold_task_queries(mut f, input.types, task_query_defs(input.rt_mode, input.taskless, input.steps, input.callees))
-    prune_target_blocks(mut f, input.types, target, input.target)?
+    prune_target_blocks(mut f, input.types, target, input.target, apple_app_def)?
     let self_def = f.def
     let self_called = fn_calls_def(f, self_def)
     if !self_called && (input.leaf_emit is .Emit) {
@@ -259,6 +266,9 @@ priv fn emit_unit_body_in(
     native_checks: bool,
     mut shard_glue: Set<str>,
 ) -> UnitEmission fails { Malformed, BodyGap } {
+    if input.trap is TrapMode.Abort && !(input.rt_mode is RtMode.Program) {
+        fail BodyGap { reason: "TrapMode.Abort requires RtMode.Program (executables only)" }
+    }
     reset_type_tracking(mut e.memo, TypeTracking.On)
     defer { reset_type_tracking(mut e.memo, TypeTracking.Off) }
     let ops = body_ops(f)
@@ -300,6 +310,7 @@ priv fn emit_unit_body_in(
     traps_init.strip_blame = mode is LocateMode.Strip
     e.out = ""; e.traps = move traps_init; e.glue = Vec.new(); e.glue_ops = Vec.new(); e.flags = flags
     e.bounds = if input.unchecked_bounds { BoundsPolicy.Unchecked } else { BoundsPolicy.Checked }
+    e.trap_abort = input.trap is TrapMode.Abort
     let need_ns_f = fn_may_read_never_static(f)
     let need_ns_leaves = false
     if emit_leaves {
@@ -718,8 +729,11 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
             collect_unit_c_decls_isa(m, target, input.simd_isa, target_has_dotprod(target, input.target_attrs), input.target_attrs, parts.ops, mut e.memo, input.monotonic_contracts)?
         }
     } else { base_unit_c_decls_for(target) }
-    // Every trap a `signal_safe` body or entry raises is [[SIGNAL_TRAP_IR]].
-    if input.function.signal_safe { c_decls.push(c_decl("llvm.trap", DECL_TRAP)); sort_and_dedup(mut c_decls)? }
+    // Every trap a `signal_safe` or `TrapMode.Abort` body or entry raises is [[SIGNAL_TRAP_IR]].
+    if input.function.signal_safe || input.trap is TrapMode.Abort {
+        c_decls.push(c_decl("llvm.trap", DECL_TRAP))
+        sort_and_dedup(mut c_decls)?
+    }
     push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs)?
     if parts.refs.consts.len() > 0u64 {
         let use_idx = m.consts.len() > DEDUP_SET_THRESHOLD

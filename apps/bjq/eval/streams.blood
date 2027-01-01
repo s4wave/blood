@@ -1,40 +1,99 @@
 /// Streamed `JOIN`, `as`, `foreach`, fold, iteration, and `select` handlers for `eval.blood`.
 namespace bjq;
 
-/// Streams `JOIN($idx; stream; idx_expr)` (and the four-argument form): jq's own definition is
-/// `stream | [., $idx[idx_expr]]`, so every row's pair is written before the next row runs and a
-/// fault keeps the rows already written. The index filter is evaluated once, before the stream.
-priv fn join_stream_limited(
+/// Body of a `JOIN` call once one `$idx` value has been produced.
+@derive(Copy)
+priv enum JoinBody {
+    Array {
+        idx_expr: NodeId,
+    },
+    Stream {
+        stream: NodeId,
+        idx_expr: NodeId,
+        join_expr: Option<NodeId>,
+    },
+}
+
+/// Streams `JOIN/2`, `JOIN/3`, and `JOIN/4`: `$idx` is a jq value parameter, so each index value
+/// produced by `index_expr` runs `body` (and downstream stages) before the next index is pulled.
+priv fn join_limited(
     mut ast: Ast,
-    a: NodeId,
-    b: NodeId,
-    c: NodeId,
-    d: Option<NodeId>,
+    index_expr: NodeId,
+    body: JoinBody,
     input: Value,
     conts: Vec<Cont>,
     at: u64,
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    if multiple(ast.flow, index_expr) {
+        let need_input = match body {
+            .Array => true,
+            .Stream { stream, .. } => reads_dot_at(ast, stream),
+        }
+        let slot: u64 = ast.binds.len()
+        ast.binds.push(if need_input { clone_value(input) } else { .Null })
+        defer { truncate_vec_values_iter(mut ast.binds, slot) }
+        let cont = match body {
+            .Array { idx_expr } => Cont { id: idx_expr, env: ast.cur, kind: .JoinArray { slot } },
+            .Stream { stream, idx_expr, join_expr } => {
+                let kind = ContKind.JoinIndex { slot, idx_expr, join_expr }
+                Cont { id: stream, env: ast.cur, kind }
+            },
+        }
+        let inner = conts_prefix(cont, conts, at)
+        eval_stage_limited(mut ast, index_expr, inner, 0, input, stop, mut sink)?
+        return
+    }
     let indexes: buf<Value> = std.buf.new<Value>()
     defer { drain_buf_iter(mut indexes) }
-    let held = eval_held(mut ast, a, input, mut indexes)
+    let held = eval_held(mut ast, index_expr, input, mut indexes)
     defer { drop_held_fault(mut held) }
     for i in 0..indexes.len() {
         if sink_reached(sink, stop) { return }
-        let slot: u64 = ast.binds.len()
-        ast.binds.push(clone_value(indexes.get(i)))
-        let inner: Vec<Cont> = conts_prefix(Cont { id: NodeId { raw: 0u64 }, env: ast.cur, kind: ContKind.JoinRow { slot, idx_expr: c, join_expr: d } }, conts, at)
-        let failed: Option<Fault> = try {
-            eval_stage_limited(mut ast, b, inner, 0u64, input, stop, mut sink)?
-            Option.None
-        } catch {
-            Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
-        }
-        truncate_vec_values_iter(mut ast.binds, slot)
-        if failed is Option.Some(err) { fail err }
+        let index = take_slot_null(mut indexes, i)
+        run_join_index_one(mut ast, body, move index, input, conts, at, stop, mut sink)?
     }
     if !sink_reached(sink, stop) { raise_held(mut ast, mut held)? }
+}
+
+/// Runs one streamed `JOIN` index continuation using the original input saved at `ast.binds[slot]`.
+priv fn run_join_index_cont(
+    mut ast: Ast, slot: u64, body: JoinBody, conts: Vec<Cont>, at: u64,
+    move index: Value, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let input = std.mem.replace(mut ast.binds[slot], .Null)
+    let rr = try run_join_index_one(mut ast, body, move index, input, conts, at, stop, mut sink)
+    ast.binds[slot] = move input
+    if rr is .Err(err) { fail err }
+}
+
+/// Runs `body` for a single `$idx` value of `JOIN`.
+priv fn run_join_index_one(
+    mut ast: Ast, body: JoinBody, move index: Value, input: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) {
+        drop_value_iter(move index)
+        return
+    }
+    match body {
+        .Array { idx_expr } => {
+            let rr = try join_array_value(mut ast, index, idx_expr, input)
+            drop_value_iter(move index)
+            eval_pipe_owned_limited(mut ast, conts, at, rr?, stop, mut sink)?
+        },
+        .Stream { stream, idx_expr, join_expr } => {
+            let slot: u64 = ast.binds.len()
+            ast.binds.push(move index)
+            let kind = ContKind.JoinRow { slot, idx_expr, join_expr }
+            let inner = conts_prefix(Cont { id: NodeId { raw: 0 }, env: ast.cur, kind }, conts, at)
+            let rr = try eval_stage_limited(mut ast, stream, inner, 0, input, stop, mut sink)
+            truncate_vec_values_iter(mut ast.binds, slot)
+            if rr is .Err(err) { fail err }
+        },
+    }
 }
 
 /// One row of a streamed `JOIN`: build `[row, index[idx_expr]]` and run the join expression (or
@@ -96,14 +155,9 @@ priv fn bind_stream_limited(
     let slot: u64 = ast.binds.len()
     if need_input { ast.binds.push(clone_value(v)) } else { ast.binds.push(Value.Null) }
     let inner: Vec<Cont> = conts_prefix(Cont { id, env: ast.cur, kind: ContKind.Bind { bind_input: slot } }, conts, at)
-    let failed: Option<Fault> = try {
-        eval_stage_limited(mut ast, expr, inner, 0u64, v, stop, mut sink)?
-        Option.None
-    } catch {
-        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
-    }
+    let rr = try eval_stage_limited(mut ast, expr, inner, 0, v, stop, mut sink)
     truncate_vec_values_iter(mut ast.binds, slot)
-    if failed is Option.Some(err) { fail err }
+    if rr is .Err(err) { fail err }
 }
 
 /// One value of a streamed `as` expression: bind it in a frame whose parent is the frame the
@@ -119,15 +173,12 @@ priv fn run_bind_limited(
     // Check the bound input out of `ast.binds[bind]` (leaving `Null` so `ast.binds.len()` stays
     // unchanged for nested bindings) instead of deep-cloning it on every streamed item. `conts` is
     // strictly outer to this `Bind` continuation, so `body` cannot re-enter this same slot.
-    let input: Value = if need_input { std.mem.replace(mut ast.binds[bind], Value.Null) } else { Value.Null }
-    let failed: Option<Fault> = try {
-        run_bind_body_limited(mut ast, cont, pattern, body, conts, at, input, item, stop, mut sink)?
-        .None
-    } catch {
-        err => .Some(err),
-    }
+    let input: Value = if need_input { std.mem.replace(mut ast.binds[bind], .Null) } else { .Null }
+    let rr = try run_bind_body_limited(
+        mut ast, cont, pattern, body, conts, at, input, item, stop, mut sink,
+    )
     if need_input { ast.binds[bind] = move input }
-    if failed is .Some(err) { fail err }
+    if rr is .Err(err) { fail err }
 }
 
 priv fn run_bind_body_limited(
@@ -208,12 +259,11 @@ priv fn run_foreach_init_limited(
         fail runtime("internal: a foreach continuation is not a foreach")
     }
     let input = std.mem.replace(mut ast.binds[slot], .Null)
-    let failed: Option<Fault> = try {
-        run_foreach_pass(mut ast, cont.id, cont.env, expr, move initial, input, conts, at, stop, mut sink)?
-        .None
-    } catch { err => .Some(err) }
+    let rr = try run_foreach_pass(
+        mut ast, cont.id, cont.env, expr, move initial, input, conts, at, stop, mut sink,
+    )
     ast.binds[slot] = move input
-    if failed is .Some(err) { fail err }
+    if rr is .Err(err) { fail err }
 }
 
 /// `foreach EXPR as PATTERN (INIT; UPDATE; EXTRACT)` streamed: each init value starts one pass,
@@ -290,14 +340,9 @@ priv fn run_reduce_init_limited(
         fail runtime("internal: a reduce continuation is not a reduce")
     }
     let input = std.mem.replace(mut ast.binds[slot], .Null)
-    let res: Result<Value, Fault> = try {
-        .Ok(eval_reduce_one(mut ast, cont.id, cont.env, expr, move initial, input)?)
-    } catch { err => .Err(err) }
+    let rr = try eval_reduce_one(mut ast, cont.id, cont.env, expr, move initial, input)
     ast.binds[slot] = move input
-    let out = match move res {
-        .Ok(v) => move v,
-        .Err(err) => fail err,
-    }
+    let out = match move rr { .Ok(v) => move v, .Err(err) => fail err }
     eval_pipe_owned_limited(mut ast, conts, at, move out, stop, mut sink)?
 }
 
@@ -484,20 +529,11 @@ priv fn run_fold_value(
     let next_ext_ub: u64 = fold_next_ext_ub(ast, ext_ub, at, conts, sink, sink_before)
     // The carried state is the update's last value (or the value whose extract faulted, so `?//`
     // retries see the updated accumulator), null when the update made none.
-    let next: Value = if extract_err is .Some(_) {
-        match last_u {
-            .Some(idx) => {
-                while updates.len() > idx + 1 { drop_value_iter(updates.pop()) }
-                updates.pop()
-            },
-            .None => .Null,
-        }
-    } else if updates.len() > 0 {
-        updates.pop()
-    } else {
-        .Null
+    if extract_err is .Some(_) && last_u is .Some(idx) {
+        updates.truncate(idx + 1)
     }
-    while updates.len() > 0 { drop_value_iter(updates.pop()) }
+    let next: Value = if updates.len() > 0 { updates.pop() } else { .Null }
+    drain_buf_iter(mut updates)
     ast.folds[fold].acc_ub = updates_ub
     Fold.put_scratch(mut ast.folds[fold], move updates)
     Fold.put_value(mut ast.folds[fold], move next)
@@ -518,14 +554,9 @@ priv fn run_cont_limited(
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    let failed: Option<Fault> = try {
-        eval_stage_limited(mut ast, cont.id, conts, at, v, stop, mut sink)?
-        Option.None
-    } catch {
-        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
-    }
+    let rr = try eval_stage_limited(mut ast, cont.id, conts, at, v, stop, mut sink)
     ast.cur = prev
-    if failed is Option.Some(err) { fail err }
+    if rr is .Err(err) { fail err }
 }
 
 /// The universal rule for a node that is not a generator: evaluate it once with the plain
@@ -724,21 +755,8 @@ priv fn eval_call_param_limited(
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    let hf = frame_at(ast, holder)
-    if slot >= ast.frames[hf].funcs.len() { fail runtime("internal: unknown filter parameter") }
-    let closure: FuncVal = ast.frames[hf].funcs[slot]
-    if ast.depth >= ast.max_depth { fail runtime("recursion limit exceeded") }
-    let prev_depth: u64 = ast.depth
-    let prev_cur: u64 = ast.cur
-    ast.depth = prev_depth + 1u64
-    ast.cur = closure.env
-    let failed: Option<Fault> = try {
-        eval_stage_limited(mut ast, closure.body, conts, at, v, stop, mut sink)?
-        Option.None
-    } catch {
-        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
-    }
-    ast.cur = prev_cur
-    ast.depth = prev_depth
-    if failed is Option.Some(err) { fail err }
+    let closure = lookup_param_closure(ast, holder, slot)?
+    let (prev_cur, prev_depth) = enter_closure_frame(mut ast, closure.env)?
+    defer { ast.cur = prev_cur; ast.depth = prev_depth }
+    eval_stage_limited(mut ast, closure.body, conts, at, v, stop, mut sink)?
 }

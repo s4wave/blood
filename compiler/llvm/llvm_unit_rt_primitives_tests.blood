@@ -793,7 +793,7 @@ test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets
 }
 
 priv fn rtp_callee(def: u32, name: str) -> UnitCallee fails { BodyGap } {
-    UnitCallee { def, syms: symbol_fn_syms(symbol_hash(public_symbol(name)), .Infallible)?, params: [], return_type: 1, fails: Option.None, caller_site: false }
+    UnitCallee { def, syms: symbol_fn_syms(symbol_hash(public_symbol(name)), .Infallible)?, params: [], return_type: 1, fails: Option.None, caller_site: false, fork_role: .Ordinary }
 }
 
 /// Only an image that runs no stackful task answers `std`'s two questions about one in place, and only

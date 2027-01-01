@@ -780,3 +780,47 @@ test "stackful tasks migrate across workers under BLOOD_STASK_MIGRATE=1 while pi
         std.sync.Channel.release(move pin_gate)
     }
 }
+
+test "a stackful task keeps one hot-handle owner id on every worker it runs on" {
+    if std.perf.steps() != 0 || std.os.target() is .Windows { return }
+    provide { StackTasks } {
+        let bad = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<Task<(), NoError>> = Vec.new_linear()
+            for i in 0u64..64 {
+                tasks.push_linear(fork {
+                    // `std.hot` lets only the owner of an unshared box take it back.
+                    let raw = std.hot.box_new<u64>(i)
+                    let id = std.rt.hot_current_tid()
+                    for _ in 0u64..32 {
+                        std.rt.task_yield()
+                        if std.rt.hot_current_tid() != id { bad.fetch_add(1, .SeqCst); () }
+                    }
+                    if std.hot.try_box_into_inner<u64>(raw) != .Some(i) { bad.fetch_add(1, .SeqCst); () }
+                })
+            }
+            stack_join_all(move tasks)
+        }
+        assert std.sync.Atomic.into_inner(move bad) == 0
+    }
+}
+
+test "a backtrace taken on a stackful task's own stack names its callers" {
+    if std.perf.steps() != 0 || !(std.os.target() is .Linux | .MacOs) { return }
+    provide { StackTasks } {
+        // The worker's bounds are cached first, so a task that used them would find no frame.
+        let warm: [u64; 8] = [0; 8]
+        assert std.debug.capture_backtrace(mut warm) >= 1
+        let n = scope {
+            let t = fork {
+                let pcs: [u64; 8] = [0; 8]
+                let first = std.debug.capture_backtrace(mut pcs)
+                std.rt.task_yield()
+                let again = std.debug.capture_backtrace(mut pcs)
+                if first < again { first } else { again }
+            }
+            t.join_ok()
+        }
+        assert n >= 1
+    }
+}

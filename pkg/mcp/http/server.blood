@@ -169,6 +169,17 @@ pub fn Server.evict_expired(mut s: Server, now_ns: u64) -> Vec<u64> {
     closed
 }
 
+/// Closes the legacy session `session_id` if present, removing it and returning the IDs of any
+/// streams closed as a result. Returns an empty `Vec` when `session_id` is unknown or already
+/// closed.
+pub fn Server.close_session(mut s: Server, session_id: str) -> Vec<u64> {
+    let closed: Vec<u64> = []
+    if s.sessions.remove(session_id) is .Some(_) {
+        close_session_streams(mut s, session_id, mut closed)
+    }
+    closed
+}
+
 /// Handles one inbound HTTP request at monotonic timestamp `now_ns`.
 ///
 /// When a legacy `initialize` request arrives, `new_session_id` must be `.Some` containing a
@@ -374,6 +385,84 @@ pub fn Server.notify_call(
     params: Option<mcp.JsonObject> = .None,
 ) -> bool {
     run_notify_op(mut s, stream_id, .NotifyCall { method: method.clone(), params: params.clone() })
+}
+
+/// Returns the opening JSON-RPC wire `id` for an active, unfinished call stream, or `.None` when
+/// `stream_id` is unknown, already finished, or a legacy `GET` listen stream.
+pub fn Server.request_id(s: Server, stream_id: u64) -> Option<jsonrpc.Id> {
+    let .Some(entry) = s.streams.get_view(stream_id) else { return .None }
+    if entry.finished {
+        return .None
+    }
+    match entry.kind {
+        .Stateless { session, call_id } => session.request_id(call_id),
+        .LegacyCall { session_id, call_id } => match s.sessions.get_view(session_id) {
+            .Some(ls) => ls.session.request_id(call_id),
+            .None => .None,
+        },
+        .LegacyListen => .None,
+    }
+}
+
+/// Runs `f` against the underlying `mcp.Session` and `mcp.CallId` for an active, unfinished call
+/// stream, then drains and routes any emitted outbound frames (marking the stream finished when a
+/// reply for the call was queued) before returning or propagating `f`'s failure.
+///
+/// Returns `.None` without calling `f` when `stream_id` is unknown, already finished, or a legacy
+/// `GET` listen stream (or when its legacy session is no longer present).
+pub fn Server.with_session<R>(
+    mut s: Server,
+    stream_id: u64,
+    f: (mut mcp.Session, mcp.CallId) -> R fails E,
+) -> Option<R> fails E {
+    let .Some(entry) = s.streams.remove(stream_id) else { return .None }
+    let e = move entry
+    if e.finished {
+        s.streams.insert(stream_id, move e)
+        return .None
+    }
+    let max_buf = s.config.max_stream_buffer_bytes
+    match e.kind {
+        .Stateless { call_id, .. } => {
+            let .Stateless { session, .. } = move e.kind else { return .None }
+            let sess = move session
+            let sse_buf = move e.sse_buf
+            let raw_reply = move e.raw_reply
+            let saw_notification = e.saw_notification
+            let finished = e.finished
+            let omit_null_id = e.omit_null_id
+            defer {
+                let frames = sess.take_outbound()
+                let next = StreamEntry {
+                    kind: .Stateless { session: move sess, call_id },
+                    sse_buf: move sse_buf,
+                    raw_reply: move raw_reply,
+                    saw_notification,
+                    finished,
+                    omit_null_id,
+                }
+                let _ = apply_call_frames(mut next, call_id, move frames, max_buf)
+                s.streams.insert(stream_id, move next)
+            }
+            .Some(f(mut sess, call_id)?)
+        }
+        .LegacyCall { session_id, call_id, .. } => {
+            let sid = session_id.clone()
+            s.streams.insert(stream_id, move e)
+            let .Some(ls) = s.sessions.remove(sid) else { return .None }
+            let l = move ls
+            defer {
+                let frames = l.session.take_outbound()
+                s.sessions.insert(sid.clone(), move l)
+                let _ = route_legacy_outbound(mut s, sid, move frames)
+            }
+            .Some(f(mut l.session, call_id)?)
+        }
+        .LegacyListen => {
+            s.streams.insert(stream_id, move e)
+            .None
+        }
+    }
 }
 
 priv fn run_reply_op(mut s: Server, stream_id: u64, move op: CallOp) -> mcp.ReplyStatus {

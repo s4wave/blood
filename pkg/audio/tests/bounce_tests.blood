@@ -29,13 +29,7 @@ test "score.bounce: bounce_raw skips edge fades, bounce_loop folds tail seamless
     sc.space(2.2, 14.0, 0.65, 1.15)
 
     // Hot room_air clip (+0 dBFS sine at slot 0) must be limited PRE-master so true peak never exceeds -2.0 dBTP.
-    let air_clip = Buffer.silent(SR, 4800)
-    for i in 0..4800 {
-        let s = fast_sin01(i.to_f32() * 440.0 / SR_F32) * 0.9
-        air_clip.samples[i * 2] = s
-        air_clip.samples[i * 2 + 1] = s
-    }
-    let bank = KitBank { clips: [air_clip], onsets: [0] }
+    let bank = KitBank { clips: [make_stereo_sine(SR, 0.1, 440.0, 0.9)], onsets: [0] }
     sc.room_air(0, -6.0)
 
     let sub_r = Rack.warm_analog_sub()
@@ -88,10 +82,14 @@ test "zero loop bars render no frames even with a nonempty score and tail" {
     assert lp.frames() == 0
 }
 
+priv fn room_air_score(dur_ns: u64, gain_db: f32) -> Score {
+    let sc = Score.new(Groove.straight(120.0), Key.d_minor(), dur_ns)
+    sc.room_air(0, gain_db)
+    sc
+}
+
 test "score.bounce: short one-shot room_air edge fades overlap smoothly without jumping at frame 480" {
-    let g = Groove.straight(120.0)
-    let sc = Score.new(g, Key.d_minor(), 0)
-    sc.room_air(0, 0.0)
+    let sc = room_air_score(0, 0.0)
     let air = Buffer { sample_rate: SR, samples: Vec.filled(16 * 2, 1.0) }
     let bank = KitBank { clips: [air], onsets: [0] }
     let gain = db_to_lin(0.0)
@@ -136,6 +134,140 @@ test "score.bounce: short one-shot room_air edge fades overlap smoothly without 
     assert s5040[480 * 2] == gain
     assert s5040[481 * 2] == gain * (4559.0 * (1.0 / 4560.0))
     assert s5040[5039 * 2] == step_out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_room_air_resample_zero_alloc(
+    score: Score,
+    kit: KitBank,
+    mut out: Vec<f32>,
+) needs { std.test.Asserts } {
+    mix_room_air_pre_master(score, kit, mut out, true)
+    assert out[0].is_finite()
+    assert out[0] > 0.1
+    let last = out.len() - 1
+    let before = out[last]
+    mix_room_air_pre_master(score, kit, mut out, false)
+    assert out[last].is_finite()
+    assert out[last] > before
+}
+
+test "score.bounce: room_air resamples 96 kHz and 44.1 kHz beds to SR and bandlimits downsampling" {
+    let sc = room_air_score(0, 0.0)
+    let total_frames: u64 = 9600
+
+    // Passband stays on pitch: 96 kHz (2 kHz, not 1 kHz) and 44.1 kHz (1 kHz, not ~1.088 kHz).
+    let pass_cases: [(u32, f64, f64, f64); 2] = [
+        (96000u32, 2000.0, 1000.0, 0.01),
+        (44100u32, 1000.0, 1000.0 * 48000.0 / 44100.0, 0.02),
+    ]
+    for (rate, pass_hz, wrong_hz, wrong_tol) in pass_cases {
+        let bank = KitBank { clips: [make_stereo_sine(rate, 0.2, pass_hz, 0.5)], onsets: [0] }
+        for (cyclic, start, len) in [(true, 2880u64, 4800u64), (false, 960u64, 3840u64)] {
+            let out = Vec.filled(total_frames * 2, 0.0)
+            mix_room_air_pre_master(sc, bank, mut out, cyclic)
+            if !cyclic { std.test.assert_msg(out[0] == 0.0 && out[1] == 0.0, "${rate} fade-in") }
+            let got = measure_carrier(out.view_of(), SR, pass_hz, start, len)
+            let wrong = measure_carrier(out.view_of(), SR, wrong_hz, start, len)
+            std.test.assert_msg((got - 0.5).abs() < 0.01 && wrong < wrong_tol, "${rate} passband")
+        }
+    }
+
+    // 96 kHz -> 48 kHz: 30 kHz is suppressed instead of aliasing to 18 kHz or playing at 15 kHz.
+    let bank_96k_stop = KitBank { clips: [make_stereo_sine(96000u32, 0.2, 30000.0, 0.5)], onsets: [0] }
+    let stop_cyc = Vec.filled(total_frames * 2, 0.0)
+    mix_room_air_pre_master(sc, bank_96k_stop, mut stop_cyc, true)
+    assert measure_carrier(stop_cyc.view_of(), SR, 18000.0, 2880, 4800) < 0.001
+    let stop_peak: f32 = 0.0
+    for fi in 2880..7680 {
+        let sl = stop_cyc[fi * 2]
+        let sr_v = stop_cyc[fi * 2 + 1]
+        assert sl.is_finite()
+        assert sr_v.is_finite()
+        if sl.abs() > stop_peak { stop_peak = sl.abs() }
+        if sr_v.abs() > stop_peak { stop_peak = sr_v.abs() }
+    }
+    assert stop_peak < 0.001
+}
+
+test "score.bounce: room_air treats rate 0 as SR, wraps cleanly, matches stems, and stays zero-alloc" {
+    let sc = room_air_score(0, 0.0)
+
+    // sample_rate == 0u32 matches SR bit-for-bit in both cyclic and one-shot modes.
+    let clip_sr = make_stereo_sine(SR, 0.05, 440.0, 0.4)
+    for fi in 0..clip_sr.frames() {
+        clip_sr.samples[fi * 2 + 1] = clip_sr.samples[fi * 2] * -0.5
+    }
+    let clip_zero = Buffer { sample_rate: 0u32, samples: clip_sr.samples.clone() }
+    let bank_sr = KitBank { clips: [clip_sr], onsets: [0] }
+    let bank_zero = KitBank { clips: [clip_zero], onsets: [0] }
+    let modes: [bool; 2] = [true, false]
+    for cyclic in modes {
+        let out_sr = Vec.filled(6000 * 2, 0.0)
+        let out_zero = Vec.filled(6000 * 2, 0.0)
+        mix_room_air_pre_master(sc, bank_sr, mut out_sr, cyclic)
+        mix_room_air_pre_master(sc, bank_zero, mut out_zero, cyclic)
+        for i in 0..out_sr.len() {
+            assert out_zero[i] == out_sr[i]
+        }
+    }
+
+    // Wrapping past air_frames: 0.05 s clips at 96 kHz (4800 f) and 44.1 kHz (2205 f) equal 2400 f at SR.
+    let stem_banks: [KitBank; 2] = [
+        KitBank { clips: [make_stereo_sine(96000u32, 0.05, 2000.0, 0.5)], onsets: [0] },
+        KitBank { clips: [make_stereo_sine(44100u32, 0.05, 1000.0, 0.5)], onsets: [0] },
+    ]
+    let stem_hz: [f64; 2] = [2000.0, 1000.0]
+    for bi in 0..2 {
+        let wrap = Vec.filled(9600 * 2, 0.0)
+        mix_room_air_pre_master(sc, stem_banks[bi], mut wrap, true)
+        assert (measure_carrier(wrap.view_of(), SR, stem_hz[bi], 2640, 1920) - 0.5).abs() < 0.01
+        for fi in 2640..4560 {
+            assert wrap[fi * 2] == wrap[(fi + 2400) * 2]
+            assert wrap[fi * 2 + 1] == wrap[(fi + 2400) * 2 + 1]
+        }
+    }
+    let wrap_44k_one = Vec.filled(9600 * 2, 0.0)
+    mix_room_air_pre_master(sc, stem_banks[1], mut wrap_44k_one, false)
+    assert (measure_carrier(wrap_44k_one.view_of(), SR, 1000.0, 2640, 1920) - 0.5).abs() < 0.01
+
+    // Non-multiple cyclic length (6000 % 2400 == 1200): frame 0 continues smoothly from frame 5999.
+    let seam_44k = Vec.filled(6000 * 2, 0.0)
+    mix_room_air_pre_master(sc, stem_banks[1], mut seam_44k, true)
+    assert (seam_44k[0] - seam_44k[5999 * 2]).abs() < 0.08
+    assert (seam_44k[1] - seam_44k[5999 * 2 + 1]).abs() < 0.08
+
+    // bounce_raw and bounce_stems agree on resampled 96 kHz and 44.1 kHz room_air beds.
+    let sc_stem = room_air_score(100_000_000u64, -6.0)
+    let want_amp = 0.5 * db_to_lin(-6.0).to_f64()
+    for bi in 0..2 {
+        let raw = sc_stem.bounce_raw(stem_banks[bi])
+        let stems = sc_stem.bounce_stems(stem_banks[bi])
+        let air_idx = for si in 0..stems.len() {
+            if stems[si].name == "room_air" { break si }
+        } else {
+            stems.len()
+        }
+        assert air_idx < stems.len()
+        assert stems[air_idx].audio.samples.len() == raw.samples.len()
+        let sum_sq: f64 = 0.0
+        for i in 0..raw.samples.len() {
+            let acc: f64 = 0.0
+            for si in 0..stems.len() { acc += stems[si].audio.samples[i].to_f64() }
+            let d = raw.samples[i].to_f64() - acc
+            sum_sq += d * d
+        }
+        assert std.f64.sqrt(sum_sq / raw.samples.len().to_f64()) <= 1.0e-6
+        assert (measure_carrier(stems[air_idx].audio.samples.view_of(), SR, stem_hz[bi], 2640, 1920) - want_amp).abs() < 0.01
+        assert (measure_carrier(raw.samples.view_of(), SR, stem_hz[bi], 2640, 1920) - want_amp).abs() < 0.01
+    }
+
+    // Zero heap allocations on mismatched 96 kHz and 44.1 kHz rates.
+    for rate in [96000u32, 44100u32] {
+        let clip = Buffer { sample_rate: rate, samples: Vec.filled(64, 1.0) }
+        let out = Vec.filled(128, 0.0)
+        exercise_room_air_resample_zero_alloc(sc, KitBank { clips: [clip], onsets: [0] }, mut out)
+    }
 }
 
 test "score.bounce: bounce_stems matches bounce_raw for NaN, near-default, and out-of-range mono_hz" {
@@ -185,7 +317,7 @@ priv fn exercise_bounce_zero_alloc(
     score: Score,
     kit: KitBank,
     clip: Buffer,
-) {
+) needs { std.test.Asserts } {
     apply_edge_guard_fade(mut samples, 4, 4)
     assert samples[0] == 0.0
     assert samples[31] == 0.0
@@ -197,30 +329,146 @@ priv fn exercise_bounce_zero_alloc(
     assert samples[30].abs() < 0.000001
     assert samples[18] > 0.0
     assert samples[18] < 1.0
-    mix_room_air_pre_master(score, kit, mut air_samples, true)
-    assert air_samples[0].is_finite()
-    assert air_samples[0] > 0.1
-    let last_index = air_samples.len() - 1
-    let air_before = air_samples[last_index]
-    mix_room_air_pre_master(score, kit, mut air_samples, false)
-    assert air_samples[last_index].is_finite()
-    assert air_samples[last_index] > air_before
+    exercise_room_air_resample_zero_alloc(score, kit, mut air_samples)
     let seam = clip.seam_delta()
     assert (seam - 0.25).abs() < 0.001
 }
 
 test "score.bounce: entry points perform zero heap allocations" {
-    let groove = Groove.straight(120.0)
-    let score = Score.new(groove, Key.d_minor(), 0)
-    score.room_air(0, 0.0)
-    let air = Buffer.silent(SR, 16)
-    for value in mut air.samples {
-        value = 1.0
-    }
+    let score = room_air_score(0, 0.0)
+    let air = Buffer { sample_rate: SR, samples: Vec.filled(16 * 2, 1.0) }
     let kit = KitBank { clips: [air], onsets: [0] }
     let samples = Vec.filled(32, 1.0)
     let air_samples = Vec.filled(64, 0.0)
     let clip = Buffer.silent(SR, 4)
     clip.samples[6] = 0.25
     exercise_bounce_zero_alloc(mut samples, mut air_samples, score, kit, clip)
+}
+
+priv fn assert_buffers_identical(actual: Buffer, expected: Buffer) needs { std.test.Asserts } {
+    assert actual.sample_rate == expected.sample_rate
+    assert actual.samples.len() == expected.samples.len()
+    for i in 0..actual.samples.len() {
+        assert actual.samples[i] == expected.samples[i]
+    }
+}
+
+priv fn buffer_head_peak(buf: Buffer, frames: u64) -> f32 {
+    let total = buf.frames()
+    let count = if frames < total { frames } else { total }
+    let peak: f32 = 0.0
+    for i in 0..(count * 2) {
+        let mag = buf.samples[i].abs()
+        if mag > peak {
+            peak = mag
+        }
+    }
+    peak
+}
+
+priv fn short_loop_spec(loop_ns: u64, tail_ns: u64, preroll_ns: u64) -> LoopSpec {
+    LoopSpec {
+        loop_ns: .Some(loop_ns), tail_ns, preroll_ns, tail_fade_ns: 50_000_000, preroll_ms: 50.0
+    }
+}
+
+priv fn cutoff_pluck(frame: u64) -> ScheduledEvent {
+    .FmPluck { frame, freq_hz: 660.0, vel: 0.95, room: 0.5 }
+}
+
+test "score.bounce: bounce_loop excludes events at or after loop end from folded tail" {
+    let groove = Groove.straight(120.0)
+    let loop_ns: u64 = 500_000_000
+    let tail_ns: u64 = 250_000_000
+    let loop_frames = ns_to_frame(loop_ns, SR)
+
+    for preroll_ns in [0u64, 250_000_000] {
+        let pre_frames = ns_to_frame(preroll_ns, SR)
+        let loop_end = pre_frames + loop_frames
+        let dur_ns = preroll_ns + loop_ns + tail_ns + 250_000_000
+        let spec = short_loop_spec(loop_ns, tail_ns, preroll_ns)
+
+        let silent = Score.new(groove, Key.d_minor(), dur_ns)
+        let silent_expected = silent.bounce_loop(KitBank.empty(), spec)
+        silent.events.push(cutoff_pluck(loop_end))
+        silent.events.push(.Drum { frame: loop_end + 2_400, pad_role: PadRole.Kick, vel: 1.0 })
+        silent.events.push(.ReverseSwell { frame: loop_end + 1_200 })
+        let silent_actual = silent.bounce_loop(KitBank.empty(), spec)
+        assert buffer_head_peak(silent_actual, 4_800) < 1.0e-12
+        assert_buffers_identical(silent_actual, silent_expected)
+
+        let active = Score.new(groove, Key.d_minor(), dur_ns)
+        active.space(1.2, 8.0, 0.6, 1.0)
+        active.events.push(.FmPluck {
+            frame: pre_frames + 12_000, freq_hz: 330.0, vel: 0.85, room: 0.6
+        })
+        let active_expected = active.bounce_loop(KitBank.empty(), spec)
+        active.events.push(cutoff_pluck(loop_end))
+        active.events.push(.Drum { frame: loop_end + 2_400, pad_role: PadRole.Kick, vel: 1.0 })
+        active.events.push(.Automate {
+            frame: loop_end
+            dur_frames: 0
+            param: AutoParam.ReverbSend
+            to: 0.0
+        })
+        active.events.push(.SidechainPulse { frame: loop_end + 600, vel: 1.0 })
+        active.events.push(.ReverseSwell { frame: loop_end + 1_200 })
+        let active_actual = active.bounce_loop(KitBank.empty(), spec)
+        assert buffer_head_peak(active_expected, loop_frames) > 0.01
+        assert_buffers_identical(active_actual, active_expected)
+    }
+}
+
+test "score.bounce: bounce_loop still folds ring-out of notes strictly before loop end" {
+    let groove = Groove.straight(120.0)
+    let loop_ns: u64 = 500_000_000
+    let tail_ns: u64 = 250_000_000
+    let loop_frames = ns_to_frame(loop_ns, SR)
+
+    for offset in [2_400u64, 1] {
+        let score = Score.new(groove, Key.d_minor(), 1_000_000_000)
+        score.space(1.8, 10.0, 0.6, 1.0)
+        score.events.push(.FmPluck {
+            frame: loop_frames - offset
+            freq_hz: 440.0
+            vel: 0.9
+            room: 0.9
+            decay_mul: 2.0
+        })
+
+        let no_tail = score.bounce_loop(KitBank.empty(), LoopSpec {
+            loop_ns: .Some(loop_ns)
+            tail_ns: 0
+            preroll_ms: 50.0
+        })
+        let with_tail = score.bounce_loop(KitBank.empty(), short_loop_spec(loop_ns, tail_ns, 0))
+        assert buffer_head_peak(no_tail, 4_800) < 1.0e-12
+        assert buffer_head_peak(with_tail, 4_800) > 0.01
+    }
+}
+
+test "score.bounce: bounce_loop excludes 140 BPM bar-3 downbeat across preroll rounding gap" {
+    let groove = Groove.straight(140.0)
+    let bar_ns = groove.grid.bar_ns()
+    let tail_ns: u64 = 250_000_000
+    let bar_frames = ns_to_frame(bar_ns, SR)
+    let loop_end_ns = bar_ns + bar_ns
+    let downbeat_frame = ns_to_frame(loop_end_ns, SR)
+    assert bar_frames + bar_frames > downbeat_frame
+    assert ns_to_frame(groove.grid.bar_beat_ns(3u32, 1.0), SR) == downbeat_frame
+
+    let dur_ns = loop_end_ns + tail_ns + 250_000_000
+    let spec = short_loop_spec(bar_ns, tail_ns, bar_ns)
+
+    let score = Score.new(groove, Key.d_minor(), dur_ns)
+    let expected = score.bounce_loop(KitBank.empty(), spec)
+    score.events.push(cutoff_pluck(downbeat_frame))
+    let actual = score.bounce_loop(KitBank.empty(), spec)
+    assert buffer_head_peak(actual, bar_frames) < 1.0e-12
+    assert_buffers_identical(actual, expected)
+
+    let before_cutoff = Score.new(groove, Key.d_minor(), dur_ns)
+    before_cutoff.events.push(cutoff_pluck(downbeat_frame - 1))
+    let rendered = before_cutoff.bounce_loop(KitBank.empty(), spec)
+    assert buffer_head_peak(rendered, 4_800) > 0.01
 }

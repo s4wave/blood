@@ -107,9 +107,9 @@ struct BuildClosure {
     files: Option<Vec<BuildClosureFile>>
     /// Service definitions present in `prog.sigs` (checked against `apple_objc` on snapshot advance).
     services: Vec<blood_core.DefId> = []
-    /// Signature-derived `apple_objc` bit (`emit_sigs_bind_objc(prog.sigs)`) recorded when
-    /// `installed` was built; direct-`provide` unit calls ride `defs` (and `files` on borrowed
-    /// evaluations).
+    /// Signature-derived `apple_objc` bit (`emit_sigs_bind_objc(prog.sigs)` on Darwin, `false`
+    /// off Darwin) recorded when `installed` was built; direct-`provide` unit calls ride `defs`
+    /// (and `files` on borrowed evaluations).
     apple_objc: bool = false
 }
 
@@ -203,13 +203,15 @@ struct BuildProduct {
 @derive(Copy, Eq)
 priv enum CcCapture { Off, Record }
 
-/// Matched `PATH` entry, canonicalized executable path, and content digest of a compiler driver.
-/// Keeping both `matched` and `resolved` binds `$0`-sensitive wrappers or symlinks in distinct
-/// `PATH` directories as well as symlink retargeting to identical bytes elsewhere.
+/// Matched `PATH` entry, canonicalized executable path, Darwin driver kind (direct vs `xcrun`
+/// shim), and content digest of a compiler driver. Keeping `matched`, `resolved`, and `driver_kind`
+/// binds `$0`-sensitive wrappers or symlinks in distinct `PATH` directories as well as symlink
+/// retargeting to identical bytes elsewhere or between a Darwin shim and its real driver.
 @derive(Eq, bind.Pack)
 priv struct ObservedLinkDriver {
     priv matched: str
     priv resolved: str
+    priv driver_kind: blood.emit.DarwinDriverKind
     priv digest: blood.Hash
 }
 
@@ -224,19 +226,27 @@ priv struct ObservedBuildCc {
 /// Resolve and hash the `cc_path` driver used to compile and link.
 /// Callers invoke this only on unfrozen, cache-enabled runs so memo writes stay gated.
 priv fn observe_link_driver(cc_path: str) -> Option<ObservedLinkDriver> needs { std.os.Libc } {
+    observe_link_driver_in(cc_path, host_darwin_shim_dir())
+}
+
+/// Like [[observe_link_driver]], with an explicit Darwin shim directory for hermetic testing.
+priv fn observe_link_driver_in(
+    cc_path: str,
+    darwin_shim_dir: Option<str>,
+) -> Option<ObservedLinkDriver> needs { std.os.Libc } {
     let style = blood.drive_core.host_path_style()
     let extra = if style is .Windows { blood.drive_core.windows_llvm_dirs() } else { [] }
     let pathext = if style is .Windows { blood.drive_core.env_text("PATHEXT") } else { "" }
     let matched = blood.drive_core.host_tool_find_in_path_with(
         cc_path, blood.drive_core.env_text("PATH"), pathext, extra, style,
     ) ?? return .None
-    let resolved = k2_resolve_cc_path(matched) ?? return .None
+    let (resolved, driver_kind) = resolve_cc_driver(matched, darwin_shim_dir) ?? return .None
     let digest = k2_cc_digest_with(resolved, true) ?? return .None
-    .Some(ObservedLinkDriver { matched, resolved, digest })
+    .Some(ObservedLinkDriver { matched, resolved, driver_kind, digest })
 }
 
 /// Finalize the observed compiler identity after [[build_product_link]], requiring the `cc_path`
-/// driver to resolve to the same matched path, canonical path, and digest before and after linking.
+/// driver to resolve to the same matched path, canonical path, driver kind, and digest before and after linking.
 priv fn finish_observed_cc(
     cc_path: str,
     cc: blood.emit.CcIdentity,
@@ -322,7 +332,7 @@ fn build_product_file(dir: str, slot: blood_core.ContentDigest) -> CheckoutFile 
 /// (`compiler/emit/*`, `compiler/runner/*` and `CcIdentity`) is folded here explicitly
 /// beside `emitter`: an emitter edit misses every finished artifact.
 fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str, lib: QueryStd, identity: blood.emit.BinaryIdentity, request: blood.query.QueryRequest) -> Option<(blood_core.ContentDigest, blood_core.ContentDigest)> needs { std.os.Libc } {
-    let .Build { entry, out, dev, target, kind, symbols, strip_blame, no_fallback, emit_ir: false, emit_header, state_type: .None, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size } = inv.cmd else { return .None }
+    let .Build { entry, out, dev, target, kind, symbols, trap, no_fallback, emit_ir: false, emit_header, state_type: .None, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size } = inv.cmd else { return .None }
     if !build_product_kind_ok(kind) { return .None }
     if inv.read_only_store || request.mode is .Cold || !request.ban.permits(request.ban, request.domains.check.space) { return .None }
     let host = blood.drive_core.host_target_triple()
@@ -367,15 +377,21 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
         bind.Pack.pack(0xFFu8, mut slot_bytes.items)
         bind.Pack.pack(knobs, mut slot_bytes.items)
     }
-    // Append `--symbols` behind a 0xFE sentinel outside Sanitizer's 0..=3 tags and BuildKnobs'
-    // 0xFF (omitted when false so plain, sanitized, and knob-overridden slots stay byte-identical).
-    if symbols {
-        bind.Pack.pack(0xFEu8, mut slot_bytes.items)
+    // Append `--symbols` behind distinct sentinels outside Sanitizer's 0..=3 tags and BuildKnobs'
+    // 0xFF (`Off` omitted so plain/sanitized/knob slots stay byte-identical; `Full` keeps 0xFE,
+    // `Lines` uses 0xFA).
+    match symbols {
+        .Off => {}
+        .Full => bind.Pack.pack(0xFEu8, mut slot_bytes.items)
+        .Lines => bind.Pack.pack(0xFAu8, mut slot_bytes.items)
     }
-    // Append `--strip-blame` behind a 0xFD sentinel outside Sanitizer's 0..=3 tags, BuildKnobs'
-    // 0xFF, and `--symbols`'s 0xFE (omitted when false so existing slots stay byte-identical).
-    if strip_blame {
-        bind.Pack.pack(0xFDu8, mut slot_bytes.items)
+    // Append non-default `--trap` behind distinct sentinels outside Sanitizer's 0..=3 tags,
+    // BuildKnobs' 0xFF, `--symbols`'s 0xFE/0xFA, and `--no-fallback`'s 0xFC (`Blame` omitted so
+    // existing slots stay byte-identical; `Brief` keeps 0xFD, `Abort` uses 0xFB).
+    match trap {
+        .Blame => {}
+        .Brief => bind.Pack.pack(0xFDu8, mut slot_bytes.items)
+        .Abort => bind.Pack.pack(0xFBu8, mut slot_bytes.items)
     }
     // Append `--no-fallback` behind a 0xFC sentinel outside Sanitizer's 0..=3 tags and prior
     // sentinels (omitted when false so existing build slots stay byte-identical; keeps an LLVM

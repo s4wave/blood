@@ -20,13 +20,13 @@ Pure-Blood, zero-`unsafe` Model Context Protocol (MCP) Streamable HTTP package
 `pkg/mcp/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` to match its
 `pkg/http` dependency, and has no `provide` sites of its own.
 
-## TLS providers (`http.Tls`, `http.tls`, `tls.openssl`)
+## TLS providers (`http.Tls`, `http.tls`, `tls.awslc`)
 
 `mcp.http.Client` depends only on the `http.Client` service. Callers choose the transport and TLS
 layer in `provide { ... }`:
 
 - `http.ClientFetch` / `http.Client.Live` / `http.Client.Reactor` require `tls.Tls` (for example
-  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/openssl` where an OpenSSL
+  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/awslc` where the AWS-LC
   backend is provided).
 - Lower-level `http.HttpStream` callers use `http.Tls` (`http.tls.Live` or `http.TlsNone`).
 - `Client.Config.client_fetch_config()` enables `allow_http` and `allow_private_ips` only for a
@@ -47,8 +47,10 @@ layer in `provide { ... }`:
   non-ASCII bytes in bearer tokens.
 - **Responses:** handles `200 application/json`, `200 text/event-stream` (incremental SSE framing in
   strict receive order; empty-data priming events are skipped, and notifications/progress are
-  buffered for `Client.take_events` up to `max_buffered_events`, default `1_024`, dropping newest
-  non-reply events when full without ever dropping the call's reply), and `202 Accepted` for
+  buffered for `Client.take_events` up to `max_buffered_events` (default `1_024`) and
+  `max_buffered_event_bytes` (default `16_777_216`, 16 MiB), dropping newest non-reply events when
+  either cap is reached without ever dropping the call's reply; total wire bytes per SSE response
+  are capped by `max_sse_response_bytes`, default `67_108_864`, 64 MiB), and `202 Accepted` for
   notifications. If an SSE stream ends before the request's reply arrives, the
   call fails immediately with `mcp.client.Error.Kind.ReplyLost`.
 - **`Auto` probe:** probes `server/discover` with `min(5s, startup_timeout / 3)` (or `5s` when
@@ -93,6 +95,13 @@ layer in `provide { ... }`:
   (including incremental `POST` SSE and legacy `GET` SSE listen streams) use `to_http_response_head`
   with `http.Outcome.Pull` / `http.Outcome.Sse`, `Server.take_stream_frames`, and
   `Server.disconnect`.
+- **Session and extension bridge (`Server.with_session`, `Server.request_id`):** call
+  `Server.with_session(stream_id) { sess, call => ... }` to invoke `mcp.Session` helpers that are
+  not wrapped directly on `Server`, including `subscriptions/listen` (`ack_subscription`,
+  `notify_subscription*`, `close_subscription`), `Session.log_call`, and extension packages
+  (`mcp.tasks`, `mcp.skills`, `mcp.events`). Outbound frames are drained and routed into the stream
+  on both normal return and failure, marking the stream finished when a reply is queued.
+  `Server.request_id(stream_id)` returns the opening JSON-RPC wire `id` for an active call stream.
 
 ## Supported server protocol surface
 
@@ -111,7 +120,8 @@ layer in `provide { ... }`:
   their in-flight slot.
 - **DNS rebinding protection:** `OriginPolicy` defaults to `.LoopbackOnly` (`localhost`,
   `127.0.0.1`, `[::1]`, ports `1..=65535`). Missing `Origin` is allowed for non-browser clients.
-  Duplicate or CTL-bearing `Host` headers are rejected (`403`).
+  Duplicate or CTL-bearing `Host` headers are rejected (`403`), as are requests without a `Host`
+  header under `.LoopbackOnly` (even when `allowed_hosts` is empty).
 - **HTTP and SEP-2243 header validation:** enforces `max_headers` (`128`), `max_header_bytes`
   (`65_536`), `max_streams` (`1_024`), `max_listen_streams_per_session` (`4`),
   `max_stream_buffer_bytes` (16 MiB; drops notifications when full, never final replies),
@@ -140,13 +150,16 @@ layer in `provide { ... }`:
   - `http.ClientFetch` buffers the entire response body inside `http.Client.open` (capped by
     `max_response_bytes`, set to `max_message_bytes`), so SSE events are delivered after the server
     finishes the response rather than chunk-by-chunk, and a long SSE stream's total wire size is
-    capped at `max_message_bytes`. Provide `http.Client.Reactor` for incremental chunk streaming and
-    keep-alive pooling.
+    capped at `max_message_bytes` plus SSE framing headroom. Provide `http.Client.Reactor` for
+    incremental chunk streaming and keep-alive pooling; note that `http.Client.Live` and
+    `http.Client.Reactor` do not enforce `ClientRequest.max_response_bytes` on `open`, so
+    `mcp.http.Client` enforces `max_sse_response_bytes` and `max_buffered_event_bytes` itself (and
+    every non-empty SSE chunk, including comments, refreshes the idle timer).
   - `http.Client.open` enforces `ClientTimeout` (`connect_ms`, `headers_ms`, `idle_ms`, `total_ms`)
     at millisecond granularity (`0` disables a phase). Per-chunk idle resets are enforced by the
     underlying `http.Client` layer's `idle_ms` plus `Client`'s loop check on each returned chunk;
     `http.Client.read_body` does not accept a separate per-call deadline argument.
-  - `http.ClientFetch` is single-hop (no automatic redirects) and dials IPv4 only; neither
+  - `http.ClientFetch` is single-hop (no automatic redirects); neither
     `http://localhost` nor `http://[::1]` is enabled by `client_fetch_config()`.
   - `mcp.http.Client` does not open a background legacy `GET` SSE listen stream for unsolicited
     server-initiated notifications; `POST` SSE responses are handled directly.

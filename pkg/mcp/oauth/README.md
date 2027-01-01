@@ -17,9 +17,10 @@ revision `2026-07-28` (`namespace mcp.oauth`, `caps: []`). Depends only on `std`
   multiple challenges, quoted-string escapes, case-insensitive scheme and parameter names, 16 KiB
   bound, control-character rejection) and `classify_auth_response`.
 - **Discovery and metadata (`discovery.blood`):** `canonical_resource_uri` (RFC 8707),
-  `protected_resource_metadata_urls` (RFC 9728), `auth_server_metadata_urls` (RFC 8414 and OIDC
-  Discovery 1.0 fallback order), `parse_protected_resource_metadata`, and
-  `parse_auth_server_metadata` (exact `issuer` match, requires PKCE `S256`).
+  `MetadataCandidate`, `protected_resource_metadata_candidates`, `protected_resource_metadata_urls`
+  (RFC 9728), `auth_server_metadata_urls` (RFC 8414 and OIDC Discovery 1.0 fallback order),
+  `parse_protected_resource_metadata`, and `parse_auth_server_metadata` (exact `issuer` match,
+  requires PKCE `S256`).
 - **Client identity (`registration.blood`):** `select_client_registration`, `validate_cimd_url`,
   `encode_cimd_document` (CIMD `draft-03`), `encode_dcr_request`, and `parse_dcr_response`
   (RFC 7591).
@@ -56,6 +57,14 @@ manually to redact secrets (`client_secret`, `verifier`, `code_verifier`, `state
   `parse_www_authenticate` validates `resource_metadata` and `error_uri` as `https://` or loopback
   `http://`; callers should also check loopback-vs-remote on `resource_metadata` against the MCP
   server's origin before fetching it.
+- **Exact RFC 9728 Section 3.3 PRM `resource` matching:** `parse_protected_resource_metadata` always
+  requires an exact canonical match against `expected_resource`. For well-known discovery, use
+  `protected_resource_metadata_candidates` and pass each `candidate.expected_resource`: the
+  path-inserted candidate (`/.well-known/oauth-protected-resource/<path>`) expects
+  `<origin>/<path>`, while the root fallback (`/.well-known/oauth-protected-resource`) expects the
+  canonical `<origin>` (no path or trailing slash). For a URL returned via `WWW-Authenticate`
+  `resource_metadata`, pass the requested MCP server URL. Forward the validated `prm.resource` as
+  the RFC 8707 `resource` parameter.
 - **No `prompt=consent` injection:** `build_authorization_url` never adds `prompt=consent`,
   avoiding unnecessary re-consent prompts and errors on authorization servers that reject it.
 - **`403` triggers auth only on `insufficient_scope`:** `classify_auth_response` always triggers on

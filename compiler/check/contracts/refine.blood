@@ -211,34 +211,91 @@ pub fn refine_retag(mut s: State, value: u32, t: blood.TyId, origin: std.meta.Ex
     }
 }
 
+@derive(Copy)
+priv enum RefineSubject {
+    Other,
+    WrittenLocal,
+}
+
+/// Whether `value` reads a user local recorded in the live `s.refine_cache` `written_locals` set.
+priv fn refine_subject(s: State, value: u32) -> RefineSubject {
+    let vi = value.to_u64()
+    if vi >= s.vals.len() || s.vals[vi].body != s.cur { return .Other }
+    let VShape.Temp { temp } = s.vals[vi].shape else { return .Other }
+    let .Some(boxed) = s.refine_cache else { return .Other }
+    let cache = boxed.view()
+    if cache.key.epoch != s.b.epoch
+        || cache.key.patches != s.elab.patches.len()
+        || cache.key.cur != s.cur
+        || cache.infer_epoch != s.elab.inf.epoch
+    {
+        return .Other
+    }
+    let .Some(local) = cfg_range_local(cache.graph, cache.index, .Temp { temp }) else {
+        return .Other
+    }
+    let li = blood.Ordinal.index(local)
+    if li >= cache.graph.locals.rows.len() || !(cache.graph.locals.rows[li].role is .User) {
+        return .Other
+    }
+    if cache.index.written_locals.contains(local) { .WrittenLocal } else { .Other }
+}
+
 /// A value of refined type `expected`'s base, or of another refinement of it, that nothing proved
 /// meets `expected`'s rule: refused with what would prove or check it.
 pub fn refine_pending(env: Env, mut s: State, actual: blood.TyId, expected: blood.TyId, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    refine_pending_for(env, mut s, actual, expected, at, .None)?
+}
+
+priv fn refine_pending_for(
+    env: Env, mut s: State, actual: blood.TyId, expected: blood.TyId,
+    at: blood.Site, value: Option<u32>,
+) fails { blood.Rejected, blood.Unsupported } {
     if refine_base(env, mut s, expected, at)? is .Some(want) {
         let have = refine_base(env, mut s, actual, at)? ?? actual
         if same(env, s.b.g.types, have, want, at)? {
-            let why = refine_unproved_fix(env, mut s, actual, expected, want, at)?
+            let written = value is .Some(id) && refine_subject(s, id) is .WrittenLocal
+            let why = if written {
+                refine_unproved_fix_for(env, mut s, actual, expected, want, at, .WrittenLocal)?
+            } else {
+                refine_unproved_fix(env, mut s, actual, expected, want, at)?
+            }
             fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: why }, scalar_arg(s.b.g.types, expected), scalar_arg(s.b.g.types, actual)])
         }
     }
 }
 
 /// Why a value of base `want` is not yet a refined `expected`, and the fix: a guard for a range
-/// rule the checker can prove over an unsigned base, else the checked constructors (over a `str`
-/// base only the trap form, as refine_crossing builds no `str` check).
+/// rule the checker can prove over an integer base, else the checked constructors supported by
+/// `RefineBase`.
 fn refine_unproved_fix(env: Env, mut s: State, actual: blood.TyId, expected: blood.TyId, want: blood.TyId, at: blood.Site) -> str fails { blood.Unsupported } {
+    refine_unproved_fix_for(env, mut s, actual, expected, want, at, .Other)?
+}
+
+priv fn refine_unproved_fix_for(
+    env: Env, mut s: State, actual: blood.TyId, expected: blood.TyId,
+    want: blood.TyId, at: blood.Site, subject: RefineSubject,
+) -> str fails { blood.Unsupported } {
     let name = refine_name(env, s, expected, at)?
-    let checked = if s.b.g.types.nodes[blood.Ordinal.index(want)] is blood.TyNode.Str {
-        "construct it with `$name(x)`, which checks the rule and traps (a refined `str` has no `$name.check(x)` yet)"
-    } else { "construct it with `$name(x)`, which checks the rule and traps, or `$name.check(x)`, which answers an `Option`" }
+    let generic = s.b.g.types.nodes[blood.Ordinal.index(expected)] is .Named { args, .. }
+        && args.len() != 0
+    let base_kind = if generic {
+        RefineBase.Generic
+    } else {
+        refine_plain_base_kind(env, mut s, want, at)?
+    }
+    let trap = "construct it with `$name(x)`, which checks the rule and traps"
+    let checked = match base_kind {
+        .Scalar => "$trap, or `$name.check(x)`, which answers an `Option`"
+        .Str => "$trap (a refined `str` has no `$name.check(x)` yet)"
+        .StackedScalar => "$trap (a stacked refined type has no `$name.check(x)` yet)"
+        .Generic | .StackedOther | .Aggregate => "note `$name` has no checked constructor yet"
+    }
     if refine_base(env, mut s, actual, at)? is Option.Some {
         return "a value of one refined type is not proved to meet another's rule, even over the same base: read it as its base and $checked"
     }
     let blood.TyNode.Int { signed, bits } = s.b.g.types.nodes[blood.Ordinal.index(want)] else {
         return "the checker cannot prove this value meets the refined type's rule: $checked"
-    }
-    if signed {
-        return "the checker proves a refined type's rule only over an unsigned base, so this `i$bits` value is not known to meet it: $checked"
     }
     let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(expected)] else {
         return "the checker cannot prove this value meets the refined type's rule: $checked"
@@ -247,9 +304,45 @@ fn refine_unproved_fix(env: Env, mut s: State, actual: blood.TyId, expected: blo
     let .Some(span) = law else {
         return "the checker cannot prove this value meets the refined type's rule: $checked"
     }
-    let top = law_word_max(bits)
-    let guard = if span.lo == 0 { "v <= ${span.hi}" } else if span.hi >= top { "v >= ${span.lo}" } else { "v >= ${span.lo} && v <= ${span.hi}" }
-    "the checker cannot prove this value is in ${span.lo}..=${span.hi} on this path: guard it first (`if $guard { .. }`, with `v` the value) or $checked"
+    let (range_text, guard): (str, str) = if signed {
+        let .Some(domain) = law_signed_domain(bits) else {
+            return "the checker cannot prove this value meets the refined type's rule: $checked"
+        }
+        let .Some(clamped) = law_meet(span, domain) else {
+            return "the checker cannot prove this value meets the refined type's rule: $checked"
+        }
+        let lo = blood.prove.unbias_i64(clamped.lo)
+        let hi = blood.prove.unbias_i64(clamped.hi)
+        let min = blood.prove.signed_min(bits)
+        let max = blood.prove.signed_max(bits)
+        let g = if lo == min {
+            "v <= $hi"
+        } else if hi == max {
+            "v >= $lo"
+        } else {
+            "v >= $lo && v <= $hi"
+        }
+        ("$lo..=$hi", g)
+    } else {
+        let top = law_word_max(bits)
+        let g = if span.lo == 0 {
+            "v <= ${span.hi}"
+        } else if span.hi >= top {
+            "v >= ${span.lo}"
+        } else {
+            "v >= ${span.lo} && v <= ${span.hi}"
+        }
+        ("${span.lo}..=${span.hi}", g)
+    }
+    let head = "the checker cannot prove this value is in $range_text on this path"
+    match subject {
+        .WrittenLocal => {
+            let why = "this local is assigned or written in this body"
+            let rebind = "bind it to a fresh `let` with a new name"
+            "$head: $why, so guards do not narrow it; $rebind and guard that binding, or $checked"
+        }
+        .Other => "$head: guard it first (`if $guard { .. }`, with `v` the value) or $checked"
+    }
 }
 
 /// The written name of refined type `t` as a fix spells its constructor: its row's name, or `T`.
@@ -279,9 +372,9 @@ priv fn refine_read_fallback(
         }
         .None if depth == 0 => match refine_constant(env, mut s, value, want, origin)? {
             .Some(checked) => checked
-            .None => { refine_pending(env, mut s, actual, want, at)?; value }
+            .None => { refine_pending_for(env, mut s, actual, want, at, .Some(value))?; value }
         }
-        .None => { refine_pending(env, mut s, actual, want, at)?; value }
+        .None => { refine_pending_for(env, mut s, actual, want, at, .Some(value))?; value }
     }
 }
 
@@ -353,10 +446,10 @@ pub fn refine_constant(env: Env, mut s: State, value: u32, expected: blood.TyId,
     Option.Some(refine_dispatch(env, mut s, callee, move path, want, value, origin, RefineMode.Trap)?)
 }
 
-/// Eligibility of proving closed `actual` into closed refined `expected` via unsigned spans.
+/// Eligibility of proving closed `actual` into closed refined `expected` via integer spans.
 @derive(Copy)
 priv enum RefineLaw {
-    Eligible { span: IntSpan },
+    Eligible { span: IntSpan, domain: compiler.ScalarClass },
     AlreadyBelow,
     Ineligible,
 }
@@ -372,7 +465,7 @@ priv fn refine_base_sig_in(
 ) -> blood.TyId fails { blood.Unsupported } {
     let blood.SigNode.Refined { base } = sig.node else { fail missing(at, blood.Construct.Malformed) }
     if args.len() != sig.generics.len() { fail missing(at, blood.Construct.Malformed) }
-    import_inst_in(env, mut types, mut ix, sig.types, slot, base, args_subst(args), at)?
+    import_inst_in(env.sigs, mut types, mut ix, sig.types, slot, base, args_subst(args), at)?
 }
 
 priv fn refine_base_in(
@@ -392,7 +485,7 @@ priv fn refine_base_in(
     .Some(refine_base_sig_in(env, sig, sp, ap, mut types, mut ix, at)?)
 }
 
-/// The unsigned range `actual` must satisfy to enter refined `expected`, walking stacked layers
+/// The integer range `actual` must satisfy to enter refined `expected`, walking stacked layers
 /// and intersecting every required layer's complete range law. Layers at and below `actual` already
 /// hold on `actual`, so their non-range predicates need not be re-proved; any complete range law
 /// they carry still clamps the returned span.
@@ -439,12 +532,17 @@ priv fn refine_range_law_in(
         cur = next
     } else { fail missing(at, .Malformed) }
     if hops == 0 { return .Ineligible }
-    let .Int { signed: false, bits } = types.nodes[blood.Ordinal.index(root)] else {
-        return .Ineligible
-    }
+    let (domain, whole): (compiler.ScalarClass, IntSpan) =
+        match types.nodes[blood.Ordinal.index(root)] {
+            .Int { signed: false, bits } => (.Unsigned, IntSpan { lo: 0, hi: law_word_max(bits) })
+            .Int { signed: true, bits } => {
+                (.Signed, law_signed_domain(bits) ?? return .Ineligible)
+            }
+            _ => return .Ineligible
+        }
     if equal_start { return .AlreadyBelow }
     let .Some(raw) = acc else { return .Ineligible }
-    let law = law_meet(raw, IntSpan { lo: 0, hi: law_word_max(bits) }) ?? return .Ineligible
+    let law = law_meet(raw, whole) ?? return .Ineligible
     if !reached_actual {
         let have_cur = actual_inner
         let have = for _ in 0..(SIG_WF_NOMINAL_HOPS + 1) {
@@ -456,20 +554,20 @@ priv fn refine_range_law_in(
         } else { fail missing(at, .Malformed) }
         if !ty_same(env, types, have, root, .Exact, at)? { return .Ineligible }
     }
-    .Eligible { span: law }
+    .Eligible { span: law, domain }
 }
 
-/// The target range law when `actual` requires a CFG span proof to enter closed refined
-/// `expected`, or `None` when ineligible or already at or below `expected`.
+/// The target range law and scalar domain when `actual` requires a CFG span proof to enter closed
+/// refined `expected`, or `None` when ineligible or already at or below `expected`.
 priv fn refine_range_law(
     env: Env,
     mut s: State,
     actual: blood.TyId,
     expected: blood.TyId,
     at: blood.Site,
-) -> Option<IntSpan> fails { blood.Unsupported } {
+) -> Option<(IntSpan, compiler.ScalarClass)> fails { blood.Unsupported } {
     match refine_range_law_in(env, mut s.b.g.types, mut s.ty_index, actual, expected, at)? {
-        .Eligible { span } => .Some(span)
+        .Eligible { span, domain } => .Some((span, domain))
         .AlreadyBelow | .Ineligible => .None
     }
 }
@@ -510,8 +608,8 @@ priv fn refine_dead_target(
             refine_viewed_target(env, mut s, base, depth, at)?
         })
     }
-    if refine_range_law(env, mut s, actual, expected, at)? is .Some(law) {
-        if refine_domain(env, mut s, inner, .Unsigned, at)? is .Span { lo, hi }
+    if refine_range_law(env, mut s, actual, expected, at)? is .Some((law, domain)) {
+        if refine_domain(env, mut s, inner, domain, at)? is .Span { lo, hi }
             && lo >= law.lo
             && hi <= law.hi
         {
@@ -615,15 +713,15 @@ priv fn refine_lit_prove(
 @derive(Copy)
 priv enum RangeProof { Value { value: u32 }, ProjectViewed { depth: u64 } }
 
-/// Prove `value` fits `expected`'s unsigned range law without emitting a `view` projection yet, so
+/// Prove `value` fits `expected`'s integer range law without emitting a `view` projection yet, so
 /// callers draining sibling branches can keep one `s.refine_cache` snapshot across all proofs.
 priv fn range_prove_plan(env: Env, mut s: State, value: u32, expected: blood.TyId, origin: std.meta.Expr) -> Option<RangeProof> fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     let actual = known_ty(mut s, value, at)?
-    let law = match refine_range_law_in(
+    let (law, domain) = match refine_range_law_in(
         env, mut s.b.g.types, mut s.ty_index, actual, expected, at,
     )? {
-        .Eligible { span } => span
+        .Eligible { span, domain } => (span, domain)
         .AlreadyBelow => {
             let .Some((_, depth)) = ty_peel_views(s.b.g.types, actual, at)? else { return .None }
             return if depth == 0 { .Some(.Value { value: refine_retag(mut s, value, expected, origin) }) } else { .None }
@@ -632,7 +730,7 @@ priv fn range_prove_plan(env: Env, mut s: State, value: u32, expected: blood.TyI
     }
     let .Some((_, depth)) = ty_peel_views(s.b.g.types, actual, at)? else { return .None }
     if depth == 0 && refine_lit_prove(
-        env, mut s, value, actual, expected, law, .Unsigned, origin,
+        env, mut s, value, actual, expected, law, domain, origin,
     )? is .Some(proved) {
         return .Some(.Value { value: proved })
     }
@@ -656,9 +754,9 @@ pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, ori
     }
 }
 
-/// Prove a direct signed or float scalar literal field default without enabling signed or float
-/// CFG proofs at ordinary reads. Aggregate defaults are checked element by element when
-/// materialized; this helper does not recursively validate them at the declaration.
+/// Prove a direct float scalar literal field default (without enabling float CFG proofs at
+/// ordinary reads) and direct signed literal defaults, including empty-domain signed laws that
+/// `refine_range_law_in` leaves ineligible. Aggregate float defaults are checked when materialized.
 priv fn field_default_prove(
     env: Env,
     mut s: State,
@@ -738,6 +836,57 @@ pub struct RefineCrossing { plain: blood.TyId, value: u32 }
 
 pub enum RefineMode { Trap, Check { option: blood.SlotPath } }
 
+@derive(Copy)
+priv enum RefineBase {
+    Generic
+    Scalar { plain: blood.TyId }
+    Str { plain: blood.TyId }
+    StackedScalar { plain: blood.TyId }
+    StackedOther
+    Aggregate
+}
+
+priv fn refine_base_kind(
+    env: Env, mut s: State, target: Target, base: blood.TyId, at: blood.Site,
+) -> RefineBase fails { blood.Unsupported } {
+    if target.sig.generics.len() != 0 { return .Generic }
+    let plain = import_ty(env, mut s, target.sig.types, target.path, base, at)?
+    refine_plain_base_kind(env, mut s, plain, at)?
+}
+
+priv fn refine_plain_base_kind(
+    env: Env, mut s: State, plain: blood.TyId, at: blood.Site,
+) -> RefineBase fails { blood.Unsupported } {
+    let root = refine_unwrap(env, mut s, plain, at)?
+    let node = s.b.g.types.nodes[blood.Ordinal.index(root)]
+    let scalar = node is .Int | .Float | .Bool | .Unit
+    if blood.Ordinal.index(root) != blood.Ordinal.index(plain) {
+        return if scalar { .StackedScalar { plain } } else { .StackedOther }
+    }
+    if scalar { return .Scalar { plain } }
+    if node is blood.TyNode.Str { return .Str { plain } }
+    .Aggregate
+}
+
+priv fn refine_reject_base(at: blood.Site, head: str, tail: str) -> blood.Rejected {
+    reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "$head: $tail" }])
+}
+
+priv fn refine_unknown_member(
+    env: Env, mut s: State, target: Target, base: blood.TyId, member: str, at: blood.Site,
+) -> blood.Rejected fails { blood.Unsupported } {
+    let head = "no member `$member` on a refined type"
+    let text = match refine_base_kind(env, mut s, target, base, at)? {
+        .Scalar => {
+            let hint = "the derived member is `check` (`T.check(x)` answers Option<T>)"
+            "$head: $hint, or trap with `T(x)`"
+        }
+        .Str | .StackedScalar => "$head: use the trap form `T(x)`"
+        .Generic | .StackedOther | .Aggregate => head
+    }
+    reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text }])
+}
+
 pub fn refine_crossing(env: Env, mut s: State, r: Request, target: Target, base: blood.TyId, written: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, mode: RefineMode) -> RefineCrossing fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     if target.sig.generics.len() != 0 { fail missing(at, blood.Construct.Refinement) }
@@ -745,20 +894,40 @@ pub fn refine_crossing(env: Env, mut s: State, r: Request, target: Target, base:
     if args.len() != 1 { fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: 1 }, blood.DiagArg.Num { n: args.len() }, blood.DiagArg.Word { text: "this call takes one value: pass exactly one" }]) }
     let arg = args[0]
     if !(arg.convention is std.meta.Convention.Read) { fail reject(site(arg.value), blood.Code.ConventionMismatch, [blood.DiagArg.Num { n: 0 }, blood.DiagArg.Word { text: "the refined boundary reads its value: drop the `move` or `mut`" }]) }
-    let plain = import_ty(env, mut s, target.sig.types, target.path, base, at)?
     // A stacked base (`type Small = NonZeroU8 where ..`) takes a value already of that base, so
     // the trap form checks only this type's own rule; the base's rules held when it was made.
-    let root = refine_unwrap(env, mut s, plain, at)?
-    let stacked = blood.Ordinal.index(root) != blood.Ordinal.index(plain)
-    if stacked && !(mode is RefineMode.Trap && s.b.g.types.nodes[blood.Ordinal.index(root)] is blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit) {
-        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: if mode is RefineMode.Trap { "a stacked base over an aggregate or `str` cannot carry a law yet: aggregate checks are not built" } else { "a stacked base has no derived check yet: use the trap form `T(x)`" } }])
+    let trap = mode is RefineMode.Trap
+    let tail = if trap {
+        "aggregate checks are not built"
+    } else {
+        "no checked constructor is built"
     }
-    if !stacked { match s.b.g.types.nodes[blood.Ordinal.index(plain)] {
-        blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit => ()
-        blood.TyNode.Str if mode is RefineMode.Trap => ()
-        blood.TyNode.Str => fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "a `str` check would move borrowed bytes into `Some`: use the trap form `T(s)` until refined str is supported" }])
-        _ => fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: if mode is RefineMode.Trap { "an aggregate base cannot carry a law yet: aggregate checks are not built" } else { "an aggregate base has no derived check yet: use the trap form `T(x)`" } }])
-    } }
+    let plain = match refine_base_kind(env, mut s, target, base, at)? {
+        .Generic => fail missing(at, blood.Construct.Refinement)
+        .Scalar { plain } => plain
+        .Str { plain } | .StackedScalar { plain } if trap => plain
+        .Str => fail refine_reject_base(
+            at, "a `str` check would move borrowed bytes into `Some`",
+            "use the trap form `T(s)` until refined str is supported",
+        )
+        .StackedScalar => {
+            let need = "pass a value of the inner refined base (not an unproved root value)"
+            let form = "to the trap form `T(x)`, which traps instead of returning an `Option`"
+            fail refine_reject_base(at, "a stacked base has no derived check yet", "$need $form")
+        }
+        .StackedOther => fail refine_reject_base(
+            at,
+            if trap { "a stacked base over an aggregate or `str` cannot carry a law yet" }
+            else { "a stacked base over an aggregate or `str` has no derived check yet" },
+            tail,
+        )
+        .Aggregate => fail refine_reject_base(
+            at,
+            if trap { "an aggregate base cannot carry a law yet" }
+            else { "an aggregate base has no derived check yet" },
+            tail,
+        )
+    }
     let value = call_arg_expr(env, mut s, child(r, arg.value, Option.Some(plain)), 0)?
     value = refine_read(env, mut s, value, plain, blood.Binder.View, arg.value)?
     expect_node(env, mut s, value, plain, site(arg.value), blood.Code.TypeMismatch)?

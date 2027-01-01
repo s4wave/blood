@@ -35,11 +35,13 @@ pub struct Session.Config {
     pub instructions: Option<str> = .None
     pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
     pub max_in_flight: u64 = DEFAULT_MAX_IN_FLIGHT
-    /// Soft cap on queued outbound messages before `log`, `log_call`, and `notify_progress` drop
-    /// and return `false`. Replies are never dropped; `list_changed` coalesces per `ListKind`.
+    /// Soft cap on queued outbound messages before `log`, `log_call`, `notify_progress`, and
+    /// `notify_resource_updated` drop and return `false`. Replies are never dropped; `list_changed`
+    /// coalesces per `ListKind`.
     pub max_outbound_messages: u64 = 256
-    /// Soft cap on queued outbound payload bytes before `log`, `log_call`, and `notify_progress`
-    /// drop and return `false`. Replies are never dropped; `list_changed` coalesces per `ListKind`.
+    /// Soft cap on queued outbound payload bytes before `log`, `log_call`, `notify_progress`, and
+    /// `notify_resource_updated` drop and return `false`. Replies are never dropped; `list_changed`
+    /// coalesces per `ListKind`.
     pub max_outbound_bytes: u64 = 16_777_216
     /// Maximum UTF-8 byte length of an inbound string JSON-RPC request `id`.
     pub max_id_bytes: u64 = 1_024
@@ -50,6 +52,15 @@ pub struct Session.Config {
     pub tool_changes: ChangePolicy = .Fixed
     pub resource_changes: ChangePolicy = .Fixed
     pub prompt_changes: ChangePolicy = .Fixed
+    /// Whether `2026-07-28` `server/discover` advertises `listChanged: true` for domains set to
+    /// `ChangePolicy.Notify`. Enable only when handling forwarded `subscriptions/listen` requests.
+    pub modern_subscriptions: bool = false
+    /// Whether `initialize` (`2025-06-18`, `2025-11-25`) and `server/discover` (`2026-07-28`)
+    /// advertise `capabilities.resources.subscribe: true` when the `resources` capability is
+    /// present. Enable only when handling forwarded `resources/subscribe` and
+    /// `resources/unsubscribe` requests (handshake era) and `resourceSubscriptions` on forwarded
+    /// `subscriptions/listen` requests (modern era).
+    pub resource_subscriptions: bool = false
     pub logging: LoggingPolicy = .Disabled
     pub cache: CachePolicy = CachePolicy {}
     /// How `Session` handles request methods it has no built-in handler for (such as
@@ -74,6 +85,8 @@ pub struct Tool.Call {
     /// Validated, compact JSON object string (`"{}"` when `arguments` was omitted).
     pub arguments_raw: str
     pub meta: RequestMetadata
+    /// Optional `2026-07-28` multi-round-trip `inputResponses` / `requestState` from `params`.
+    pub input: Option<InputContinuation> = .None
 }
 
 /// Decodes `call.arguments_raw` into `T`, preserving `std.json.Bad` for diagnostics.
@@ -86,6 +99,8 @@ pub struct Resource.Read {
     pub id: CallId
     pub uri: str
     pub meta: RequestMetadata
+    /// Optional `2026-07-28` multi-round-trip `inputResponses` / `requestState` from `params`.
+    pub input: Option<InputContinuation> = .None
 }
 
 /// Inbound dynamic `resources/list` or `prompts/list` request yielded by `Session.feed`.
@@ -106,6 +121,8 @@ pub struct Prompt.Get {
     pub name: str
     pub arguments: Vec<(str, str)>
     pub meta: RequestMetadata
+    /// Optional `2026-07-28` multi-round-trip `inputResponses` / `requestState` from `params`.
+    pub input: Option<InputContinuation> = .None
 }
 
 /// Inbound request with no built-in `Session` handler, yielded when
@@ -396,6 +413,34 @@ pub fn Session.notify_list_changed(mut s: Session, kind: ListKind) -> bool {
     s.queued_list_changed = s.queued_list_changed | bit
     push_notification_no_params(mut s, method)
     true
+}
+
+/// Queues `notifications/resources/updated` with `params: {"uri": uri}` on a handshake-era
+/// (`2025-06-18`, `2025-11-25`) session.
+///
+/// Fails with `Error.Kind.InvalidConfig` when `uri` is empty, exceeds 8,192 UTF-8 bytes, or
+/// contains ASCII control bytes. Returns `false` without queueing unless `s` is in `Phase.Ready`,
+/// the `resources` capability was negotiated at `initialize`, and `resource_subscriptions` is
+/// `true`, or when the outbound queue drops the notification. Modern (`2026-07-28`) callers use
+/// `Session.notify_subscription_resource_updated` instead.
+pub fn Session.notify_resource_updated(mut s: Session, uri: str) -> bool fails { Error } {
+    validate_subscription_uri(uri, .InvalidConfig)?
+    if !(s.phase is .Ready) || !s.capabilities.resources || !s.config.resource_subscriptions {
+        return false
+    }
+    let params = std.bytes.Bytes.with_capacity(uri.len() + 12)
+    params.push_str("{\"uri\":")
+    std.json.push_str(mut params, uri)
+    params.push_byte('}')
+    let out = std.bytes.Bytes.new()
+    let .Ok(_) = try jsonrpc.encode_notification_raw_into(
+        NOTIFICATION_RESOURCES_UPDATED,
+        .Some(params.into_str_lossy()),
+        mut out,
+    ) else {
+        return false
+    }
+    try_push_notification(mut s, Outbound { kind: .Notification, bytes: move out })
 }
 
 /// Atomically replaces the active `Catalog` without altering capabilities negotiated at
@@ -1175,19 +1220,22 @@ priv fn encode_capabilities_into(
     let need_comma = false
     if caps.tools {
         out.push_str("\"tools\":")
-        push_list_changed_cap(mut out, config.tool_changes, era)
+        let lc = advertise_list_changed(config.tool_changes, era, config.modern_subscriptions)
+        push_list_changed_cap(mut out, lc, false)
         need_comma = true
     }
     if caps.resources {
         if need_comma { out.push_byte(',') }
         out.push_str("\"resources\":")
-        push_list_changed_cap(mut out, config.resource_changes, era)
+        let lc = advertise_list_changed(config.resource_changes, era, config.modern_subscriptions)
+        push_list_changed_cap(mut out, lc, config.resource_subscriptions)
         need_comma = true
     }
     if caps.prompts {
         if need_comma { out.push_byte(',') }
         out.push_str("\"prompts\":")
-        push_list_changed_cap(mut out, config.prompt_changes, era)
+        let lc = advertise_list_changed(config.prompt_changes, era, config.modern_subscriptions)
+        push_list_changed_cap(mut out, lc, false)
         need_comma = true
     }
     if caps.logging {
@@ -1216,10 +1264,20 @@ priv fn encode_initialize_result_into(s: Session, version: Version, mut out: std
     out.push_byte('}')
 }
 
-priv fn push_list_changed_cap(mut out: std.bytes.Bytes, policy: ChangePolicy, era: Version.Era) {
-    match (era, policy) {
-        (.Handshake, .Notify) => out.push_str("{\"listChanged\":true}"),
-        _ => out.push_str("{}"),
+priv fn advertise_list_changed(
+    policy: ChangePolicy,
+    era: Version.Era,
+    modern_subscriptions: bool,
+) -> bool {
+    policy is .Notify && (era is .Handshake || modern_subscriptions)
+}
+
+priv fn push_list_changed_cap(mut out: std.bytes.Bytes, list_changed: bool, subscribe: bool) {
+    match (subscribe, list_changed) {
+        (true, true) => out.push_str("{\"subscribe\":true,\"listChanged\":true}"),
+        (true, false) => out.push_str("{\"subscribe\":true}"),
+        (false, true) => out.push_str("{\"listChanged\":true}"),
+        (false, false) => out.push_str("{}"),
     }
 }
 
@@ -1387,10 +1445,21 @@ priv fn handle_tools_call(
         }
         .None => "{}",
     }
+    let input: Option<InputContinuation> = if version.era() is .Modern {
+        match parse_continuation_from_doc(doc.root(), InputLimits {}) {
+            .Ok(cont) => cont,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        }
+    } else {
+        .None
+    }
     let .Some(call_id) = register_pending(mut s, move id, .CallTool, version, meta) else {
         return .None
     }
-    .Some(.CallTool(Tool.Call { id: call_id, name, arguments_raw, meta }))
+    .Some(.CallTool(Tool.Call { id: call_id, name, arguments_raw, meta, input }))
 }
 
 priv fn handle_resources_read(
@@ -1409,10 +1478,22 @@ priv fn handle_resources_read(
         push_immediate_error(mut s, id, err)
         return .None
     }
+    let input: Option<InputContinuation> = if version.era() is .Modern {
+        let .Some(doc) = params_doc else { return .None }
+        match parse_continuation_from_doc(doc.root(), InputLimits {}) {
+            .Ok(cont) => cont,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        }
+    } else {
+        .None
+    }
     let .Some(call_id) = register_pending(mut s, move id, .ReadResource, version, meta) else {
         return .None
     }
-    .Some(.ReadResource(Resource.Read { id: call_id, uri, meta }))
+    .Some(.ReadResource(Resource.Read { id: call_id, uri, meta, input }))
 }
 
 priv fn handle_prompts_get(
@@ -1456,10 +1537,21 @@ priv fn handle_prompts_get(
             }
         }
     }
+    let input: Option<InputContinuation> = if version.era() is .Modern {
+        match parse_continuation_from_doc(doc.root(), InputLimits {}) {
+            .Ok(cont) => cont,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        }
+    } else {
+        .None
+    }
     let .Some(call_id) = register_pending(mut s, move id, .GetPrompt, version, meta) else {
         return .None
     }
-    .Some(.GetPrompt(Prompt.Get { id: call_id, name, arguments, meta }))
+    .Some(.GetPrompt(Prompt.Get { id: call_id, name, arguments, meta, input }))
 }
 
 priv fn handle_set_log_level(

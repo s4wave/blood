@@ -64,15 +64,15 @@ priv struct BackingPackMeta {
 
 @derive(Copy)
 priv struct BackingEntry {
-    id: blood_core.ContentDigest
-    at: u64
-    len: u64
+    priv id: blood_core.ContentDigest
+    priv at: u64
+    priv len: u64
 }
 
 @derive(Copy)
 priv struct BackingSpan {
-    start: u64
-    end: u64
+    priv start: u64
+    priv end: u64
 }
 
 /// Return the exclusive end of a backing pack's frame region when `backing_len`
@@ -287,15 +287,13 @@ priv fn backing_index_from_std(g: StdIndex, raw: [u8]) -> Option<Vec<u8>> {
         let at = slot * STD_SLOT_BYTES
         let cell = std.bytes.load_u64_le(slots, at + STD_SLOT_CELL_OFFSET)
         if cell == 0u64 { continue }
-        let .Some((part_i, start)) = std_slot_unpack(cell) else { return .None }
-        if part_i >= parts.len { return .None }
-        let part_at = parts[part_i].at
-        if part_at > meta.end || start > meta.end - part_at { return .None }
-        let frame_at = part_at + start
-        if frame_at < BACKING_PACK_HEADER || meta.end - frame_at < BACKING_FRAME_PREFIX { return .None }
+        let .Some((frame_at, part_end)) = std_slot_frame_span(parts, raw.len, cell) else {
+            return .None
+        }
+        if part_end > meta.end { return .None }
         let n = std.bytes.load_u64_le(raw, frame_at)
         let payload_at = frame_at + BACKING_FRAME_PREFIX
-        if !pack_payload_in_bounds(meta.end, payload_at, n) { return .None }
+        if !pack_payload_in_bounds(part_end, payload_at, n) { return .None }
         let id = blood_core.ContentDigest.load_le(slots, at) ?? return .None
         entries.push(BackingEntry { id, at: payload_at, len: n })
     }
@@ -677,6 +675,33 @@ priv fn std_backing_index_matches(
         && same_stat_stamp(g.stamp, st)
 }
 
+/// Open `$root/backing.pack` for `rec` via [[open_sealed_backing_pack]] and validate
+/// `$root/genesis.k2` unless `cached` already satisfies [[std_backing_index_matches]].
+/// Returns `.None` as the third element when `cached` matched, or `.Some(loaded)` when
+/// freshly read; closes the opened descriptor if reading `genesis.k2` fails.
+priv fn open_sealed_backing_indexed(
+    rec: BackingSeal,
+    std_backing_dir: Option<str>,
+    cached: Option<view StdIndex>,
+    mismatch: SealMismatch = .HeaderOnly,
+) -> (std.os.Fd, std.sys.Stat, Option<StdIndex>)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(root) = std_backing_dir else { fail DiskFault.Unavailable }
+    if root == "" { fail DiskFault.Unavailable }
+    let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()), mismatch)?
+    let pack_path = backing_pack_path(root)
+    let reuse = match cached {
+        .Some(g) => std_backing_index_matches(g, rec, pack_path, st)
+        .None => false
+    }
+    if reuse { return (move fd, st, .None) }
+    let g = {
+        errdefer std.sys.close_quiet(move fd)
+        read_sealed_genesis_index(root, rec, st, meta)?
+    }
+    (move fd, st, .Some(move g))
+}
+
 /// Check whether `$dir`'s backing pin is usable with `std_backing_dir` without reading pack
 /// frames. Absent and private `$dir/backing` pins are `.Ready`; a valid `$dir/backing.seal`
 /// is `.Ready` when `backing.pack` matches its header/footer and a regular `genesis.k2` sits
@@ -760,7 +785,7 @@ pub fn backing_presence(
         std.sys.IoError { kind: .NotFound, .. } => return .Cold
         _ => ?
     }
-    if anchor.fence.generation.value == 0u64 { return .Cold }
+    if anchor.log_gen == 0u64 { return .Cold }
     if has_backing_entry(dir)? { .Backed } else { .Unbacked }
 }
 
@@ -771,7 +796,7 @@ pub fn backing_presence(
 pub fn Session.backing_status(
     s: Session,
 ) -> BackingStatus needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    if s.anchor.fence.generation.value == 0 || s.dir == "" { return .Ready }
+    if s.anchor.log_gen == 0 || s.dir == "" { return .Ready }
     let status: Option<BackingStatus> = try {
         .Some(probe_backing_dir(s.dir, s.std_backing_dir)?)
     } catch {
@@ -800,12 +825,10 @@ needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
         .Absent => .None
         .Local(fd, before) => .Some(read_backing_pack_fd(move fd, .Some(before))?)
         .Sealed(rec) => {
-            let .Some(root) = std_backing_dir else { fail DiskFault.Unavailable }
-            if root == "" { fail DiskFault.Unavailable }
-            let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()), .VerifyPack)?
-            let g = {
-                errdefer std.sys.close_quiet(move fd)
-                read_sealed_genesis_index(root, rec, st, meta)?
+            let (fd, st, loaded) = open_sealed_backing_indexed(rec, std_backing_dir, .None, .VerifyPack)?
+            let .Some(g) = move loaded else {
+                std.sys.close_quiet(move fd)
+                fail DiskFault.Corrupt
             }
             let (bytes, index) = read_backing_pack_fd(move fd, .Some(st), .Some(g))?
             let verified = pack_meta(bytes.view_of()) ?? fail DiskFault.Corrupt
@@ -886,7 +909,7 @@ priv fn probe_backing_indexed_into(dir: str, mut local: Option<BackingIndex>, mu
 priv fn Session.fallback_backing_full(mut s: Session, mut bfd: Option<std.os.Fd>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     s.backing_index = .None
     s.backing_index_disabled = true
-    if s.anchor.fence.generation.value == 0 || s.store.pages.mounted() {
+    if s.anchor.log_gen == 0 || s.store.pages.mounted() {
         let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
         close_backing_fd(move pinned)
         return
@@ -934,27 +957,15 @@ priv fn load_sealed_backing_page(
     h: blood_core.ContentDigest,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     s.backing_index = .None
-    let .Some(root) = s.std_backing_dir else {
-        s.std_backing_index = .None
-        fail DiskFault.Unavailable
+    let cached = std.mem.replace<Option<StdIndex>>(mut s.std_backing_index, .None)
+    let (fd, _, loaded) = if cached is .Some(g) {
+        open_sealed_backing_indexed(rec, s.std_backing_dir, .Some(g))?
+    } else {
+        open_sealed_backing_indexed(rec, s.std_backing_dir, .None)?
     }
-    if root == "" {
-        s.std_backing_index = .None
-        fail DiskFault.Unavailable
-    }
-    let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()))?
-    let pack_path = backing_pack_path(root)
-    let keep = match s.std_backing_index {
-        .Some(g) => std_backing_index_matches(g, rec, pack_path, st)
-        .None => false
-    }
-    if !keep {
-        s.std_backing_index = .None
-        let loaded = {
-            errdefer std.sys.close_quiet(move fd)
-            read_sealed_genesis_index(root, rec, st, meta)?
-        }
-        s.std_backing_index = .Some(move loaded)
+    s.std_backing_index = match move loaded {
+        .Some(g) => .Some(move g)
+        .None => move cached
     }
     let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, .Some(move fd))
     close_backing_fd(move prev)
@@ -980,7 +991,7 @@ priv fn load_sealed_backing_page(
 pub fn Session.load_backing_page(
     mut s: Session, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    if s.anchor.fence.generation.value == 0 {
+    if s.anchor.log_gen == 0 {
         if has_lazy_std_prefix(s.store.pages) {
             let _ = load_std_prefix_page(mut s.store.pages, mut bfd, h)?
         }

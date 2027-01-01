@@ -15,10 +15,10 @@ test "a package manifest decodes caps, a dep edge and a native link" {
     match p.ffi {
         Option.Some(f) => {
             assert f.symbols.len() == 1 && f.symbols[0] == "example_*"
-            assert f.macos.c_sources.len() == 1 && f.macos.c_sources[0] == "platform/mac/sys_mac.m"
-            assert f.macos.c_flags.len() == 1 && f.macos.c_flags[0] == "-fobjc-arc"
-            assert f.macos.frameworks.len() == 2 && f.macos.frameworks[1] == "Carbon"
-            assert f.common.frameworks.len() == 0 && f.linux.libs.len() == 0
+            assert f.links.len() == 1 && f.links[0].target == .Os(.MacOs)
+            assert f.links[0].c_sources == ["platform/mac/sys_mac.m"]
+            assert f.links[0].c_flags == ["-fobjc-arc"]
+            assert f.links[0].frameworks.len() == 2 && f.links[0].frameworks[1] == "Carbon"
         }
         Option.None => assert false
     }
@@ -42,9 +42,12 @@ test "a native link refuses compiler plugins, response files and paths that leav
     }
     let ui = pkg_decode("Package { name: \"ui\", ffi: .Some { value: Ffi {\n  macos: Link { c_sources: [\"mac/shell_mac.m\"], include_dirs: [\"mac\"], c_flags: [\"-fobjc-arc\"], frameworks: [\"AppKit\", \"UniformTypeIdentifiers\"] }\n  linux: Link { c_sources: [\"linux/third_party/xdg-shell-protocol.c\"], include_dirs: [\"linux\", \"mac\"], c_flags: [\"-I/usr/include/freetype2\", \"-I/usr/local/include\", \"-O2\", \"-DNDEBUG\", \"-std=c11\", \"-Wno-unused\"], libs: [\"wgpu_native\", \"wayland-client\", \"m\"], ld_flags: [\"-L/usr/local/lib\", \"-Wl,-rpath,/usr/local/lib\"] } } }\n}\n")?
     let Option.Some(f) = ui.ffi else { assert false; return }
-    assert f.linux.c_flags.len() == 6 && f.linux.ld_flags.len() == 2 && f.macos.c_flags[0] == "-fobjc-arc"
+    assert f.links.len() == 2 && f.links[0].target == .Os(.MacOs)
+    assert f.links[1].target == .Os(.Linux)
+    assert f.links[1].c_flags.len() == 6 && f.links[1].ld_flags.len() == 2
+    assert f.links[0].c_flags[0] == "-fobjc-arc"
     let mac = pkg_decode("Package { name: \"m\", ffi: .Some { value: Ffi { macos: Link { ld_flags: [\"-Wl,-rpath,@loader_path/../lib\", \"-Wl,-rpath,@rpath\"] } } } }\n")?
-    assert mac.ffi is Option.Some(m) && m.macos.ld_flags.len() == 2
+    assert mac.ffi is Option.Some(m) && m.links.len() == 1 && m.links[0].ld_flags.len() == 2
 }
 
 test "manifest rpath restricts @ keywords to macos and refuses relative or empty entries" {
@@ -71,7 +74,7 @@ test "manifest rpath restricts @ keywords to macos and refuses relative or empty
     for flag in at_flags {
         let src = "Package { name: \"x\", ffi: Ffi { macos: Link { ld_flags: [\"${flag}\"] } } }\n"
         let ok = pkg_decode(src)?
-        assert ok.ffi is .Some(f) && f.macos.ld_flags == [flag.clone()]
+        assert ok.ffi is .Some(f) && f.links.len() == 1 && f.links[0].ld_flags == [flag.clone()]
     }
     let bad_rel: Vec<str> = [
         "-Wl,-rpath,",
@@ -101,8 +104,8 @@ test "manifest rpath restricts @ keywords to macos and refuses relative or empty
         "-Wl,-rpath,/usr/lib", "-Wl,-rpath,/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib",
     ]
     for sys in sys_flags {
-        assert pkg_link_ok("common", "ld_flags", sys)
-        assert pkg_link_ok("macos", "ld_flags", sys)
+        assert pkg_link_ok(.All, "ld_flags", sys)
+        assert pkg_link_ok(.Os(.MacOs), "ld_flags", sys)
     }
     for bad_mac in [
         "-Wl,-rpath,@evil.rsp",
@@ -110,7 +113,7 @@ test "manifest rpath restricts @ keywords to macos and refuses relative or empty
         "-Wl,-rpath,@loader_path/a@b",
         "-Wl,-rpath,@rpath/x:/tmp",
     ] {
-        assert !pkg_link_ok("macos", "ld_flags", bad_mac)
+        assert !pkg_link_ok(.Os(.MacOs), "ld_flags", bad_mac)
     }
 }
 
@@ -173,7 +176,7 @@ test "pkg_link_validate_spec checks @ rpath collisions in workspace root and ext
         let ws = "$dir/ws"
         let cache = "$dir/cache"
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let ext_tree = "$cache/$hex"
+        let ext_tree = std.path.join_in(std.path.host_flavor(), cache, hex)
         let ext_dir = ".blood/pkgs/$hex"
         std.os.mkdir_all(ws)?
         std.os.mkdir_all(ext_tree)?
@@ -1056,11 +1059,11 @@ test "c_flags allows only exact self-contained codegen switches and keeps other 
             assert false
             return
         }
-        assert ok_ffi.common.c_flags == [ok.clone()]
+        assert ok_ffi.links.len() == 1 && ok_ffi.links[0].c_flags == [ok.clone()]
         assert c_flag_allowed(ok, false) && c_flag_allowed(ok, true)
-        assert pkg_link_ok("common", "c_flags", ok)
+        assert pkg_link_ok(.All, "c_flags", ok)
         for other in ["ld_flags", "libs", "frameworks", "c_sources", "include_dirs", "lib_dirs"] {
-            assert !pkg_link_ok("common", other, ok)
+            assert !pkg_link_ok(.All, other, ok)
         }
         let ld_refused = try {
             let _ = pkg_decode("Package { name: \"x\", ffi: Ffi { common: Link { ld_flags: [\"${ok}\"] } } }\n")?
@@ -1125,7 +1128,7 @@ test "c_flags allows only exact self-contained codegen switches and keeps other 
     for (bad, escaped) in bads {
         assert !c_flag_allowed(bad, false) && !c_flag_allowed(bad, true)
         assert c_flags_refused([bad.clone()]) is Option.Some(got) && got == bad
-        assert !pkg_link_ok("common", "c_flags", bad)
+        assert !pkg_link_ok(.All, "c_flags", bad)
         let refused = try {
             let _ = pkg_decode("Package { name: \"x\", ffi: Ffi { common: Link { c_flags: [\"${escaped}\"] } } }\n")?
             false
@@ -1138,7 +1141,8 @@ test "c_flags allows only exact self-contained codegen switches and keeps other 
 
     let decoded = pkg_decode("Package { name: \"cf\", ffi: Ffi { symbols: [\"neg\"], common: Link { c_sources: [\"csrc/c.c\"], c_flags: [\"-funsigned-char\"] }, macos: Link { c_flags: [\"-fsigned-char\"] } } }\n")?
     let Option.Some(ffi) = decoded.ffi else { assert false; return }
-    assert ffi.common.c_flags == ["-funsigned-char"] && ffi.macos.c_flags == ["-fsigned-char"]
+    assert ffi.links.len() == 2 && ffi.links[0].c_flags == ["-funsigned-char"]
+    assert ffi.links[1].c_flags == ["-fsigned-char"]
 
     provide { std.os.Libc } {
         let d = mem_files()
@@ -2061,6 +2065,7 @@ test "a root package and workspace members still gate the members' lock" {
 }
 
 /// POSIX `symlink`, to plant a link where a package mount would be made.
+@target(os: "linux", os: "macos")
 pub extern service PkgMountLink {
     fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
 }
@@ -2116,6 +2121,7 @@ test "pkg_external_split, pkg_external_key, and pkg_external_cache_dir validate 
 }
 
 /// POSIX `mkfifo`, to plant the special file a cloned checkout can carry where a module would be.
+@target(os: "linux", os: "macos")
 pub extern service PkgFifo {
     fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
@@ -2160,6 +2166,7 @@ priv fn pkg_sec_refuses(root: str, part: str) -> bool needs { std.os.Libc, std.t
 
 /// A `src/secret.blood` link to a real module outside the checkout never loads: `lstat` says
 /// link, and the walk refuses it instead of following it to another tree's code.
+@target(os: "linux", os: "macos")
 test "a symlinked module is refused instead of loading another tree's code" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let (root, out) = pkg_sec_checkout("b2-pkg-link-file")?
@@ -2174,6 +2181,7 @@ test "a symlinked module is refused instead of loading another tree's code" {
 
 /// A `src/dirlink` to a directory outside is refused, never descended: the walk asks `lstat` for
 /// the entry's own kind, so the other tree's modules are never listed.
+@target(os: "linux", os: "macos")
 test "a symlinked directory is refused instead of descending into another tree" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let (root, out) = pkg_sec_checkout("b2-pkg-link-dir")?
@@ -2342,6 +2350,7 @@ test "manifest hash includes length-framed member directory paths" {
 
 /// A FIFO named as a module is a special file, not a module: the walk refuses it by `lstat` alone,
 /// so a load answers at once instead of blocking on the open forever.
+@target(os: "linux", os: "macos")
 test "a FIFO named as a module is refused at once, never opened" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let (root, out) = pkg_sec_checkout("b2-pkg-fifo")?
@@ -2361,6 +2370,7 @@ priv fn pkg_sec_refuses_at(root: str, part: str) -> bool needs { std.os.Libc, st
 
 /// Workspace { members: ["a/b"] } where a is a link to another tree: a is lstat'ed and refused
 /// before b is reached, so /outside/b never becomes a package.
+@target(os: "linux", os: "macos")
 test "a workspace member under a symlinked directory is refused, never read outside" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "b2-pkg-link-member")?
@@ -2378,6 +2388,7 @@ test "a workspace member under a symlinked directory is refused, never read outs
 
 /// Workspace { members: ["a/*"] } where a is a link: the wildcard's parent is lstat'ed and refused
 /// before it is listed, so no directory under /outside is expanded.
+@target(os: "linux", os: "macos")
 test "a workspace wildcard over a symlinked directory is refused, never expanded outside" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "b2-pkg-link-glob")?
@@ -2395,6 +2406,7 @@ test "a workspace wildcard over a symlinked directory is refused, never expanded
 
 /// Package { src: "link_out" } where app/link_out is a link: the walk lstat's src's own components,
 /// so the other tree's modules are never listed.
+@target(os: "linux", os: "macos")
 test "a package src under a symlinked directory is refused, never walked outside" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "b2-pkg-link-src")?
@@ -2477,15 +2489,17 @@ test "a verified cached dependency loads directly from the package cache without
             _ => ?
         }
         // A symlink inside the cached tree is refused by the walk and by discovery.
-        pkg_test_put(mut d, "$cached/src/value.blood", "namespace dep; fn value() -> u64 { 7 }")?
-        provide { PkgMountLink } { let _ = PkgMountLink.symlink("$cached/src/value.blood", "$cached/src/link.blood")? }
-        assert try { let _ = pkg_walk_in(mut d, cached, "src", ".", .ExternalTree)?; false } catch {
-            WorkspaceFault.Malformed { path, .. } => path.contains("link.blood")
-            _ => ?
-        }
-        assert try { let _ = pkg_discover(mut d, "$root/app")?; false } catch {
-            WorkspaceFault.Malformed { at, .. } => at.contains("symlink or special file in package") && at.contains("link.blood")
-            _ => ?
+        if std.os.target() is .Linux | .MacOs {
+            pkg_test_put(mut d, "$cached/src/value.blood", "namespace dep; fn value() -> u64 { 7 }")?
+            provide { PkgMountLink } { let _ = PkgMountLink.symlink("$cached/src/value.blood", "$cached/src/link.blood")? }
+            assert try { let _ = pkg_walk_in(mut d, cached, "src", ".", .ExternalTree)?; false } catch {
+                WorkspaceFault.Malformed { path, .. } => path.contains("link.blood")
+                _ => ?
+            }
+            assert try { let _ = pkg_discover(mut d, "$root/app")?; false } catch {
+                WorkspaceFault.Malformed { at, .. } => at.contains("symlink or special file in package") && at.contains("link.blood")
+                _ => ?
+            }
         }
     }
 }
@@ -2670,13 +2684,15 @@ test "allow_callbacks parses only beside allow_ffi on an external edge, locks ca
 }
 
 test "an oversized sparse manifest is refused before allocating its contents" {
-    provide { std.os.Libc, std.sys.FsSys } {
+    provide { std.os.Libc } {
         let root = std.os.temp_dir("/tmp", "b2-pkg-size")?
         defer { std.os.remove_all(root) ?? () }
-        let fd = std.os.open("$root/package.blood", std.os.O_WRONLY | std.os.O_CREAT, 384)?
-        let raw = fd.raw
-        defer { std.os.close_quiet(move fd) }
-        let _ = std.sys.FsSys.ftruncate(raw, 16777217)?
+        {
+            let fd = std.os.open("$root/package.blood", std.os.O_WRONLY | std.os.O_CREAT, 384)?
+            let trunc = try std.os.ftruncate(mut fd, 16777217u64)
+            std.os.close_quiet(move fd)
+            trunc?
+        }
         assert try { let _ = pkg_file_bytes("$root/package.blood")?; false } catch {
             WorkspaceFault.Malformed { at, .. } => at.contains("16 MiB")
             _ => ?
@@ -2688,11 +2704,13 @@ test "discovery refuses intermediate links and doubled separators" {
     provide { std.os.Libc } {
         let (root, out) = pkg_sec_checkout("b2-discover-prefix")?
         defer { std.os.remove_all(root) ?? (); std.os.remove_all(out) ?? () }
-        provide { PkgMountLink } { let _ = PkgMountLink.symlink(out, "$root/link")? }
         let d = system_disk()
-        assert try { let _ = pkg_walk_in(mut d, root, "link/d", "link/d", .Checkout)?; false } catch {
-            WorkspaceFault.Malformed { .. } => true
-            _ => ?
+        if std.os.target() is .Linux | .MacOs {
+            provide { PkgMountLink } { let _ = PkgMountLink.symlink(out, "$root/link")? }
+            assert try { let _ = pkg_walk_in(mut d, root, "link/d", "link/d", .Checkout)?; false } catch {
+                WorkspaceFault.Malformed { .. } => true
+                _ => ?
+            }
         }
         assert try { let _ = pkg_walk_in(mut d, root, "src//", "src", .Checkout)?; false } catch {
             WorkspaceFault.Malformed { .. } => true
@@ -3238,9 +3256,9 @@ test "a transitive package's ffi loads only under the root Grant along a chain i
         // Per case: the root's grants, and the refusal `at` holds (`""` a clean load).
         let grants: Vec<str> = [
             "",
-            "Grant { via: [\"http\", \"tlz\"], allow_ffi: true }",
-            "Grant { via: [\"http\", \"mid\", \"tls\"], allow_ffi: true }",
-            "Grant { via: [\"http\", \"tls\"], allow_ffi: true }",
+            "Grant { via: [\"http\", \"tlz\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }",
+            "Grant { via: [\"http\", \"mid\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }",
+            "Grant { via: [\"http\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }",
         ]
         let wants: Vec<str> = ["unless a root Grant approves", "unless a root Grant approves", "is not a dependency chain", ""]
         for i in 0..grants.len() {
@@ -3276,7 +3294,7 @@ test "only the root package.blood approves a grant" {
         let d = system_disk()
         disk_make_dir(mut d, "$root/lib")?
         pkg_test_put(mut d, "$root/workspace.blood", "Workspace { members: [\"lib\"] }\n")?
-        pkg_test_put(mut d, "$root/lib/package.blood", "Package { name: \"lib\", grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut d, "$root/lib/package.blood", "Package { name: \"lib\", grants: [Grant { via: [\"http\", \"tls\"], source: .Git { url: \"https://example.test/tls\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut d, "$root/lib/lib.blood", "namespace lib; fn value() -> u64 { 1 }")?
         assert try { let _ = pkg_discover(mut d, root)?; false } catch {
             WorkspaceFault.Malformed { path, at } => path == "lib/package.blood" && at.contains("only in the root")
@@ -3300,7 +3318,7 @@ test "a root Grant reaches the FFI and native link of the member whose chain it 
         disk_make_dir(mut d, "$ws/src")?
         disk_make_dir(mut d, "$ws/apps")?
         disk_make_dir(mut d, "$ws/apps/app")?
-        pkg_test_put(mut d, "$ws/package.blood", "Package { name: \"ws\", src: \"src\", grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }] }")?
+        pkg_test_put(mut d, "$ws/package.blood", "Package { name: \"ws\", src: \"src\", grants: [Grant { via: [\"http\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }] }")?
         pkg_test_put(mut d, "$ws/src/main.blood", "namespace ws; fn main() -> u64 { 0 }")?
         pkg_test_put(mut d, "$ws/apps/app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"http\", source: .Git { url: \"${http.url}\", rev: \"${http.rev}\", hash: \"${http.hash}\" } }] }")?
         pkg_test_put(mut d, "$ws/apps/app/main.blood", "namespace app; fn main() -> u64 { http.value() }")?
@@ -3329,7 +3347,7 @@ test "a root Grant crosses pure-Blood local members to the FFI and native link i
         let tls = LockedDep { name: "tls", allow_ffi: true, ..pkg_test_cached_dep(mut d, root, "Package { name: \"tls\", src: \"src\", ffi: .Some { value: Ffi { symbols: [], common: Link { libs: [\"tlsnative\"], c_sources: [\"tls.c\"] } } } }", "tls.blood", "namespace tls; fn value() -> u64 { 1 }")? }
         let http = LockedDep { name: "http", ..pkg_test_cached_dep(mut d, root, "Package { name: \"http\", src: \"src\", deps: [Dep { name: \"tls\", source: .Git { url: \"${tls.url}\", rev: \"${tls.rev}\" }, allow_ffi: true }] }", "http.blood", "namespace http; fn value() -> u64 { tls.value() }")? }
         let edge = "Dep { name: \"http\", source: .Git { url: \"${http.url}\", rev: \"${http.rev}\", hash: \"${http.hash}\" } }"
-        let grant = "Grant { via: [\"http\", \"tls\"], allow_ffi: true }"
+        let grant = "Grant { via: [\"http\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }"
         let ws = "$root/ws"
         for dir in [ws.clone(), "$ws/src", "$ws/pkg", "$ws/pkg/client", "$ws/apps", "$ws/apps/app", "$ws/apps/other"] { disk_make_dir(mut d, dir)? }
         pkg_test_put(mut d, "$ws/pkg/client/package.blood", "Package { name: \"client\", deps: [$edge] }")?
@@ -3418,12 +3436,17 @@ test "pkg_ffi_counts deduplicates across OS sections, ungranted external c_sourc
     let empty = FfiSpec {}
     assert pkg_ffi_counts(empty.clone()) == (0u64, 0u64) && pkg_ffi_summary(empty) == "ffi (0 c_sources, 0 libs)"
     let multi = FfiSpec {
-        common: LinkSpec { c_sources: ["shared.c"], libs: ["m"] }
-        macos: LinkSpec { c_sources: ["host.c"], libs: ["m"] }
-        linux: LinkSpec { c_sources: ["host.c"], libs: [] }
+        links: [
+            LinkSpec { c_sources: ["shared.c"], libs: ["m"] }
+            LinkSpec { target: .Os(.MacOs), c_sources: ["host.c"], libs: ["m"] }
+            LinkSpec { target: .Os(.Linux), c_sources: ["host.c"], libs: [] }
+        ]
     }
-    assert pkg_ffi_counts(multi.clone()) == (2u64, 1u64) && pkg_ffi_summary(multi) == "ffi (2 c_sources, 1 lib)"
-    let single = FfiSpec { linux: LinkSpec { c_sources: ["only.c"], libs: ["a", "b"] } }
+    assert pkg_ffi_counts(multi.clone()) == (2u64, 1u64)
+    assert pkg_ffi_summary(multi) == "ffi (2 c_sources, 1 lib)"
+    let single = FfiSpec {
+        links: [LinkSpec { target: .Os(.Linux), c_sources: ["only.c"], libs: ["a", "b"] }]
+    }
     assert pkg_ffi_summary(single) == "ffi (1 c_source, 2 libs)"
 
     provide { std.os.Libc, std.sys.SystemEnv } {
@@ -3760,8 +3783,8 @@ test "local test_deps gate caps, reject escaping path deps, preserve cycle roots
             PkgFound { dir: ".blood/pkgs/aaa", manifest: ext_manifest.clone() },
             PkgFound { dir: ".blood/pkgs/bbb", manifest: mid_ext.clone() },
         ])?
-        let g_mid: Vec<Grant> = [Grant { via: ["mid_ext", "leaf_ext"], allow_ffi: true }]
-        let g_ext: Vec<Grant> = [Grant { via: ["ext", "mid_ext", "leaf_ext"], allow_ffi: true }]
+        let g_mid: Vec<Grant> = [Grant { via: ["mid_ext", "leaf_ext"], source: GrantSource.Git { url: "https://example.test/leaf_ext" }, allow_ffi: true }]
+        let g_ext: Vec<Grant> = [Grant { via: ["ext", "mid_ext", "leaf_ext"], source: GrantSource.Git { url: "https://example.test/leaf_ext" }, allow_ffi: true }]
         pmt_check_local_granted_ffi(app_via_td, ext_manifest, ext_prod_mid, mid_ext, leaf_ext, pin_hex, g_mid, g_ext)
         pmt_check_local_granted_ffi(app_via_dep, ext_manifest, ext_prod_mid, mid_ext, leaf_ext, pin_hex, g_mid, g_ext)
 
@@ -3836,11 +3859,18 @@ priv fn pmt_check_local_granted_ffi(
         PkgFound { dir: ".blood/pkgs/bbb", manifest: mid_ext.clone() },
         PkgFound { dir: ".blood/pkgs/${pin_hex}", manifest: leaf_ext.clone() },
     ]
+    let (leaf_url, leaf_path) = match g_mid[0].source {
+        GrantSource.Git { url, path } => (url.clone(), path.clone())
+        GrantSource.Blood => (blood.drive.PKG_OFFICIAL_REPO_URL, "pkg/leaf_ext")
+    }
+    let leaf_lock = PackageLock {
+        deps: [LockedDep { name: "leaf_ext", url: leaf_url, path: leaf_path, rev: "v1", hash: "blake3:${pin_hex}" }],
+    }
     // External `ext` must neither be entered by the local BFS nor start a grant as a root.
-    assert pkg_local_granted_ffi(ext_found, [0u64], g_mid, true).len() == 0
-    assert pkg_local_granted_ffi(ext_found, [1u64], g_mid, true).len() == 0
+    assert pkg_local_granted_ffi(ext_found, [0u64], g_mid, true, leaf_lock).len() == 0
+    assert pkg_local_granted_ffi(ext_found, [1u64], g_mid, true, leaf_lock).len() == 0
     // `via: ["ext", "mid_ext", "leaf_ext"]` also never traverses `ext.test_deps` at hop 1.
-    assert pkg_local_granted_ffi(ext_found, [0u64], g_ext, true).len() == 0
+    assert pkg_local_granted_ffi(ext_found, [0u64], g_ext, true, leaf_lock).len() == 0
 
     // Positive control: exact same graph/grant/pin with `ext` as a local member reaches `leaf_ext`.
     let loc_found: Vec<PkgFound> = [
@@ -3849,22 +3879,22 @@ priv fn pmt_check_local_granted_ffi(
         PkgFound { dir: ".blood/pkgs/bbb", manifest: mid_ext.clone() },
         PkgFound { dir: ".blood/pkgs/${pin_hex}", manifest: leaf_ext.clone() },
     ]
-    let hit_from_app = pkg_local_granted_ffi(loc_found, [0u64], g_mid, true)
+    let hit_from_app = pkg_local_granted_ffi(loc_found, [0u64], g_mid, true, leaf_lock)
     assert hit_from_app.len() == 1 && loc_found[hit_from_app[0]].manifest.name == "leaf_ext"
-    let hit_from_ext = pkg_local_granted_ffi(loc_found, [1u64], g_mid, true)
+    let hit_from_ext = pkg_local_granted_ffi(loc_found, [1u64], g_mid, true, leaf_lock)
     assert hit_from_ext.len() == 1 && loc_found[hit_from_ext[0]].manifest.name == "leaf_ext"
-    assert pkg_local_granted_ffi(loc_found, [0u64], g_mid, false).len() == 0
+    assert pkg_local_granted_ffi(loc_found, [0u64], g_mid, false, leaf_lock).len() == 0
     // Even when `ext` is local, `pkg_granted_ffi` only inspects `test_deps` at hop 0, so
     // `via: ["ext", "mid_ext", "leaf_ext"]` returns [] for `ext.test_deps` and reaches
     // `leaf_ext` only when `mid_ext` is in `ext.deps`.
-    assert pkg_local_granted_ffi(loc_found, [0u64], g_ext, true).len() == 0
+    assert pkg_local_granted_ffi(loc_found, [0u64], g_ext, true, leaf_lock).len() == 0
     let loc_prod_found: Vec<PkgFound> = [
         PkgFound { dir: "app", manifest: app_m.clone() },
         PkgFound { dir: "ext", manifest: ext_prod_mid.clone() },
         PkgFound { dir: ".blood/pkgs/bbb", manifest: mid_ext.clone() },
         PkgFound { dir: ".blood/pkgs/${pin_hex}", manifest: leaf_ext.clone() },
     ]
-    let hit_via_ext = pkg_local_granted_ffi(loc_prod_found, [0u64], g_ext, true)
+    let hit_via_ext = pkg_local_granted_ffi(loc_prod_found, [0u64], g_ext, true, leaf_lock)
     assert hit_via_ext.len() == 1 && loc_prod_found[hit_via_ext[0]].manifest.name == "leaf_ext"
 }
 
@@ -4000,10 +4030,10 @@ test "validates Git tag and branch selectors, mutual exclusion, and ref names" {
 }
 
 test "decodes and merges workspace grants while refusing duplicates and member grants" {
-    let ws_dec = pkg_workspace_decode("Workspace { members: [\"apps/*\"], grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }] }\n")?
+    let ws_dec = pkg_workspace_decode("Workspace { members: [\"apps/*\"], grants: [Grant { via: [\"http\", \"tls\"], source: .Git { url: \"https://example.test/tls\" }, allow_ffi: true }] }\n")?
     assert ws_dec.grants.len() == 1 && ws_dec.grants[0].via == ["http", "tls"] && ws_dec.grants[0].allow_ffi
     let ws_dup = try {
-        let _ = pkg_workspace_decode("Workspace { members: [\"app\"], grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }, Grant { via: [\"other\", \"tls\"], allow_ffi: true }] }\n")?
+        let _ = pkg_workspace_decode("Workspace { members: [\"app\"], grants: [Grant { via: [\"http\", \"tls\"], source: .Git { url: \"https://example.test/tls\" }, allow_ffi: true }, Grant { via: [\"other\", \"tls\"], source: .Git { url: \"https://example.test/tls\" }, allow_ffi: true }] }\n")?
         false
     } catch {
         ManifestError.DuplicateKey { field, key, .. } => field == "grants" && key == "tls"
@@ -4028,7 +4058,7 @@ test "decodes and merges workspace grants while refusing duplicates and member g
         pkg_test_put(mut d, "$ws/apps/other/main.blood", "namespace other; fn main() -> u64 { 0 }")?
         pkg_test_put(mut d, "$ws/package.lock", render_package_lock(PackageLock { deps: [http.clone(), tls.clone()] }))?
 
-        let grant = "Grant { via: [\"http\", \"tls\"], allow_ffi: true }"
+        let grant = "Grant { via: [\"http\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }"
         // Virtual workspace (no root package.blood): workspace.blood grants approve transitive FFI.
         pkg_test_put(mut d, "$ws/workspace.blood", "Workspace { members: [\"apps/app\", \"apps/other\"], grants: [$grant] }\n")?
         let prog = pkg_discover(mut d, ws)?
@@ -4059,7 +4089,7 @@ test "decodes and merges workspace grants while refusing duplicates and member g
         })
 
         // A bad grant `via` in workspace.blood reports `workspace.blood`, not `package.blood`.
-        let bad_grant = "Grant { via: [\"http\", \"ghost\", \"tls\"], allow_ffi: true }"
+        let bad_grant = "Grant { via: [\"http\", \"ghost\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }"
         pkg_test_put(mut d, "$ws/package.blood", "Package { name: \"ws\", src: \"src\" }")?
         pkg_test_put(mut d, "$ws/workspace.blood", "Workspace { members: [\"apps/app\"], grants: [$bad_grant] }\n")?
         let bad_via = try { let _ = pkg_discover(mut d, ws)?; false } catch {
@@ -4275,7 +4305,7 @@ test "b131: root Grant keeps transitive native allow_ffi for linking without add
         let ws = "$root/ws"
         disk_make_dir(mut d, ws)?
         disk_make_dir(mut d, "$ws/src")?
-        pkg_test_put(mut d, "$ws/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"mid\", source: .Git { url: \"${mid.url}\", rev: \"${mid.rev}\", hash: \"${mid.hash}\" } }], grants: [Grant { via: [\"mid\", \"native\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut d, "$ws/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"mid\", source: .Git { url: \"${mid.url}\", rev: \"${mid.rev}\", hash: \"${mid.hash}\" } }], grants: [Grant { via: [\"mid\", \"native\"], source: .Git { url: \"${native.url}\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut d, "$ws/src/main.blood", "namespace app; pub fn main() -> u64 { mid.value() }\n")?
         pkg_test_put(mut d, "$ws/package.lock", render_package_lock(PackageLock { deps: [mid.clone(), native.clone()] }))?
 
@@ -4317,42 +4347,53 @@ test "b2848: external pure-Blood wrapper gets allow_ffi_deps only for root-appro
         let wt_ref = "source: .Git { url: \"${wrap_td.url}\", rev: \"${wrap_td.rev}\", hash: \"${wrap_td.hash}\" }"
         let wo_ref = "source: .Git { url: \"${wrap_own.url}\", rev: \"${wrap_own.rev}\", hash: \"${wrap_own.hash}\" }"
 
-        // (A) Root Grant ending wrap -> native approves wrap; sibling evil stays empty; own-ffi wrapown
-        // keeps allow_ffi_deps empty; external test_deps wraptd stays empty; app keeps [].
+        // (A) Root Grant ending wrap -> native approves wrap; ungranted sibling evil forwarding
+        // allow_ffi is refused by pkg_check_cached; own-ffi wrapown keeps allow_ffi_deps empty;
+        // external test_deps wraptd stays empty; app keeps [].
         let ws_a = "$root/ws_a"
         disk_make_dir(mut d, ws_a)?
         disk_make_dir(mut d, "$ws_a/src")?
-        pkg_test_put(mut d, "$ws_a/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"wrap\", ${w_ref} }, Dep { name: \"evil\", ${e_ref} }, Dep { name: \"wraptd\", ${wt_ref}, allow_ffi: true }, Dep { name: \"wrapown\", ${wo_ref}, allow_ffi: true }], grants: [Grant { via: [\"wrap\", \"native\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut d, "$ws_a/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"wrap\", ${w_ref} }, Dep { name: \"evil\", ${e_ref} }, Dep { name: \"wraptd\", ${wt_ref}, allow_ffi: true }, Dep { name: \"wrapown\", ${wo_ref}, allow_ffi: true }], grants: [Grant { via: [\"wrap\", \"native\"], source: .Git { url: \"${native.url}\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut d, "$ws_a/src/main.blood", "namespace app; pub fn main() -> u64 { wrap.value() }\n")?
         pkg_test_put(mut d, "$ws_a/package.lock", render_package_lock(PackageLock { deps: [wrap.clone(), evil.clone(), wrap_td.clone(), wrap_own.clone(), native.clone()] }))?
+        let evil_a_refused = try { let _ = pkg_discover_for(mut d, ws_a, LoadPurpose.Ordinary)?; false } catch {
+            WorkspaceFault.Malformed { at, .. } => at.contains("FfiEscalation through native") && at.contains("evil")
+            _ => ?
+        }
+        assert evil_a_refused
+        pkg_test_put(mut d, "$ws_a/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"wrap\", ${w_ref} }, Dep { name: \"wraptd\", ${wt_ref}, allow_ffi: true }, Dep { name: \"wrapown\", ${wo_ref}, allow_ffi: true }], grants: [Grant { via: [\"wrap\", \"native\"], source: .Git { url: \"${native.url}\" }, allow_ffi: true }] }\n")?
+        pkg_test_put(mut d, "$ws_a/package.lock", render_package_lock(PackageLock { deps: [wrap.clone(), wrap_td.clone(), wrap_own.clone(), native.clone()] }))?
         let prog_a = pkg_discover_for(mut d, ws_a, LoadPurpose.Ordinary)?
         let app_a = pm_find_pkg(prog_a, "src")?
         let Option.Some(nat_a) = pm_find_by_name(prog_a.pkgs, "native") else { assert false; return }
         let Option.Some(wrap_a) = pm_find_by_name(prog_a.pkgs, "wrap") else { assert false; return }
-        let Option.Some(evil_a) = pm_find_by_name(prog_a.pkgs, "evil") else { assert false; return }
         let Option.Some(wtd_a) = pm_find_by_name(prog_a.pkgs, "wraptd") else { assert false; return }
         let Option.Some(wo_a) = pm_find_by_name(prog_a.pkgs, "wrapown") else { assert false; return }
         assert !wrap_a.allow_ffi && wrap_a.allow_ffi_deps == [nat_a.id]
-        assert evil_a.allow_ffi_deps.len() == 0u64
         assert wtd_a.allow_ffi_deps.len() == 0u64
         assert wo_a.allow_ffi && wo_a.allow_ffi_deps.len() == 0u64
         assert !app_a.allow_ffi_deps.contains(nat_a.id)
 
-        // (B) Direct root Dep { allow_ffi: true } approves wrap without a Grant; sibling-diamond evil
-        // stays empty even when root also directly grants native.
+        // (B) Direct root Dep { allow_ffi: true } approves wrap without a Grant; ungranted
+        // sibling-diamond evil is refused even when root also directly grants native.
         let ws_b = "$root/ws_b"
         disk_make_dir(mut d, ws_b)?
         disk_make_dir(mut d, "$ws_b/src")?
         let wrap_ffi = LockedDep { allow_ffi: true, ..wrap.clone() }
         pkg_test_put(mut d, "$ws_b/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"native\", ${n_ref}, allow_ffi: true }, Dep { name: \"wrap\", ${w_ref}, allow_ffi: true }, Dep { name: \"evil\", ${e_ref} }] }\n")?
         pkg_test_put(mut d, "$ws_b/src/main.blood", "namespace app; pub fn main() -> u64 { wrap.value() }\n")?
-        pkg_test_put(mut d, "$ws_b/package.lock", render_package_lock(PackageLock { deps: [wrap_ffi, evil, native] }))?
+        pkg_test_put(mut d, "$ws_b/package.lock", render_package_lock(PackageLock { deps: [wrap_ffi.clone(), evil, native.clone()] }))?
+        let evil_b_refused = try { let _ = pkg_discover_for(mut d, ws_b, LoadPurpose.Ordinary)?; false } catch {
+            WorkspaceFault.Malformed { at, .. } => at.contains("FfiEscalation through native") && at.contains("evil")
+            _ => ?
+        }
+        assert evil_b_refused
+        pkg_test_put(mut d, "$ws_b/package.blood", "Package { name: \"app\", src: \"src\", deps: [Dep { name: \"native\", ${n_ref}, allow_ffi: true }, Dep { name: \"wrap\", ${w_ref}, allow_ffi: true }] }\n")?
+        pkg_test_put(mut d, "$ws_b/package.lock", render_package_lock(PackageLock { deps: [wrap_ffi, native] }))?
         let prog_b = pkg_discover_for(mut d, ws_b, LoadPurpose.Ordinary)?
         let Option.Some(nat_b) = pm_find_by_name(prog_b.pkgs, "native") else { assert false; return }
         let Option.Some(wrap_b) = pm_find_by_name(prog_b.pkgs, "wrap") else { assert false; return }
-        let Option.Some(evil_b) = pm_find_by_name(prog_b.pkgs, "evil") else { assert false; return }
         assert !wrap_b.allow_ffi && wrap_b.allow_ffi_deps == [nat_b.id]
-        assert evil_b.allow_ffi_deps.len() == 0u64
 
         // (C) Direct `pkg_table` guard: missing `d.allow_ffi` on wrap -> native stays empty even under a Grant;
         // a 3-hop Grant `via: ["outer", "inner", "native"]` approves only `inner` (the penultimate hop), not `outer`.
@@ -4365,7 +4406,8 @@ test "b2848: external pure-Blood wrapper gets allow_ffi_deps only for root-appro
         let m_out = PackageManifest { name: "outer", deps: [DepSpec { name: "inner" }, DepSpec { name: "native", allow_ffi: true }] }
         let m_in = PackageManifest { name: "inner", deps: [DepSpec { name: "native", allow_ffi: true }] }
         let m_nat = PackageManifest { name: "native", ffi: Option.Some(FfiSpec { symbols: ["n_*"] }) }
-        let tbl = pkg_table([PkgFound { dir: ".", manifest: m_app.clone() }, PkgFound { dir: ext_wn, manifest: m_wn }, PkgFound { dir: ext_out, manifest: m_out }, PkgFound { dir: ext_in, manifest: m_in }, PkgFound { dir: ext_nat.clone(), manifest: m_nat.clone() }], false, Option.Some(m_app), [Grant { via: ["wrapno", "native"], allow_ffi: true }, Grant { via: ["outer", "inner", "native"], allow_ffi: true }], DiscoveryPurpose.Checkout)?
+        let nat_lock = PackageLock { deps: [LockedDep { name: "native", url: "https://example.test/native", rev: "v1.0.0", hash: "blake3:1111111111111111111111111111111111111111111111111111111111111111", allow_ffi: true }] }
+        let tbl = pkg_table([PkgFound { dir: ".", manifest: m_app.clone() }, PkgFound { dir: ext_wn, manifest: m_wn }, PkgFound { dir: ext_out, manifest: m_out }, PkgFound { dir: ext_in, manifest: m_in }, PkgFound { dir: ext_nat.clone(), manifest: m_nat.clone() }], false, Option.Some(m_app), [Grant { via: ["wrapno", "native"], source: GrantSource.Git { url: "https://example.test/native" }, allow_ffi: true }, Grant { via: ["outer", "inner", "native"], source: GrantSource.Git { url: "https://example.test/native" }, allow_ffi: true }], DiscoveryPurpose.Checkout, nat_lock)?
         let Option.Some(nat_c) = pm_find_by_name(tbl, "native") else { assert false; return }
         let Option.Some(wn_c) = pm_find_by_name(tbl, "wrapno") else { assert false; return }
         let Option.Some(out_c) = pm_find_by_name(tbl, "outer") else { assert false; return }
@@ -4384,9 +4426,9 @@ test "b2848: external pure-Blood wrapper gets allow_ffi_deps only for root-appro
         let m_tw = PackageManifest { name: "twrap", deps: [DepSpec { name: "native", allow_ffi: true }] }
         let m_tw2 = PackageManifest { name: "twrap2", deps: [DepSpec { name: "native", allow_ffi: true }] }
         let found_d: Vec<PkgFound> = [PkgFound { dir: ".", manifest: m_app_d.clone() }, PkgFound { dir: ext_wf, manifest: m_wf }, PkgFound { dir: ext_tw, manifest: m_tw }, PkgFound { dir: ext_tw2, manifest: m_tw2 }, PkgFound { dir: ext_nat, manifest: m_nat }]
-        let grants_d: Vec<Grant> = [Grant { via: ["withheld", "native"], allow_ffi: true }, Grant { via: ["twrap", "native"], allow_ffi: true }]
+        let grants_d: Vec<Grant> = [Grant { via: ["withheld", "native"], source: GrantSource.Git { url: "https://example.test/native" }, allow_ffi: true }, Grant { via: ["twrap", "native"], source: GrantSource.Git { url: "https://example.test/native" }, allow_ffi: true }]
         for purpose in [LoadPurpose.Ordinary, LoadPurpose.Test] {
-            let tbl_d = pkg_table(found_d, false, Option.Some(m_app_d.clone()), grants_d, DiscoveryPurpose.Exact(purpose))?
+            let tbl_d = pkg_table(found_d, false, Option.Some(m_app_d.clone()), grants_d, DiscoveryPurpose.Exact(purpose), nat_lock)?
             let Option.Some(wf_d) = pm_find_by_name(tbl_d, "withheld") else { assert false; return }
             let Option.Some(tw_d) = pm_find_by_name(tbl_d, "twrap") else { assert false; return }
             let Option.Some(tw2_d) = pm_find_by_name(tbl_d, "twrap2") else { assert false; return }
@@ -4508,20 +4550,22 @@ test "b1006: directory named package.blood is not a nested package marker and sy
         assert paths == want
         assert pkg_expand_in(mut d, root, "src/**")?.len() == 0u64
 
-        disk_make_dir_all(mut d, "$root/src/linked")?
-        disk_replace(mut d, "$root/src/linked/inner.blood", [])?
-        pkg_test_put(mut d, "$root/real.blood", "Package { name: \"real\" }\n")?
-        provide { PkgMountLink } { let _ = PkgMountLink.symlink("$root/real.blood", "$root/src/linked/package.blood")? }
-        let walk_refused = try { let _ = pkg_walk_names(mut d, root, "src", "src", .Checkout)?; false } catch {
-            WorkspaceFault.Malformed { path, at } => path == "src/linked/package.blood" && at.contains("symbolic link")
-            _ => ?
+        if std.os.target() is .Linux | .MacOs {
+            disk_make_dir_all(mut d, "$root/src/linked")?
+            disk_replace(mut d, "$root/src/linked/inner.blood", [])?
+            pkg_test_put(mut d, "$root/real.blood", "Package { name: \"real\" }\n")?
+            provide { PkgMountLink } { let _ = PkgMountLink.symlink("$root/real.blood", "$root/src/linked/package.blood")? }
+            let walk_refused = try { let _ = pkg_walk_names(mut d, root, "src", "src", .Checkout)?; false } catch {
+                WorkspaceFault.Malformed { path, at } => path == "src/linked/package.blood" && at.contains("symbolic link")
+                _ => ?
+            }
+            assert walk_refused
+            let expand_refused = try { let _ = pkg_expand_in(mut d, root, "src/**")?; false } catch {
+                WorkspaceFault.Malformed { path, at } => path == "src/linked/package.blood" && at.contains("symbolic link")
+                _ => ?
+            }
+            assert expand_refused
         }
-        assert walk_refused
-        let expand_refused = try { let _ = pkg_expand_in(mut d, root, "src/**")?; false } catch {
-            WorkspaceFault.Malformed { path, at } => path == "src/linked/package.blood" && at.contains("symbolic link")
-            _ => ?
-        }
-        assert expand_refused
     }
 }
 
@@ -4537,7 +4581,7 @@ test "b1006: external package does not steal root_entry from local member" {
     ]
     let want_entries: Vec<str> = ["ui.desktop.main", ""]
     assert pkg_resolved_entries(found, "ui.desktop.main", pkg_root_entry_owner(found, "ui.desktop.main")) == want_entries
-    let stolen = try { let _ = pkg_table(found, true, Option.Some(root_pkg.clone()), [], DiscoveryPurpose.Checkout)?; false } catch {
+    let stolen = try { let _ = pkg_table(found, true, Option.Some(root_pkg.clone()), [], DiscoveryPurpose.Checkout, PackageLock {})?; false } catch {
         blood.drive.ManifestRefusal.ClaimedTwice { path, .. } => path.contains("names under `ui.`")
         _ => ?
     }
@@ -4546,7 +4590,7 @@ test "b1006: external package does not steal root_entry from local member" {
         PkgFound { dir: "pkg/ui", manifest: ui },
         PkgFound { dir: ext_dir, manifest: other },
     ]
-    let table = pkg_table(disjoint, true, Option.Some(root_pkg), [], DiscoveryPurpose.Checkout)?
+    let table = pkg_table(disjoint, true, Option.Some(root_pkg), [], DiscoveryPurpose.Checkout, PackageLock {})?
     assert table.len() == 2u64
     assert table[0].entry == "ui.desktop.main" && !table[0].is_external && table[0].is_root
     assert table[1].entry == "" && table[1].is_external && !table[1].is_root
@@ -4574,7 +4618,7 @@ test "b1006: overlapping wildcard members deduplicate while duplicate literals s
         for spec in ["[\"pkg/*\", \"pkg/ui\"]", "[\"pkg/*\", \"./pkg/ui\"]", "[\"pkg/ui\", \"pkg/*\"]"] {
             pkg_test_put(mut d, "ws/workspace.blood", "Workspace { members: $spec }\n")?
             assert pkg_discover(mut d, "ws")?.member_dirs == ["pkg/ui"]
-            let (_, members, _) = manifest_workspace_members(mut d, "ws")?
+            let (_, members, _, _) = manifest_workspace_members(mut d, "ws")?
             assert members.len() == 1u64 && members[0].dir == "pkg/ui"
         }
 
@@ -4692,8 +4736,8 @@ test "b626: PkgNativeResolver honors takes_tests for local test_deps, cache key,
 
         let shape = pkg_shape(mut dt, "ws")?
         let found = pkg_found(mut dt, "ws", shape)?
-        let reach_f = pkg_ffi_reachable(found, [0u64], [], false)
-        let reach_t = pkg_ffi_reachable(found, [0u64], [], true)
+        let reach_f = pkg_ffi_reachable(found, [0u64], [], false, PackageLock {})
+        let reach_t = pkg_ffi_reachable(found, [0u64], [], true, PackageLock {})
         assert reach_f.len() == libs_f.len() && reach_t.len() == libs_t.len()
         for i in 0..found.len() {
             let tag = "l_${found[i].manifest.name}"
@@ -4738,7 +4782,7 @@ test "b626: PkgNativeResolver ignores external test_deps and honors root grants 
         let tls = LockedDep { name: "tls", allow_ffi: true, ..pkg_test_cached_dep(mut d, root, "Package { name: \"tls\", src: \"src\", ffi: .Some { value: Ffi { symbols: [], common: Link { libs: [\"tlsnative\"] } } } }", "tls.blood", "namespace tls; fn v() -> u64 { 1 }")? }
         let http = LockedDep { name: "http", ..pkg_test_cached_dep(mut d, root, "Package { name: \"http\", src: \"src\", deps: [Dep { name: \"tls\", source: .Git { url: \"${tls.url}\", rev: \"${tls.rev}\" }, allow_ffi: true }] }", "http.blood", "namespace http; fn v() -> u64 { 2 }")? }
         let http_edge = "Dep { name: \"http\", source: .Git { url: \"${http.url}\", rev: \"${http.rev}\", hash: \"${http.hash}\" } }"
-        let grant = "Grant { via: [\"http\", \"tls\"], allow_ffi: true }"
+        let grant = "Grant { via: [\"http\", \"tls\"], source: .Git { url: \"${tls.url}\" }, allow_ffi: true }"
 
         let ws2 = "$root/ws2"
         for dir in [ws2.clone(), "$ws2/app", "$ws2/other"] { disk_make_dir(mut d, dir)? }
@@ -4776,7 +4820,7 @@ test "root package.blood is read once and its grants and test_deps preserved in 
     provide { std.os.Libc } {
         // (a) Lone package: no workspace.blood, root owns the checkout.
         let lone = mem_files()
-        pkg_test_put(mut lone, "lone/package.blood", "Package { name: \"app\", src: \"src\", test_deps: [Dep { name: \"app\", allow_ffi: true }], grants: [Grant { via: [\"app\", \"dep\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut lone, "lone/package.blood", "Package { name: \"app\", src: \"src\", test_deps: [Dep { name: \"app\", allow_ffi: true }], grants: [Grant { via: [\"app\", \"dep\"], source: .Git { url: \"https://example.test/dep\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut lone, "lone/src/main.blood", "namespace app; fn main() -> u64 { 0 }\n")?
         let before_lone = lone.calls
         let prog_lone = pkg_discover(mut lone, "lone")?
@@ -4804,8 +4848,8 @@ test "root package.blood is read once and its grants and test_deps preserved in 
 
         // (b) Workspace with listed root: "." is a member, so its package.blood is a member read.
         let listed = mem_files()
-        pkg_test_put(mut listed, "listed/workspace.blood", "Workspace { members: [\".\"], grants: [Grant { via: [\"ws\", \"lib\"], allow_ffi: true }] }\n")?
-        pkg_test_put(mut listed, "listed/package.blood", "Package { name: \"app\", src: \"src\", test_deps: [Dep { name: \"app\", allow_ffi: true }], grants: [Grant { via: [\"pkg\", \"dep\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut listed, "listed/workspace.blood", "Workspace { members: [\".\"], grants: [Grant { via: [\"ws\", \"lib\"], source: .Git { url: \"https://example.test/lib\" }, allow_ffi: true }] }\n")?
+        pkg_test_put(mut listed, "listed/package.blood", "Package { name: \"app\", src: \"src\", test_deps: [Dep { name: \"app\", allow_ffi: true }], grants: [Grant { via: [\"pkg\", \"dep\"], source: .Git { url: \"https://example.test/dep\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut listed, "listed/src/main.blood", "namespace app; fn main() -> u64 { 0 }\n")?
         let before_listed = listed.calls
         let prog_listed = pkg_discover(mut listed, "listed")?
@@ -4833,8 +4877,8 @@ test "root package.blood is read once and its grants and test_deps preserved in 
 
         // (c) Workspace with unlisted root: package.blood sits beside workspace.blood alone.
         let unlisted = mem_files()
-        pkg_test_put(mut unlisted, "unlisted/workspace.blood", "Workspace { members: [\"lib\"], grants: [Grant { via: [\"ws\", \"lib\"], allow_ffi: true }] }\n")?
-        pkg_test_put(mut unlisted, "unlisted/package.blood", "Package { name: \"rootapp\", test_deps: [Dep { name: \"lib\", allow_ffi: true }], grants: [Grant { via: [\"pkg\", \"dep\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut unlisted, "unlisted/workspace.blood", "Workspace { members: [\"lib\"], grants: [Grant { via: [\"ws\", \"lib\"], source: .Git { url: \"https://example.test/lib\" }, allow_ffi: true }] }\n")?
+        pkg_test_put(mut unlisted, "unlisted/package.blood", "Package { name: \"rootapp\", test_deps: [Dep { name: \"lib\", allow_ffi: true }], grants: [Grant { via: [\"pkg\", \"dep\"], source: .Git { url: \"https://example.test/dep\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut unlisted, "unlisted/lib/package.blood", "Package { name: \"lib\" }\n")?
         pkg_test_put(mut unlisted, "unlisted/lib/lib.blood", "namespace lib; fn v() -> u64 { 0 }\n")?
         let before_unlisted = unlisted.calls
@@ -4863,7 +4907,7 @@ test "root package.blood is read once and its grants and test_deps preserved in 
 
         // (d) Virtual workspace: workspace.blood alone, no root package.blood.
         let virtual = mem_files()
-        pkg_test_put(mut virtual, "virtual/workspace.blood", "Workspace { members: [\"lib\"], grants: [Grant { via: [\"ws\", \"lib\"], allow_ffi: true }] }\n")?
+        pkg_test_put(mut virtual, "virtual/workspace.blood", "Workspace { members: [\"lib\"], grants: [Grant { via: [\"ws\", \"lib\"], source: .Git { url: \"https://example.test/lib\" }, allow_ffi: true }] }\n")?
         pkg_test_put(mut virtual, "virtual/lib/package.blood", "Package { name: \"lib\" }\n")?
         pkg_test_put(mut virtual, "virtual/lib/lib.blood", "namespace lib; fn v() -> u64 { 0 }\n")?
         let before_virtual = virtual.calls
@@ -5120,7 +5164,7 @@ test "pkg_check_cached_detailed splits multi-cap and two-hop external Authority 
         let caller = LockedDep { name: "caller", caps: [Cap.Env, Cap.Fs], test_only: false, ..pkg_test_cached_dep(mut d, root, "Package { name: \"caller\", caps: [], deps: [Dep { name: \"leaf\", source: .Git { url: \"${leaf.url}\", rev: \"${leaf.rev}\" }, caps: [.Env, .Fs, .Net, .Clock] }] }\n", "lib.blood", "namespace caller; fn v() -> u64 { 4 }")? }
         let caller_hex = caller.hash[7..caller.hash.len()].clone()
         let edge_caller = "Dep { name: \"caller\", source: .Git { url: \"${caller.url}\", rev: \"${caller.rev}\", hash: \"${caller.hash}\" }, caps: [.Env, .Fs] }"
-        let app_two_hop = pkg_decode("Package { name: \"app\", caps: [.Env, .Net, .Fs, .Clock], deps: [${edge_caller}], grants: [Grant { via: [\"caller\", \"leaf\"], caps: [.Env, .Fs, .Net, .Clock] }] }\n")?
+        let app_two_hop = pkg_decode("Package { name: \"app\", caps: [.Env, .Net, .Fs, .Clock], deps: [${edge_caller}], grants: [Grant { via: [\"caller\", \"leaf\"], source: .Git { url: \"${leaf.url}\" }, caps: [.Env, .Fs, .Net, .Clock] }] }\n")?
         let two_hop_res = pkg_check_cached_detailed(
             mut d, "$root/app", app_two_hop, PackageLock { deps: [caller, leaf, inner] }, .ReadOnly,
             pkg_test_local(app_two_hop),
@@ -5156,7 +5200,7 @@ test "root Grant caps ceiling rejects transitive external test chains beyond roo
         pkg_test_put(mut d, "$root/app/main.blood", "namespace app; fn main() -> u64 { 0 }")?
 
         let edge_a = "Dep { name: \"a\", source: .Git { url: \"${a.url}\", rev: \"${a.rev}\", hash: \"${a.hash}\" }, caps: [.Env] }"
-        let root_no_caps = pkg_decode("Package { name: \"app\", caps: [], test_caps: [.Env], test_deps: [$edge_a], grants: [Grant { via: [\"a\", \"b\"], caps: [.Env] }] }\n")?
+        let root_no_caps = pkg_decode("Package { name: \"app\", caps: [], test_caps: [.Env], test_deps: [$edge_a], grants: [Grant { via: [\"a\", \"b\"], source: .Git { url: \"${b.url}\" }, caps: [.Env] }] }\n")?
         let refused = try {
             let _ = pkg_check_cached_detailed(
                 mut d, "$root/app", root_no_caps, PackageLock { deps: [a.clone(), b.clone()] },
@@ -5176,7 +5220,7 @@ test "root Grant caps ceiling rejects transitive external test chains beyond roo
         }
 
         let edge_pure = "Dep { name: \"a_pure\", source: .Git { url: \"${a_pure.url}\", rev: \"${a_pure.rev}\", hash: \"${a_pure.hash}\" }, caps: [.Env] }"
-        let root_pure = pkg_decode("Package { name: \"app\", caps: [], test_caps: [.Env], test_deps: [$edge_pure], grants: [Grant { via: [\"a_pure\", \"b\"], caps: [.Env] }] }\n")?
+        let root_pure = pkg_decode("Package { name: \"app\", caps: [], test_caps: [.Env], test_deps: [$edge_pure], grants: [Grant { via: [\"a_pure\", \"b\"], source: .Git { url: \"${b.url}\" }, caps: [.Env] }] }\n")?
         let pure_refused = try {
             let _ = pkg_check_cached_detailed(
                 mut d, "$root/app", root_pure, PackageLock { deps: [a_pure.clone(), b.clone()] },
@@ -5195,7 +5239,7 @@ test "root Grant caps ceiling rejects transitive external test chains beyond roo
             Option.None => assert false
         }
 
-        let root_ok = pkg_decode("Package { name: \"app\", caps: [.Env], test_caps: [.Env], test_deps: [$edge_a], grants: [Grant { via: [\"a\", \"b\"], caps: [.Env] }] }\n")?
+        let root_ok = pkg_decode("Package { name: \"app\", caps: [.Env], test_caps: [.Env], test_deps: [$edge_a], grants: [Grant { via: [\"a\", \"b\"], source: .Git { url: \"${b.url}\" }, caps: [.Env] }] }\n")?
         let ok = pkg_check_cached_detailed(
             mut d, "$root/app", root_ok, PackageLock { deps: [a, b] }, .ReadOnly,
             pkg_test_local(root_ok),
@@ -5637,7 +5681,7 @@ test "pkg_table deps and test_deps stay direct, sorted, empty for external test_
         ]
         let root_app: Option<PackageManifest> = .Some(m_app)
         for purpose in [LoadPurpose.Test, LoadPurpose.Ordinary] {
-            let tbl = pkg_table(found, false, root_app, [], .Exact(purpose))?
+            let tbl = pkg_table(found, false, root_app, [], .Exact(purpose), PackageLock {})?
             assert tbl[0].deps == ["ext"] && tbl[1].deps == ["leaf"] && tbl[1].test_deps.len() == 0
         }
     }

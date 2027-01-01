@@ -784,7 +784,7 @@ test "trees deeper than 64 walk cleanly, and MAX_DEPTH is far past any real tree
     assert MAX_DEPTH == 4096u64
     provide { std.sys.SystemFs } {
         let root70: str = fresh_abs("deep70")?
-        let d70: str = root70
+        let d70: str = root70.clone()
         for i in 0..70u64 {
             d70 = "$d70/d"
             std.sys.Fs.create_dir(d70)?
@@ -798,7 +798,7 @@ test "trees deeper than 64 walk cleanly, and MAX_DEPTH is far past any real tree
         // Past the old 256 cap and inside MAX_DEPTH: every level is walked, and nothing is
         // silently dropped (a path string stays far inside the host's PATH_MAX here).
         let root: str = fresh_abs("deep")?
-        let dir: str = root
+        let dir: str = root.clone()
         for _ in 0..300u64 {
             dir = "$dir/d"
             std.sys.Fs.create_dir(dir)?
@@ -6125,13 +6125,14 @@ test "multi-root Walk replays cached ancestor errors and evicts past byte cap" {
         return
     }
     assert data.cap() < orig_cap
-    // Round-tripping through `OsPath` wraps a truncated `Vec` via `Bytes.from_vec`, so
-    // `Bytes.cap()` equals `len()` while the backing `Vec` still holds spare capacity.
+    // Round-tripping through `OsPath` preserves the backing `Vec` capacity via `Bytes.from_vec`,
+    // and `insert_cached_ignore_file` still compacts the stored copy below `hidden_cap`.
     let hidden_buf = raw_bytes_from_slice_p1(b"*.tmp\n")
     hidden_buf.reserve(4096)
     let hidden_cap = hidden_buf.cap()
     let hidden = std.path.OsPath.from_owned_bytes(move hidden_buf).into_bytes()
-    assert hidden.cap() == hidden.len()
+    assert hidden.cap() == hidden_cap
+    assert hidden.cap() > hidden.len()
     let hidden_key = std.path.OsPath.from_str("/c/5/.gitignore")
     insert_cached_ignore_file(mut cache, hidden_key, .Ok { data: hidden })
     let .Some(hidden_res) = cache.files.remove(hidden_key) else {

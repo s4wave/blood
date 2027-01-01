@@ -130,10 +130,12 @@ pub const SLAB_SHARED_NEXT: u64 = 88u64;
 pub const SLAB_SHARED_FLAG: u64 = 96u64;
 pub const SLAB_ABANDON_OUT: u64 = 104u64;
 
-/// `RtRoot` word on read-mostly cache line 4 (`288..296`) holding the `@c_fn("blood_rt_slab_reuse_hook")`
-/// pointer once a multi-threaded runtime or thread spawn enables cross-thread slab reuse (`0` while
+/// `RtRoot` word holding the `@c_fn("blood_rt_slab_reuse_hook")` pointer once a multi-threaded runtime or thread spawn enables cross-thread slab reuse (`0` while
 /// single-threaded or on WebAssembly so `slab_reuse.blood` stays unlinked in single-threaded images).
-pub const ROOT_SLAB_REUSE_HOOK: u64 = 288u64;
+///
+/// The root has no free word left, so the hook takes one that only another OS uses: Windows' clock
+/// frequency (read-mostly line 0) on Linux and macOS, and the macOS trust-settings owner on Windows.
+pub const ROOT_SLAB_REUSE_HOOK: u64 = if std.os.target_os() == 2u8 { ROOT_DARWIN_TLS_OWNER } else { ROOT_QPF_FREQ }
 
 /// Dispatch ops for `@c_fn("blood_rt_slab_reuse_hook")`.
 priv const SLAB_REUSE_OP_COLLECT_IF_WORTH: u64 = 1u64;

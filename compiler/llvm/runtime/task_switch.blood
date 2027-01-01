@@ -195,6 +195,12 @@ pub fn task_pin_ir(entering: bool) -> str {
     "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n  %pn = load i64, ptr %pp, align 8\n  $next\n  store i64 %pm, ptr %pp, align 8\n  "
 }
 
+/// Where a record keeps its task's share of `@__blood_wasm_latch`, after every other word. The latch says
+/// that Blood code runs, and a suspended export is not running: left set, it would make the next export
+/// retire the instance.
+priv const TASK_CTX_LATCH: u64 = std.rt.TASK_CTX_SAVED
+    + (std.rt.TASK_TLS_WORDS.len() + TASK_TLS_SYMS.len() + TASK_HOST_SYMS.len() + TASK_HOST_WORDS.len()) * 8u64
+
 /// Defines the `blood_rt_task_*` symbols for a module whose host switches stacks.
 ///
 /// The engine keeps a task's real stack while it waits for the import `blood.suspend`. Blood keeps the
@@ -224,6 +230,7 @@ pub fn push_task_host_runtime(mut out: str, link: str, tracked: bool) {
             push_task_exchange(mut out, "b", j, "i64", "%wb$j", off + (TASK_HOST_SYMS.len() + j) * 8u64)
         }
     }
+    out.push("  %lp = getelementptr inbounds i8, ptr %ctx, i64 $TASK_CTX_LATCH\n  %la = load volatile i32, ptr @__blood_wasm_latch, align 4\n  %lb = load i32, ptr %lp, align 8\n  store volatile i32 %lb, ptr @__blood_wasm_latch, align 4\n  store i32 %la, ptr %lp, align 8\n")
     out.push("  ret void\n}\n\n")
     // A record's second word holds the task's body until its first run and the host's stack pointer after.
     out.push("define ${link}i64 @blood_rt_task_init(i64 %ctx, i64 %top, i64 %body, i64 %tid) #0 {\nentry:\n  %cp = inttoptr i64 %ctx to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %cp, i8 0, i64 ${std.rt.TASK_CTX_BYTES}, i1 false)\n  store i64 %top, ptr %cp, align 8\n  %bp = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  store i64 %body, ptr %bp, align 8\n  %tc = getelementptr inbounds i8, ptr %cp, i64 ${std.rt.TASK_CTX_SAVED + (words + TASK_TLS_TID) * 8u64}\n  store i64 %tid, ptr %tc, align 8\n")
@@ -249,12 +256,17 @@ pub fn task_host_exports(mut traps: TrapSiteTable, mode: RtMode) -> str {
     traps.sites.push(decl_row("@blood_rt_task_resume", "declare ${link}void @blood_rt_task_resume(i64) noinline nounwind"))
     traps.sites.push(decl_row("@blood_rt_task_leave", "declare ${link}void @blood_rt_task_leave(i64) noinline nounwind"))
     for name in ["enter", "leave", "run", "turn", "open", "due"] { traps.allocs.push(used_row("@blood_task_$name")) }
+    push_wasm_entry_latch_decls(mut traps, mode)
+    trap_push_site(mut traps, external_global_row("@__blood_wasm_latch", "@__blood_wasm_latch = external ${link}global i32, align 4"))
     let out: str = ""
+    // A task that ends with its latch set left Blood code through a trap or an exception, so no other
+    // export may run.
+    let retire = "  %lrp = inttoptr i32 %t to ptr\n  %lp = getelementptr inbounds i8, ptr %lrp, i64 $TASK_CTX_LATCH\n  %lv = load i32, ptr %lp, align 8\n  %ld = icmp ne i32 %lv, 0\n  br i1 %ld, label %dead, label %live\n\ndead:\n  $WASM_LATCH_RETIRE_IR\n  br label %live\n\nlive:\n"
     let pin = "  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %pp = getelementptr inbounds i8, ptr %tp, i64 ${std.rt.TLS_TASK_PIN}\n"
     out.push("define void @blood_task_enter(i32 %t) \"wasm-export-name\"=\"blood_task_enter\" #0 {\nentry:\n  %w = zext i32 %t to i64\n  call void @blood_rt_task_resume(i64 %w)\n$pin  store i64 -1, ptr %pp, align 8\n  ret void\n}\n\n")
     // Answers whether the export the task was opened for never began, as when its arguments do not fit.
-    out.push("define i32 @blood_task_leave(i32 %t) \"wasm-export-name\"=\"blood_task_leave\" #0 {\nentry:\n$pin  %n = load i64, ptr %pp, align 8\n  %w = zext i32 %t to i64\n  call void @blood_rt_task_leave(i64 %w)\n  %new = icmp eq i64 %n, -1\n  %r = zext i1 %new to i32\n  ret i32 %r\n}\n\n")
-    out.push("define void @blood_task_run(i32 %t) \"wasm-export-name\"=\"blood_task_run\" #0 {\nentry:\n  %w = zext i32 %t to i64\n  %p = inttoptr i32 %t to ptr\n  %bp = getelementptr inbounds i8, ptr %p, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  %bw = load i64, ptr %bp, align 8\n  %body = inttoptr i64 %bw to ptr\n  call void @blood_rt_task_resume(i64 %w)\n  %r = call i64 %body(i64 %w)\n  call void @blood_rt_task_leave(i64 %w)\n  ret void\n}\n\n")
+    out.push("define i32 @blood_task_leave(i32 %t) \"wasm-export-name\"=\"blood_task_leave\" #0 {\nentry:\n$pin  %n = load i64, ptr %pp, align 8\n  %w = zext i32 %t to i64\n  call void @blood_rt_task_leave(i64 %w)\n${retire}  %new = icmp eq i64 %n, -1\n  %r = zext i1 %new to i32\n  ret i32 %r\n}\n\n")
+    out.push("define void @blood_task_run(i32 %t) \"wasm-export-name\"=\"blood_task_run\" #0 {\nentry:\n  %w = zext i32 %t to i64\n  %p = inttoptr i32 %t to ptr\n  %bp = getelementptr inbounds i8, ptr %p, i64 ${std.rt.TASK_CTX_WORKER_SP}\n  %bw = load i64, ptr %bp, align 8\n  %body = inttoptr i64 %bw to ptr\n  call void @blood_rt_task_resume(i64 %w)\n  call void @__blood_wasm_enter()\n  %r = call i64 %body(i64 %w)\n  call void @__blood_wasm_leave()\n  call void @blood_rt_task_leave(i64 %w)\n  ret void\n}\n\n")
     for (name, ret) in [("turn", "i32"), ("open", "i32"), ("due", "double")] {
         traps.sites.push(decl_row("@blood_rt_task_$name", "declare ${link}$ret @blood_rt_task_$name(i32)"))
         out.push("define $ret @blood_task_$name(i32 %t) \"wasm-export-name\"=\"blood_task_$name\" #0 {\nentry:\n  %r = call $ret @blood_rt_task_$name(i32 %t)\n  ret $ret %r\n}\n\n")

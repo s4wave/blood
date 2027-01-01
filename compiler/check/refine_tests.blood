@@ -1107,6 +1107,76 @@ test "checker refinement integration rejects an unknown member on a refined type
     }
 }
 
+priv fn rf_direct_unknown_member(dep: blood.Sig) -> str fails { blood.Unsupported } {
+    let arg = std.meta.CallArg { convention: std.meta.Convention.Read, value: fx_e(1) }
+    let call = std.meta.ExprNode.Call {
+        callee: std.meta.Def { id: 0 }, type_args: [],
+        has_member: true, member: "other", args: [arg],
+    }
+    let env = refine_fx_function([call, std.meta.ExprNode.Unit], 0)
+    env.sigs.sigs[0] = dep.clone()
+    env.d.types = [std.meta.TyNode.Unit]
+    let blood.DefKind.Fn { func } = env.d.kind else { return "not-fn" }
+    env.d.kind = blood.DefKind.Fn { func: blood.DefFn { params: [], ..func.clone() } }
+    try {
+        let _ = check(blood.Draft { def: env.d, open: [] }, env.sigs)?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            let blood.DiagArg.Word { text } = diags[0].args[0] else { return "rej:no-word" }
+            if diags[0].code is blood.Code.UnsupportedType { text.clone() } else { "rej:code" }
+        }
+        _ => ?
+    }
+}
+
+test "unknown member on a refined type suggests T.check only when supported" {
+    let opt = "namespace std;\npub enum Option<T> { None, Some(T) }\n"
+    let rej = "rej:unsupported_type"
+    let bare = "no member `other` on a refined type"
+    let trap = "$bare: use the trap form `T(x)`"
+    let hint = "the derived member is `check` (`T.check(x)` answers Option<T>)"
+    let full = "$bare: $hint, or trap with `T(x)`"
+    let cases = [
+        ("type R = u32 where self > 0u32", "u32", "ok", full.clone()),
+        ("type R = f64 where self > 0.0f64", "f64", "ok", full.clone()),
+        ("type R = bool where self", "bool", "ok", full.clone()),
+        ("type R = () where true", "()", "ok", full.clone()),
+        ("type R = str where self.len > 0u64", "str", rej.clone(), trap.clone()),
+        ("type B = u8 where self > 0u8\ntype R = B where self < 10u8", "B",
+            rej.clone(), trap.clone()),
+        ("type B = str where self.len > 0u64\ntype R = B where self.len < 8u64", "B",
+            rej.clone(), bare.clone()),
+        ("struct S { a: u8 }\ntype R = S where self.a > 0u8", "S", rej.clone(), bare.clone()),
+        ("enum E { A, B }\ntype R = E where self is .A", "E", rej.clone(), bare.clone()),
+        ("type R = (u8, u8) where self.0 > 0u8", "(u8, u8)", rej, bare.clone()),
+    ]
+    for (decl, arg, want_chk, want_msg) in cases {
+        let chk = "namespace app;\n$decl\nfn f(x: $arg) -> std.Option<R> { R.check(x) }"
+        assert rf_named_outcome(opt, chk) == want_chk
+        let bad = "namespace app;\n$decl\nfn f(x: $arg) { let _ = R.other(x) }"
+        assert rf_named_fix(bad) == want_msg
+    }
+    let u32_dep = refine_fx_dep([blood.TyNode.Int { signed: false, bits: 32 }])
+    assert rf_direct_unknown_member(u32_dep)? == full
+    assert rf_direct_unknown_member(refine_fx_dep([blood.TyNode.Str]))? == trap
+    let gen_dep = refine_fx_dep([blood.TyNode.Param { index: 0 }])
+    gen_dep.generics = [blood.SigGeneric { bounds: [] }]
+    assert rf_direct_unknown_member(gen_dep)? == bare
+    let opt_sig = refine_fx_option_sig(blood.STD_OPTION_ORIGIN, false)
+    let gen_env = refine_fx_option_env(gen_dep, opt_sig, std.meta.ExprNode.Unit)
+    let gs = rm_empty_state(gen_env)
+    let garg = std.meta.CallArg { convention: std.meta.Convention.Read, value: fx_e(1) }
+    let gen_refused = try {
+        let _ = refine_fx_check(gen_env, mut gs, [], [garg])?
+        false
+    } catch {
+        blood.Unsupported { feature: .Construct { what: .Refinement }, .. } => true
+        _ => ?
+    }
+    assert gen_refused
+}
+
 test "text_lend spills non-place owned str temps while leaving view str and places unspilled" {
     let env = refine_t_env()
     let s = lend_t_state()
@@ -1380,7 +1450,7 @@ test "checker refinement keeps the review's defer and block formal exits in the 
 }
 
 /// A value nothing proved meets a refined type's rule is refused as a mismatch whose fix says
-/// why: a guard for a range rule over an unsigned base, the checked constructors otherwise.
+/// why: a guard for a range rule over an integer base, the checked constructors otherwise.
 test "checker refinement names an unproved rule and its fix" {
     let unsigned = rf_named_fix("namespace app;\ntype Coord = u32 where self < 32u32\nstruct P { x: Coord }\nfn mk(n: u32) -> P { P { x: n } }")
     assert unsigned.contains("0..=31") && unsigned.contains("`if v <= 31 { .. }`") && unsigned.contains("`app.Coord(x)`")
@@ -1388,9 +1458,18 @@ test "checker refinement names an unproved rule and its fix" {
     assert lower.contains("`if v >= 5 { .. }`")
     let both = rf_named_fix("namespace app;\ntype Mid = u8 where self >= 2u8 && self <= 9u8\nfn mk(n: u8) -> Mid { n }")
     assert both.contains("`if v >= 2 && v <= 9 { .. }`")
-    let signed = rf_named_fix("namespace app;\ntype A = i64 where self >= 0i64\nfn fa(c: A) -> i64 { c }\nfn g() -> i64 { fa(3i64) }")
-    assert signed.contains("only over an unsigned base") && signed.contains("`i64`") && signed.contains("`app.A.check(x)`")
-    assert rf_named_outcome("", "namespace app;\ntype A = i64 where self >= 0i64\nfn fa(c: A) -> i64 { c }\nfn g() -> i64 { fa(3i64) }") == "rej:type_mismatch"
+    let s_ok = "namespace app;\ntype A = i64 where self >= 0i64\nfn fa(c: A) -> i64 { c }\n"
+    assert rf_named_outcome("", "${s_ok}fn g() -> i64 { fa(3i64) }") == "ok"
+    let s_lo = rf_named_fix("${s_ok}fn g(n: i64) -> A { n }")
+    assert s_lo.contains("0..=9223372036854775807")
+        && s_lo.contains("`if v >= 0 { .. }`")
+        && s_lo.contains("`app.A.check(x)`")
+    let s_hi_src = "namespace app;\ntype Hi = i8 where self <= 10i8\nfn g(n: i8) -> Hi { n }"
+    let s_hi = rf_named_fix(s_hi_src)
+    assert s_hi.contains("-128..=10") && s_hi.contains("`if v <= 10 { .. }`")
+    let s_mid_src = "namespace app;\ntype B = i8 where self >= -5i8 && self <= 5i8\n"
+    let s_mid = rf_named_fix("${s_mid_src}fn g(n: i8) -> B { n }")
+    assert s_mid.contains("-5..=5") && s_mid.contains("`if v >= -5 && v <= 5 { .. }`")
     let opaque = rf_named_fix("namespace app;\nfn even(x: u32) -> bool { (x % 2u32) == 0u32 }\ntype Even = u32 where even(self)\nfn mk(n: u32) -> Even { n }")
     assert opaque.contains("cannot prove this value meets") && !opaque.contains("guard")
     let exchange = rf_named_fix("namespace app;\ntype A = u32 where self < 8u32\ntype B = u32 where self < 4u32\nfn mk(a: A) -> B { a }")
@@ -2085,9 +2164,9 @@ namespace t;
 pub type Temp = i32 where self >= -40 && self <= 60
 pub struct R { pub xs: [Temp; 2] = [999i32, 0i32] }
 """
-    // Declaration-time acceptance is the documented limit for nested defaults. Materialization
-    // checks each element and rejects the invalid one here.
-    let _ = seal_check_last(nested)?
+    // Signed range proofs now reject the out-of-range element at declaration time as well as
+    // when materializing the default.
+    assert pv_status(nested).starts_with("rej:contract_violation_static")
     assert pv_status("$nested\npub fn make() -> [Temp; 2] { (R {}).xs }")
         .starts_with("rej:contract_violation_static")
 }
@@ -2772,4 +2851,48 @@ fn entry() -> u64 {
     assert cache.view().key.epoch == epoch0
     assert cache.view().key.types == types0
     assert s.b.epoch > epoch0
+}
+
+test "refined integer refusal explains written locals and suggests a new binding name" {
+    let hdr = """
+namespace app
+type Pct = u64 where self <= 100u64
+type Signed = i8 where self >= -5i8 && self <= 5i8
+type Base = u64 where self <= 200u64
+type SubA = Base where self <= 100u64
+type SubB = Base where self <= 50u64
+fn take(p: Pct) -> Pct { p }
+fn bump(mut x: u64) { x = x + 1u64 }
+"""
+    let pre = "fn f(n: u64) -> Pct"
+    let written = [
+        "$pre { let v = n\n v = n + 1u64\n if v <= 100u64 { v } else { 0u64 } }",
+        "$pre { let v = n\n if v <= 100u64 { let p: Pct = v\n v = 0u64\n p } else { 0u64 } }",
+        "$pre { let v = n\n bump(mut v)\n if v <= 100u64 { take(v) } else { 0u64 } }",
+        "fn f(mut n: u64) -> Pct { n = n + 1u64\n if n <= 100u64 { return n }\n 0u64 }",
+    ]
+    for src in written {
+        let fix = rf_named_fix("$hdr\n$src\n")
+        assert fix.contains("0..=100")
+        assert fix.contains("assigned or written")
+        assert fix.contains("fresh `let` with a new name")
+        assert fix.contains("`app.Pct(x)`")
+        assert fix.contains("`app.Pct.check(x)`")
+        assert !fix.contains("guard it first")
+    }
+    let fresh = "$pre { let v = n\n v = n + 1u64\n let s = v\n if s <= 100u64 { s } else { 0u64 } }"
+    assert rf_named_outcome("", "$hdr\n$fresh\n") == "ok"
+    let s_body = "let v = n\n v = 1i8\n if v >= -5i8 && v <= 5i8 { v } else { 0i8 }"
+    let signed = rf_named_fix("$hdr\nfn f(n: i8) -> Signed { $s_body }\n")
+    assert signed.contains("-5..=5")
+    assert signed.contains("assigned or written")
+    assert !signed.contains("guard it first")
+    let once = rf_named_fix("$hdr\n$pre { let v = n\n v }\n")
+    assert once.contains("guard it first")
+    assert !once.contains("assigned or written")
+    let expr = rf_named_fix("$hdr\n$pre { let v = n\n v = 1u64\n v + 1u64 }\n")
+    assert expr.contains("guard it first")
+    let stacked = rf_named_fix("$hdr\nfn f(a: SubA) -> SubB { a }\n")
+    assert stacked.contains("`app.SubB(x)`")
+    assert !stacked.contains("answers an `Option`")
 }

@@ -24,6 +24,10 @@ pub enum ProvideExposure {
 pub struct Provided {
     pub path: blood.SlotPath
     pub exposure: ProvideExposure = .All
+    /// Innermost lexical `@conc:scope` frame local active when this provider entered reach,
+    /// so `fork` rejects stateful or cleanup-bearing providers opened inside its own `scope`
+    /// and frame-affine `Tasks` ops stay bound to the provider that opened the frame.
+    priv scope_frame: Option<u32> = .None
 }
 
 priv fn provided_entry_services(env: Env, entry: Provided, at: blood.Site) -> Vec<blood.SlotPath> fails { blood.Unsupported } {
@@ -33,12 +37,37 @@ priv fn provided_entry_services(env: Env, entry: Provided, at: blood.Site) -> Ve
     }
 }
 
+/// Zero-allocation counterpart to `effect_contains(env, provided_entry_services(env, entry, at)?,
+/// service, at)?`, validating every layer export path before comparing via `same_rebased_effect`.
+priv fn provided_entry_has_service(env: Env, entry: Provided, service: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
+    match entry.exposure {
+        .Only(svcs) => effect_contains(env, svcs, service, at)?
+        .All => {
+            let sig = nominal_sig_view(env, entry.path, at)?
+            match sig.node {
+                blood.SigNode.Layer { services } => {
+                    // Preserve `provided_services` rebase-before-compare error precedence.
+                    if services.len() > 1 {
+                        for svc in services { let _ = sig_rebase_row_checked(env.sigs, entry.path, svc, at)? }
+                    }
+                    for svc in services {
+                        let got = sig_rebase_row_checked(env.sigs, entry.path, svc, at)?
+                        if same_rebased_effect(env, got, service, at)? { return true }
+                    }
+                    false
+                }
+                _ => if service.forwarded { entry.path.forwarded } else { !entry.path.forwarded && same_effect(env, service, entry.path, at)? }
+            }
+        }
+    }
+}
+
 /// Find the innermost provider before `upto`. A layer's own needs search below its slot.
 priv fn provider_index(env: Env, provided: Vec<Provided>, upto: u64, service: blood.SlotPath, at: blood.Site) -> Option<u64> fails { blood.Unsupported } {
     if upto > provided.len() { fail missing(at, blood.Construct.Malformed) }
     for k in 0..upto {
         let i = upto - 1 - k
-        if effect_contains(env, provided_entry_services(env, provided[i], at)?, service, at)? { return .Some(i) }
+        if provided_entry_has_service(env, provided[i], service, at)? { return .Some(i) }
     }
     .None
 }
@@ -96,7 +125,23 @@ pub fn layer_state_key(provider_index: u64, field_index: u64) -> str { "@ls:$pro
 
 pub fn layer_param_key(provider_index: u64, param_index: u64) -> str { "@lp:$provider_index:$param_index" }
 
-priv fn collect_evidence_state_sig(env: Env, sig: blood.Sig, mut s: State, r: Request, provided: Vec<Provided>, i: u64, layer: blood.SlotPath, origin: std.meta.Expr, mut args: Vec<CArg>) fails { blood.Rejected, blood.Unsupported } {
+/// Visited provider-slot set for one call's state-argument walk (inline up to 64 slots).
+priv struct ProviderSeen { priv lo: u64 = 0, priv hi: Vec<bool> = [] }
+
+priv fn provider_seen_insert(mut seen: ProviderSeen, i: u64, total: u64) -> bool {
+    if i < 64 {
+        let bit = 1u64 << i
+        if (seen.lo & bit) != 0 { return false }
+        seen.lo |= bit
+        return true
+    }
+    if seen.hi.len() == 0 { seen.hi = Vec.filled(total - 64, false) }
+    if seen.hi[i - 64] { return false }
+    seen.hi[i - 64] = true
+    true
+}
+
+priv fn collect_evidence_state_sig(env: Env, sig: blood.Sig, mut s: State, r: Request, provided: Vec<Provided>, i: u64, layer: blood.SlotPath, origin: std.meta.Expr, mut args: Vec<CArg>, mut seen: ProviderSeen) fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     let blood.SigNode.Layer { needs, state, .. } = sig.node else { return }
     for fi in 0..state.len() {
@@ -105,17 +150,24 @@ priv fn collect_evidence_state_sig(env: Env, sig: blood.Sig, mut s: State, r: Re
         args.push(CArg { value: read, access: blood.Binder.View })
     }
     for q in blood_needs(env, layer, needs, at)? {
-        collect_evidence_state_args(env, mut s, r, provided, i, q, origin, mut args)?
+        collect_evidence_state_in(env, mut s, r, provided, i, q, origin, mut args, mut seen)?
     }
 }
 
-/// Append `Binder.View` state locals along `service`'s provider chain (pre-order).
-pub fn collect_evidence_state_args(env: Env, mut s: State, r: Request, provided: Vec<Provided>, upto: u64, service: blood.SlotPath, origin: std.meta.Expr, mut args: Vec<CArg>) fails { blood.Rejected, blood.Unsupported } {
+priv fn collect_evidence_state_in(env: Env, mut s: State, r: Request, provided: Vec<Provided>, upto: u64, service: blood.SlotPath, origin: std.meta.Expr, mut args: Vec<CArg>, mut seen: ProviderSeen) fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
-    let found = provider_index(env, provided, upto, service, at)?
-    let Option.Some(i) = found else { return }
+    let Option.Some(i) = provider_index(env, provided, upto, service, at)? else { return }
+    // A provider slot's transitive needs depend only on `0..i`, so skipping revisits matches
+    // `blood.cfg.evidence_state_plan`'s first-visit pre-order over shared stateful `EvidenceId`s.
+    if !provider_seen_insert(mut seen, i, provided.len()) { return }
     let layer = provided[i].path
-    collect_evidence_state_sig(env, nominal_sig_view(env, layer, at)?, mut s, r, provided, i, layer, origin, mut args)?
+    collect_evidence_state_sig(env, nominal_sig_view(env, layer, at)?, mut s, r, provided, i, layer, origin, mut args, mut seen)?
+}
+
+/// Append `Binder.View` state locals along `service`'s provider DAG (first-visit pre-order).
+pub fn collect_evidence_state_args(env: Env, mut s: State, r: Request, provided: Vec<Provided>, upto: u64, service: blood.SlotPath, origin: std.meta.Expr, mut args: Vec<CArg>) fails { blood.Rejected, blood.Unsupported } {
+    let seen = ProviderSeen {}
+    collect_evidence_state_in(env, mut s, r, provided, upto, service, origin, mut args, mut seen)?
 }
 
 /// Maximum expansion visits (and emitted providers) allowed while flattening one bundle DAG.
@@ -300,10 +352,11 @@ pub fn provider_needs(env: Env, p: blood.SlotPath, at: blood.Site) -> Vec<blood.
     match sig.node { blood.SigNode.Layer { needs } => blood_needs(env, p, needs, at)?, _ => [] }
 }
 
-/// Foreign (`extern service`) needs of layer `p`, in the caller's slot frame. `blood_needs` omits
-/// non-evidence services, so `provide_order_indices` uses this to place any sibling
-/// `extern service` (including one in a hash-sorted `bundle`) before a layer whose steps call it.
-priv fn provider_foreign_needs(
+/// Foreign (`extern service`) and `std.Unsafe` needs of layer `p`, in the caller's slot frame.
+/// `blood_needs` omits non-evidence services, so `provide_order_indices` uses this to place any
+/// sibling `extern service` (including one in a hash-sorted `bundle`) or `std.Unsafe` before a
+/// layer whose steps require it.
+priv fn provider_non_evidence_needs(
     env: Env,
     p: blood.SlotPath,
     at: blood.Site,
@@ -313,7 +366,7 @@ priv fn provider_foreign_needs(
     let out: Vec<blood.SlotPath> = []
     for n in needs {
         let q = need_path(env, p, n, at)?
-        if service_is_foreign(env, q) { out.push(q) }
+        if service_is_foreign(env, q) || provide_is_std_unsafe(env, q, at)? { out.push(q) }
     }
     out
 }
@@ -416,7 +469,7 @@ pub fn provide_order_indices(
                 Option.None => if !outside_meets(env, r, q, at)? { fail reject(at, blood.Code.MissingProvider, [blood.DiagArg.Def { slot: ps[i].path.clone() }, blood.DiagArg.Def { slot: q.clone() }]) }
             }
         }
-        for q in provider_foreign_needs(env, ps[i].path, at)? {
+        for q in provider_non_evidence_needs(env, ps[i].path, at)? {
             if chain_link_cached(env, ps, written, i, q, at, mut provided)? is .Some(value)
                 && !row.contains(value)
             {
@@ -501,6 +554,12 @@ pub fn service_evidence(env: Env, mut s: State, provided: Vec<Provided>, upto: u
 /// `provide` could not attain is refused naming that layer (`reach_attained`), and a chain deeper
 /// than `PROVIDE_EV_MAX_DEPTH` is refused with its service, depth, and limit.
 priv fn service_evidence_via(env: Env, mut s: State, provided: Vec<Provided>, upto: u64, root: blood.SlotPath, service: blood.SlotPath, via: Option<blood.SlotPath>, callee: Option<u32>, depth: u32, at: blood.Site) -> blood.EvidenceId fails { blood.Rejected, blood.Unsupported } {
+    let steps = 0u64
+    let memo: Vec<Option<(blood.EvidenceId, u32)>> = []
+    service_evidence_via_in(env, mut s, provided, upto, root, service, via, callee, depth, false, at, mut steps, mut memo)?.0
+}
+
+priv fn service_evidence_via_in(env: Env, mut s: State, provided: Vec<Provided>, upto: u64, root: blood.SlotPath, service: blood.SlotPath, via: Option<blood.SlotPath>, callee: Option<u32>, depth: u32, share_roots: bool, at: blood.Site, mut steps: u64, mut memo: Vec<Option<(blood.EvidenceId, u32)>>) -> (blood.EvidenceId, u32) fails { blood.Rejected, blood.Unsupported } {
     // A trait op's `needs` and a provider layer's own `needs` reach here without a
     // `reach_require`, so this path must refuse an unforwardable service itself: a
     // `par_map` / `par_for` worker may forward only a `shareable` Blood service.
@@ -516,17 +575,40 @@ priv fn service_evidence_via(env: Env, mut s: State, provided: Vec<Provided>, up
     match found {
         Option.Some(i) => {
             reach_attained_record(env, mut s, provided, i, via, at)?
+            if i < memo.len() && memo[i] is Option.Some((id, height)) {
+                if height > PROVIDE_EV_MAX_DEPTH - depth {
+                    fail service_depth_refusal(env, root, depth.to_u64() + height.to_u64(), at)
+                }
+                return (id, height)
+            }
+            if steps <= blood.EVIDENCE_MEMO_AFTER { steps += 1 }
             let layer = provided[i].path
-            let wanted = match nominal_sig_view(env, layer, at)?.node { blood.SigNode.Layer { needs } => blood_needs(env, layer, needs, at)?, _ => fail missing(at, blood.Construct.Provide) }
-            let inner: Vec<blood.EvidenceId> = if wanted.len() == 0 { [] } else {
+            let (wanted, has_state) = match nominal_sig_view(env, layer, at)?.node {
+                blood.SigNode.Layer { needs, state, .. } => (blood_needs(env, layer, needs, at)?, state.len() != 0)
+                _ => fail missing(at, blood.Construct.Provide)
+            }
+            let inner: Vec<blood.EvidenceId> = Vec.with_capacity(wanted.len())
+            let height = 0u32
+            if wanted.len() != 0 {
                 let need_of: Option<blood.SlotPath> = .Some(layer.clone())
-                [service_evidence_via(env, mut s, provided, i, root, q, need_of, .None, depth + 1, at)? for q in wanted]
+                for q in wanted {
+                    let (cid, ch) = service_evidence_via_in(env, mut s, provided, i, root, q, need_of, .None, depth + 1, share_roots, at, mut steps, mut memo)?
+                    inner.push(cid)
+                    if ch + 1 > height { height = ch + 1 }
+                }
             }
             let id: blood.EvidenceId = blood.Ordinal.of(s.b.g.evidence.len())
             s.b.g.evidence.push(blood.Evidence.Impl { slot: layer.clone(), args: [], inner })
-            id
+            // Share stateful provider slots from the first visit whenever they can be revisited,
+            // so `EvidenceId` equality matches provider-slot identity (distinct nested `provide`
+            // slots stay distinct `EvidenceId`s).
+            if (has_state && (depth > 0 || share_roots)) || steps > blood.EVIDENCE_MEMO_AFTER {
+                if memo.len() == 0 { memo = Vec.filled(provided.len(), .None) }
+                memo[i] = Option.Some((id, height))
+            }
+            (id, height)
         }
-        .None => own_need_evidence(env, mut s, service, callee, at)?
+        .None => (own_need_evidence(env, mut s, service, callee, at)?, 0u32)
     }
 }
 
@@ -950,9 +1032,14 @@ pub fn call_needs(env: Env, mut s: State, r: Request, t: Target, needs: Vec<bloo
     let at = site(r.expr)
     let w = NeedsWiring {}
     let callee = blood.row_at(env.sigs, t.path)
-    for q in blood_needs(env, t.path, needs, at)? {
-        w.evidence.push(service_evidence_via(env, mut s, r.provided, r.provided.len(), q, q, .None, callee, 0, at)?)
-        collect_evidence_state_args(env, mut s, r, r.provided, r.provided.len(), q, r.expr, mut w.args)?
+    let wanted = blood_needs(env, t.path, needs, at)?
+    let share_roots = wanted.len() > 1
+    let steps = 0u64
+    let memo: Vec<Option<(blood.EvidenceId, u32)>> = []
+    let seen = ProviderSeen {}
+    for q in wanted {
+        w.evidence.push(service_evidence_via_in(env, mut s, r.provided, r.provided.len(), q, q, .None, callee, 0, share_roots, at, mut steps, mut memo)?.0)
+        collect_evidence_state_in(env, mut s, r, r.provided, r.provided.len(), q, r.expr, mut w.args, mut seen)?
     }
     call_record_deferred_non_blood(env, mut s, r.provided, t.path, needs, r.in_region, at)?
     w
@@ -998,6 +1085,7 @@ priv fn call_record_deferred_non_blood_work(env: Env, mut s: State, provided: Ve
     // BFS so direct `needs` (`via = None`) and shallower transitive paths settle before deeper ones.
     let seen_blood: Vec<bool> = Vec.filled(provided.len(), false)
     let seen_non_blood: Vec<bool> = Vec.filled(provided.len(), false)
+    let seen_scope: Vec<bool> = Vec.filled(provided.len(), false)
     let head: u64 = 0
     loop {
         if head >= work.len() { break }
@@ -1016,13 +1104,29 @@ priv fn call_record_deferred_non_blood_work(env: Env, mut s: State, provided: Ve
         // non-evidence services after recording them, and track blood/non-blood visits separately
         // so a marker edge to a multi-service layer cannot suppress a later evidence expansion.
         if !sig.takes_evidence() {
+            // `LazyCap` blocks inspect every matching provider in `0..upto`; `ForkScope` lifetime
+            // blocks apply only to the innermost match below the consuming layer (or `upto` for a
+            // direct need), tracked separately from `seen_non_blood` so a provider checked with
+            // `LazyCapOnly` is still checked when innermost for another marker or consumer.
+            let scope_upto = match via_idx {
+                .Some(vi) => if vi < upto { vi } else { upto }
+                .None => upto
+            }
+            let saw_match = false
             for k in 0..upto {
                 let i = upto - 1 - k
-                if seen_non_blood[i] { continue }
-                if !effect_contains(env, provided_entry_services(env, provided[i], at)?, work[head].1, at)? { continue }
+                if (saw_match || i >= scope_upto) && seen_non_blood[i] { continue }
+                if !provided_entry_has_service(env, provided[i], work[head].1, at)? { continue }
+                let innermost = i < scope_upto && !saw_match
+                if innermost {
+                    saw_match = true
+                    if seen_scope[i] { continue }
+                    seen_scope[i] = true
+                }
                 seen_non_blood[i] = true
+                let filter: ReachFilter = if innermost { .All } else { .LazyCapOnly }
                 try {
-                    service_reach_attained_via(env, mut s, provided, i, via_idx, at)?
+                    service_reach_attained_via(env, mut s, provided, i, via_idx, at, filter)?
                 } catch {
                     blood.Rejected { diags } => return .Some((root, diags))
                     _ => ?
@@ -1048,11 +1152,11 @@ priv fn call_record_deferred_non_blood_work(env: Env, mut s: State, provided: Ve
     .None
 }
 
-priv fn service_reach_attained_via(env: Env, mut s: State, provided: Vec<Provided>, i: u64, via_idx: Option<u64>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+priv fn service_reach_attained_via(env: Env, mut s: State, provided: Vec<Provided>, i: u64, via_idx: Option<u64>, at: blood.Site, filter: ReachFilter) fails { blood.Rejected, blood.Unsupported } {
     let via: Option<blood.SlotPath> = match via_idx {
         .Some(vi) => .Some(provided[vi].path.clone())
         .None => .None
     }
-    reach_attained_record(env, mut s, provided, i, via, at)?
+    reach_attained_record(env, mut s, provided, i, via, at, filter)?
 }
 

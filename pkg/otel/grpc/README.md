@@ -18,8 +18,9 @@ configuration. Blood's TLS implementation is unaudited.
 
 `Config.call_options()` checks both literal and environment settings. It rejects non-positive
 explicit durations and ASCII-lowercases each key before calling `grpc.Metadata.append`.
-Duplicate keys retain their order. Only text metadata is supported: reserved names, `-bin`
-keys and invalid values fail with `otel.Error.InvalidConfig`.
+Duplicate keys retain their order. When no caller header sets `user-agent` (case-insensitively),
+`call_options()` appends `user-agent` set to `otel.USER_AGENT`. Only text metadata is supported:
+reserved names, `-bin` keys and invalid values fail with `otel.Error.InvalidConfig`.
 
 ## Exporter
 
@@ -39,8 +40,24 @@ Calls on one channel are sequential. Empty top-level inputs skip the RPC. Each n
 export makes at most one unary call, without retries. Configuration and codec errors are
 `otel.Error`; RPC failures propagate the original `grpc.Status`.
 
+## Propagation
+
+- `inject_trace_context(ctx, mut metadata)` / `extract_trace_context(metadata)`
+- `inject_baggage(bag, mut metadata)` / `extract_baggage(metadata)`
+
+`inject_trace_context` replaces any existing `traceparent` entries, sets `tracestate` when
+non-empty, and removes stale `tracestate` entries when empty. `extract_trace_context` returns
+`.None` when `traceparent` is missing, duplicated, or malformed, merges multiple `tracestate`
+entries in order with `,`, and falls back to `otel.TraceState.empty()` on malformed `tracestate`.
+`inject_baggage` is a no-op when `bag` is empty and otherwise replaces existing `baggage` entries
+(removing existing entries if a non-empty `bag` encodes to `""`, such as an oversized first member).
+`extract_baggage` merges multiple `baggage` entries in order via `otel.Baggage.Parser` under the
+cumulative raw-byte cap. Metadata write errors fail with `otel.Error.Encode` without echoing values.
+
 ## Capabilities
 
-`Config.from_env` needs `std.sys.Env`. Export needs `std.sys.Net`, `std.sys.Poll` and
-`std.sys.Clock`. The package declares `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random` and
-`Scheduler` for `otel` and `grpc`. Only the loopback tests use `http` directly.
+`Config.from_env` needs `std.sys.Env`. Export needs `std.sys.Net`, `std.sys.Poll`,
+`std.sys.Clock` and `tls.Tls` (`tls.Tls` has no default layer; provide `tls.Disabled` for
+cleartext channels, or a TLS backend such as `tls.Unaudited` (unaudited) for TLS). The package
+declares `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random` and `Scheduler` for `otel`, `grpc` and
+`tls`. Only the loopback tests use `http` directly.

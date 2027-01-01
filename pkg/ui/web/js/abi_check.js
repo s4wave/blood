@@ -45,7 +45,7 @@ function parsePackedStruct(src, name) {
   for (const raw of m[1].split('\n')) {
     const line = raw.replace(/\/\/.*$/, '').trim()
     if (!line) continue
-    const fm = line.match(/^([a-z0-9_]+)\s*:\s*([a-z0-9_]+)/)
+    const fm = line.match(/^(?:pub\s+)?([a-z0-9_]+)\s*:\s*([a-z0-9_]+)/)
     assert.ok(fm, `Unrecognized field in ${name}: ${line}`)
     const spec = SCALAR_LAYOUT[fm[2]]
     assert.ok(spec, `Unsupported scalar type ${fm[2]} in ${name}.${fm[1]}`)
@@ -142,6 +142,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.FLAG_QUIT, surfConsts.get('FLAG_QUIT'))
   assert.equal(abi.FLAG_HAS_FOCUS_VALUE, surfConsts.get('FLAG_HAS_FOCUS_VALUE'))
   assert.equal(abi.FLAG_MODAL, surfConsts.get('FLAG_MODAL'))
+  assert.equal(abi.FLAG_UNCHANGED, surfConsts.get('FLAG_UNCHANGED'))
   assert.equal(abi.SURFACE_VISIBLE, surfConsts.get('SURFACE_VISIBLE'))
   assert.equal(abi.SURFACE_OVERLAY, surfConsts.get('SURFACE_OVERLAY'))
   assert.equal(abi.CTRL_OVERLAY, surfConsts.get('CTRL_OVERLAY'))

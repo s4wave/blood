@@ -58,7 +58,7 @@ pub fn c_join(parts: Vec<str>) -> str { let s: str = ""; push_join(mut s, parts)
 /// place holds. Its one field, the buffer handle, is at the record's address; an empty list's
 /// null header is never read, since the count is 0.
 pub fn c_argv_items(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, str) fails { BodyGap } {
-    if !argv_list(m, place_type(c.f, place)) { slice_slot_parts(mut out, mut fe, c, m, mut memo, place)? } else {
+    if !argv_list(m, place_ty(c.f, place)) { slice_slot_parts(mut out, mut fe, c, m, mut memo, place)? } else {
         let (p, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
         let n = fresh_tmp(mut fe)
         let (h, l, _): (str, str, str) = buf_handle_load(mut out, fe, "cav$n", p)
@@ -198,13 +198,23 @@ pub fn c_release_blocks(mut out: str, fe: FnEmitter, s: CSite) {
 /// Single-pass UTF-8 check over every mut StringPool tail appended by a C call; traps
 /// utf8_boundary on invalid UTF-8 before any StringPool.get can read the bytes. C's bytes enter
 /// Blood unvalidated without the helper, so an unbound one is the gap, never a fallback symbol
-/// nothing declares. The live length sits at [[BYTES_LEN_OFFSET]] (`Bytes.len` after the 24-byte `buf<u8>`).
+/// nothing declares. The live length sits at [[BUF_LEN_OFFSET]].
 pub fn c_validate_strpools(mut out: str, mut fe: FnEmitter, m: BirModule, memo: EmitMemo, s: CSite) fails { BodyGap } {
     if s.pools.len() == 0 { return }
     let rt_utf8: str = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+    let tpl: str = "  %spnlenp_~n = getelementptr inbounds i8, ptr ~0, i64 ~3\n"
+    tpl.push("  %spnlen_~n = load i64, ptr %spnlenp_~n, align 8\n")
+    tpl.push("  %spgt_~n = icmp ugt i64 %spnlen_~n, ~1\n")
+    tpl.push("  br i1 %spgt_~n, label %spchk_~n, label %spok_~n\n")
+    tpl.push("spchk_~:  %sphdr_~n = load ptr, ptr ~0, align ~p\n")
+    tpl.push("  %spdata_~n = getelementptr inbounds i8, ptr %sphdr_~n, i64 ~1\n")
+    tpl.push("  %spdelta_~n = sub i64 %spnlen_~n, ~1\n")
+    tpl.push("  %spaddr_~n = ptrtoint ptr %spdata_~n to i64\n")
+    tpl.push("  %spv_~n = call fastcc i1 ~2(i64 %spaddr_~n, i64 %spdelta_~n)\n")
+    tpl.push("  br i1 %spv_~n, label %spok_~n, label %spbad_~n\nspbad_~:")
     for sp in s.pools {
         let id = sp.id
-        emit_ir4(mut out, fe, "  %spnlenp_~n = getelementptr inbounds i8, ptr ~0, i64 ~3\n  %spnlen_~n = load i64, ptr %spnlenp_~n, align 8\n  %spgt_~n = icmp ugt i64 %spnlen_~n, ~1\n  br i1 %spgt_~n, label %spchk_~n, label %spok_~n\nspchk_~:  %sphdr_~n = load ptr, ptr ~0, align ~p\n  %spdata_~n = getelementptr inbounds i8, ptr %sphdr_~n, i64 ~1\n  %spdelta_~n = sub i64 %spnlen_~n, ~1\n  %spaddr_~n = ptrtoint ptr %spdata_~n to i64\n  %spv_~n = call fastcc i1 ~2(i64 %spaddr_~n, i64 %spdelta_~n)\n  br i1 %spv_~n, label %spok_~n, label %spbad_~n\nspbad_~:", id, sp.ptr, sp.old_len, rt_utf8, ir_id("", BYTES_LEN_OFFSET))
+        emit_ir4(mut out, fe, tpl, id, sp.ptr, sp.old_len, rt_utf8, ir_id("", BUF_LEN_OFFSET))
         inst_trap(mut out, mut fe, "utf8_boundary")
         emit_ir0(mut out, fe, "spok_~:", id)
     }
@@ -216,7 +226,7 @@ pub fn c_validate_strpools(mut out: str, mut fe: FnEmitter, m: BirModule, memo: 
 priv enum CtxArg { Plain, Env { cb: u64 }, Null }
 
 priv fn c_arg_is_ffi_ctx(c: FnCtx, m: BirModule, arg: BirCallArg) -> bool {
-    is_ffi_ctx_ty(m, match arg { BirCallArg.ByValue { reg, .. } => body_reg_ty(c, reg), BirCallArg.ByPlace { place, .. } => place_type(c.f, place) })
+    is_ffi_ctx_ty(m, match arg { BirCallArg.ByValue { reg, .. } => body_reg_ty(c, reg), BirCallArg.ByPlace { place, .. } => place_ty(c.f, place) })
 }
 
 priv fn sig_is_ctx_param(sig: CSignature, i: u64) -> bool {
@@ -549,7 +559,18 @@ priv fn c_objc_block_make(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
 
 priv struct CCbCtxPlan { priv ctx_of_cb: Vec<bool>, priv ctx_owner: Vec<CtxArg> }
 
-priv struct CCalleeSpec { priv callee: str, priv ret_word: Option<CB32Word> }
+@derive(Copy)
+priv enum WasmHostGate { Skip, Guard }
+
+/// Unframed `RT_SIGS` runtime entry points called through `CCall` that stay inside the active
+/// wasm32 instance latch (neither calls `@__blood_wasm_enter` or `@__blood_wasm_leave`).
+/// Framed `@c_fn` hooks in `INTERNAL_EXPORT_HOOKS` (such as `blood_rt_profile_exit`) stay excluded
+/// because their export frame expects latch bit 0 cleared on entry.
+priv fn wasm_unframed_rt_callee(sym: str) -> bool {
+    sym == "blood_rt_run_job" || sym == "__blood_rt_thread_init"
+}
+
+priv struct CCalleeSpec { priv callee: str, priv ret_word: Option<CB32Word>, priv wasm_gate: WasmHostGate }
 
 @derive(Copy)
 priv struct CCallMeta {
@@ -800,7 +821,19 @@ priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut 
     push_join(mut callee, s.operands)
     callee.push(")")
     if fn_ptr.len() == 0 && is_setjmp_sym(callee_sym) { callee.push(" returns_twice") }
-    CCalleeSpec { callee, ret_word }
+    // Allow re-entry across user host imports and linked C calls; built-in runtime C primitives
+    // in C_RT_SIG_SPECS and unframed in-runtime RT_SIGS callees stay inside the active latch.
+    let wasm_gate: WasmHostGate = if target_is_wasm(c.target)
+        && !c.f.signal_safe
+        && (fn_ptr.len() > 0
+            || sig.callbacks.len() > 0
+            || (c_rt_sig_index(callee_sym) is .None && !wasm_unframed_rt_callee(callee_sym)))
+    {
+        WasmHostGate.Guard
+    } else {
+        WasmHostGate.Skip
+    }
+    CCalleeSpec { callee, ret_word, wasm_gate }
 }
 
 priv fn c_cb_fail_dst(c: FnCtx, m: BirModule, s: CSite, dst: u32, ret: CRet) -> Option<u32> fails { BodyGap } {
@@ -824,10 +857,17 @@ priv fn c_ret_is_bool(c: FnCtx, m: BirModule, abi: AbiMemo, dst: u32, cb_fail_ds
 @derive(Copy)
 priv struct CCallEmitCtx { priv c: view FnCtx, priv m: view BirModule, priv ret: view CRet, priv meta: view CCallMeta, priv res: view str }
 
+priv fn c_emit_wasm_host_leave(mut out: str, fe: FnEmitter, leave_id: Option<u64>) {
+    if leave_id is .Some(id) {
+        emit_ir0(mut out, fe, "  call void @__blood_wasm_host_leave(i32 %whprev_~n)\n", id)
+    }
+}
+
 priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: CCallEmitCtx, spec: CCalleeSpec, ret_stk: str) fails { BodyGap } {
     let CCallEmitCtx { c, m, ret, meta, res } = ctx
     let callee: view str = spec.callee
     let call_id = meta.call_id
+    let leave_id: Option<u64> = if spec.wasm_gate is WasmHostGate.Guard { .Some(call_id) } else { .None }
     match ret {
         CRet.Void => emit_ir1(mut out, fe, "  call void ~0\n", 0, callee)
         CRet.Int { scalar } | CRet.Float { scalar } => {
@@ -852,7 +892,7 @@ priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ct
                 emit_ir4(mut out, fe, "  %cbraw_~n = call ~0~1 ~2\n  ~3 = icmp ne ~1 %cbraw_~n, 0\n", call_id, attr, llvm_scalar(scalar), callee, res)
             } else { emit_ir4(mut out, fe, "  ~0 = call ~1~2 ~3\n", 0, res, attr, llvm_scalar(scalar), callee) }
         }
-        CRet.StructVal { def } => c_agg_result(mut out, mut fe, c, m, mut memo, meta.dst, def, ret_stk, callee)?
+        CRet.StructVal { def } => return c_agg_result(mut out, mut fe, c, m, mut memo, meta.dst, def, ret_stk, callee, leave_id)?
         CRet.TargetInt { kind, signed } => {
             // The target's C integer, widened back to the word its `std.ffi` wrapper's cell holds.
             let scalar = c_target_int_scalar(c.target, kind, signed)
@@ -865,8 +905,11 @@ priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ct
                 emit_ir2(mut out, fe, "  ~0 = ~1 i32 %ctr_~n to i64\n", call_id, res, if signed { "sext" } else { "zext" })
             }
         }
-        _ => c_ptr_result(mut out, mut fe, c, m, mut memo, meta.dst, ret, callee)?
+        // Pointer and nullable C-string results emit `host_leave` immediately after `call ptr`,
+        // before null checks, UTF-8 validation, or string-copy allocation.
+        _ => return c_ptr_result(mut out, mut fe, c, m, mut memo, meta.dst, ret, callee, leave_id)?
     }
+    c_emit_wasm_host_leave(mut out, fe, leave_id)
 }
 
 priv fn c_emit_fail_gate(mut out: str, fe: FnEmitter, target: LlvmTarget, s: CSite, ret: CRet, meta: CCallMeta, res: str, ceok: str, ret_word: Option<CB32Word>) -> str {
@@ -1040,7 +1083,14 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let ret_bool = c_ret_is_bool(c, m, memo.abi, dst, cb_fail_dst)
     let meta = CCallMeta { dst, call_id, ret_bool, fallible_strings, struct_ret, target_int_ret, cb_fail_dst, errno, errno_scalar }
     let emit_ctx = CCallEmitCtx { c, m, ret: sig.ret, meta, res }
+    let wasm_gate = spec.wasm_gate
+    if wasm_gate is WasmHostGate.Guard {
+        emit_ir0(mut out, fe, "  %whprev_~n = call i32 @__blood_wasm_host_enter()\n", call_id)
+    }
     c_emit_call_inst(mut out, mut fe, mut memo, emit_ctx, spec, ret_stk)?
+    if wasm_gate is WasmHostGate.Guard {
+        push_wasm_host_latch_decls(mut fe.traps, c.rt_mode)
+    }
     let ceok: str = if fallible_strings { "%ceok_$call_id" } else { "" }
     let merged_buf: str = if !fallible_strings { "" } else if cb_fail_dst is Option.Some || (target_int_ret && !target_int_scalar) { "%ccres_m_$call_id" } else { reg_ssa(fe, dst) }
     let merged: view str = if fallible_strings { merged_buf } else { res }

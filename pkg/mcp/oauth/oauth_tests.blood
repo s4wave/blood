@@ -213,6 +213,82 @@ test "PRM and AS metadata validation checks resource, exact issuer, and S256" {
     )
 }
 
+test "PRM discovery candidates match root-fallback origin and reject mismatches" {
+    let cands = protected_resource_metadata_candidates("http://localhost:51417/mcp")?
+    assert cands == [
+        MetadataCandidate {
+            url: "http://localhost:51417/.well-known/oauth-protected-resource/mcp",
+            expected_resource: "http://localhost:51417/mcp",
+        },
+        MetadataCandidate {
+            url: "http://localhost:51417/.well-known/oauth-protected-resource",
+            expected_resource: "http://localhost:51417",
+        },
+    ]
+
+    let norm = protected_resource_metadata_candidates(
+        "HTTPS://MCP.Example.com:443/public/mcp/?foo=1#frag",
+    )?
+    assert norm == [
+        MetadataCandidate {
+            url: "https://mcp.example.com/.well-known/oauth-protected-resource/public/mcp",
+            expected_resource: "https://mcp.example.com/public/mcp",
+        },
+        MetadataCandidate {
+            url: "https://mcp.example.com/.well-known/oauth-protected-resource",
+            expected_resource: "https://mcp.example.com",
+        },
+    ]
+
+    let root_only = protected_resource_metadata_candidates("https://example.com:8443/?a=b#c")?
+    assert root_only == [
+        MetadataCandidate {
+            url: "https://example.com:8443/.well-known/oauth-protected-resource",
+            expected_resource: "https://example.com:8443",
+        },
+    ]
+
+    // auth/metadata-var2: root fallback returns the bare origin as `resource`.
+    let root_prm = "{\"resource\":\"http://localhost:51417\","
+    root_prm.push("\"authorization_servers\":[\"http://localhost:51416/tenant1\"]}")
+    let parsed = parse_protected_resource_metadata(root_prm, cands[1].expected_resource)?
+    assert parsed.resource == "http://localhost:51417"
+    assert parsed.authorization_servers == ["http://localhost:51416/tenant1"]
+    assert_err_kind(
+        try parse_protected_resource_metadata(root_prm, cands[0].expected_resource),
+        .ResourceMismatch,
+    )
+
+    // Path-qualified PRM matches only the path-inserted candidate, not the root fallback.
+    let path_prm = "{\"resource\":\"http://localhost:51417/mcp\","
+    path_prm.push("\"authorization_servers\":[\"http://localhost:51416\"]}")
+    assert (try parse_protected_resource_metadata(path_prm, cands[0].expected_resource)) is .Ok
+    assert_err_kind(
+        try parse_protected_resource_metadata(path_prm, cands[1].expected_resource),
+        .ResourceMismatch,
+    )
+
+    // auth/resource-mismatch: cross-origin, wrong port, and sibling path are always rejected.
+    let bad_resources: Vec<str> = [
+        "https://evil.example.com/mcp",
+        "http://localhost:51418/mcp",
+        "http://localhost:51418",
+        "http://localhost:51417/other",
+    ]
+    for i in 0..bad_resources.len() {
+        let res = bad_resources[i]
+        let doc = "{\"resource\":\"$res\",\"authorization_servers\":[\"http://localhost:51416\"]}"
+        assert_err_kind(
+            try parse_protected_resource_metadata(doc, cands[0].expected_resource),
+            .ResourceMismatch,
+        )
+        assert_err_kind(
+            try parse_protected_resource_metadata(doc, cands[1].expected_resource),
+            .ResourceMismatch,
+        )
+    }
+}
+
 test "client registration prefers pre-registered then CIMD then DCR" {
     assert (try validate_cimd_url("https://app.example.com/oauth/client.json")) is .Ok
     assert_err_kind(try validate_cimd_url("http://localhost/client.json"), .InvalidUrl)

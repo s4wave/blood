@@ -156,8 +156,8 @@ sampled crashed disk dumps via `--dump-dir`):
   (22 `sometimes` sites), and `std.tape.ShrinkCursor`. Covers `INSERT`,
   `INSERT OR REPLACE`, `UPDATE`, `DELETE` (including 4.5 KiB overflow payloads),
   `BEGIN`/`COMMIT`/`ROLLBACK`, nested `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`,
-  `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`FULL`, plus
-  `NORMAL` in `WAL` mode), `PRAGMA fullfsync`, `PRAGMA cache_size` (down to 10
+  `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`EXTRA` in
+  `DELETE` mode; `FULL` and `NORMAL` in `WAL` mode), `PRAGMA fullfsync`, `PRAGMA cache_size` (down to 10
   pages; `spill_cache` tracks `PRAGMA page_count >= 12` as a proxy), `PRAGMA wal_checkpoint`
   (`PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`), `VACUUM MAIN`, clean reopen,
   injected `EIO`/`ENOSPC`/`EINTR`/short-write faults, mid-operation `SimOp.Cut`
@@ -218,13 +218,14 @@ are tracked separately (alongside `fault_eio_or_enospc`).
 `tools/bsqlite-trust/oracle/` holds the standalone SQLite interop and crash
 oracle (`acid.sh`, driving the pure-Blood `bsqlite.acid` package in
 `oracle/acid/` inside a disposable workspace like `dst_pkg` and `fuzz_pkg`),
-the WAL/query oracle scripts (`gen_oracle.sh`, `oracle.sh`, `wal_oracle.sh`),
-and the pinned SQLite fetcher and Linux sync-count check (`bench_acid_fetch.sh`,
-`sync.sh`; see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
-`acid.sh`, `bench_acid_fetch.sh`, and `sync.sh` read the pinned SQLite
+plus the query lists (`queries.txt`, `wal_queries.txt`) and `sqlite.pin`.
+The WAL/query oracle (`gen-oracle`, `oracle [--wal]`), pinned SQLite fetcher
+(`fetch-oracle`), and Linux sync-count check (`sync`) live in
+`blood-dev bsqlite-trust` (see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
+`acid.sh`, `fetch-oracle`, and `sync` read the pinned SQLite
 release (version, amalgamation name, SHA-256,
 `sqlite3.c` SHA3-256, and source ID) from `oracle/sqlite.pin`;
-`gen_oracle.sh`, `oracle.sh`, and `wal_oracle.sh` invoke `sqlite3` from `PATH`.
+`gen-oracle` and `oracle` invoke `sqlite3` from `PATH`.
 
 ```sh
 sh tools/bsqlite-trust/oracle/acid.sh --build-only

@@ -95,7 +95,7 @@ pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: s
         c.eof = true;
         return 0u64
     };
-    let fd: std.os.Fd = std.os.from_raw(raw);
+    let fd: std.os.Fd = wrap_fd_raw(raw)
     let got: std.Result<u64, i32> = if std.rt.task_polls_here() {
         loop {
             let fds: std.os.PollBatch = std.os.poll_batch(raw, std.os.POLLIN);

@@ -406,8 +406,9 @@ priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher ne
     };
     if mask != 0u8 { linux_live_watchers_inc(tbl) };
     if tid != 0u64 { let _ = linux_flush_deferred_locked(tbl, tid, 0u8) };
+    let owned: std.os.Fd = provide { std.os.Libc } { std.os.from_raw(ep) }
     std.sys.SignalWatcher {
-        fd: std.Option.Some { value: std.os.from_raw(ep) },
+        fd: std.Option.Some { value: move owned },
         mask,
         mock_id: 0u64,
         owner_tid: tid,

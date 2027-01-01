@@ -56,20 +56,56 @@ pub fn canonical_resource_uri(resource_url: str) -> str fails { Error } {
     format_canonical_resource(u)
 }
 
+/// One RFC 9728 Protected Resource Metadata discovery URL paired with the `resource` identifier it
+/// must match under RFC 9728 Section 3.3.
+@derive(Eq, Show)
+pub struct MetadataCandidate {
+    /// Well-known metadata URL to fetch.
+    pub url: str
+    /// Canonical `resource` URI to pass as `expected_resource` to
+    /// `parse_protected_resource_metadata`.
+    pub expected_resource: str
+}
+
+/// Builds RFC 9728 Protected Resource Metadata discovery candidates in MCP `2026-07-28` priority
+/// order, pairing each well-known URL with its RFC 9728 Section 3.3 `expected_resource`.
+///
+/// Strips query parameters, fragments, and trailing path slashes. For URLs with a non-root path,
+/// returns the path-inserted `/.well-known/oauth-protected-resource/<path>` candidate (expecting
+/// `<origin>/<path>`) followed by the root `/.well-known/oauth-protected-resource` fallback
+/// (expecting the canonical `<origin>`, with no path or trailing slash).
+pub fn protected_resource_metadata_candidates(
+    resource_url: str,
+) -> Vec<MetadataCandidate> fails { Error } {
+    let u = parse_http_url(resource_url, true, "resource URL")?
+    let origin = format_origin(u)
+    let path = trim_trailing_slashes(u.path)
+    let out: Vec<MetadataCandidate> = []
+    if !path.is_empty() {
+        out.push(MetadataCandidate {
+            url: "$origin/.well-known/oauth-protected-resource$path",
+            expected_resource: "$origin$path",
+        })
+    }
+    out.push(MetadataCandidate {
+        url: "$origin/.well-known/oauth-protected-resource",
+        expected_resource: origin,
+    })
+    out
+}
+
 /// Builds RFC 9728 Protected Resource Metadata discovery URLs in MCP `2026-07-28` priority order.
 ///
 /// Strips query parameters and fragments. For URLs with a non-root path, returns the
 /// path-inserted `/.well-known/oauth-protected-resource/<path>` URL followed by the root
-/// `/.well-known/oauth-protected-resource` URL.
+/// `/.well-known/oauth-protected-resource` URL. Prefer `protected_resource_metadata_candidates`
+/// when validating each fetched document under RFC 9728 Section 3.3.
 pub fn protected_resource_metadata_urls(resource_url: str) -> Vec<str> fails { Error } {
-    let u = parse_http_url(resource_url, true, "resource URL")?
-    let origin = format_origin(u)
-    let path = trim_trailing_slashes(u.path)
-    let out: Vec<str> = []
-    if !path.is_empty() {
-        out.push("$origin/.well-known/oauth-protected-resource$path")
+    let candidates = protected_resource_metadata_candidates(resource_url)?
+    let out: Vec<str> = Vec.with_capacity(candidates.len())
+    for i in 0..candidates.len() {
+        out.push(candidates[i].url.clone())
     }
-    out.push("$origin/.well-known/oauth-protected-resource")
     out
 }
 
@@ -101,9 +137,13 @@ pub fn auth_server_metadata_urls(issuer_url: str) -> Vec<str> fails { Error } {
 
 /// Parses and validates an RFC 9728 Protected Resource Metadata JSON document.
 ///
-/// Rejects documents whose canonical `resource` does not match `expected_resource`, whose
-/// `resource` contains a fragment, or whose `authorization_servers` list is missing, empty, or
-/// contains invalid/non-HTTPS (non-loopback) issuer URLs.
+/// Performs an exact canonical match between the document's `resource` and `expected_resource`
+/// (RFC 9728 Section 3.3): pass `candidate.expected_resource` from
+/// `protected_resource_metadata_candidates` for well-known discovery (so the root fallback matches
+/// the origin), or the MCP server URL when fetched via a `WWW-Authenticate` `resource_metadata`
+/// parameter. Rejects documents whose `resource` mismatches or contains a fragment, or whose
+/// `authorization_servers` list is missing, empty, or contains invalid/non-HTTPS (non-loopback)
+/// issuer URLs.
 pub fn parse_protected_resource_metadata(
     json: str,
     expected_resource: str,

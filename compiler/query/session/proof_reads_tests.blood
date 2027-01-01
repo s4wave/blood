@@ -1121,7 +1121,9 @@ test "clean_prefix stays active on exact failing wave and returns 0 when cut_fro
             let cuts = blood.store_v2.Cuts {}
             blood.store_v2.initialize("/store", 7, "app", mut cuts)?
             let request = cutoff_request()
-            let good = real_check("fn leaf(x: u64) -> u64 { x + 1 }\nfn main(x: u64) -> u64 { leaf(x) + 1 }", request.clone())?
+            let good = real_check(
+                "fn leaf(x: u64) -> u64 { x + 1 }\nfn main(x: u64) -> u64 { leaf(x) + 1 }", request,
+            )?
             assert good.is_clean()
             good.close()
             let bad = real_check("fn leaf(x: u64) -> bool { false }\nfn main(x: u64) -> u64 { leaf(x) + 1 }", request)?
@@ -1871,6 +1873,9 @@ test "QuerySession.member_refusal_causes attributes multi-cause cones and fails 
                 cs.reader.wave.refusal.deps.insert(bp, bdeps)
                 insert_blocked_instance(mut cs, tid, [bp])
             }
+            put_binding_name(mut cs, h1, "app", "h1")
+            put_binding_name(mut cs, t_fc, "app", "fc")
+            put_binding_name(mut cs, t_fc2, "app", "fc2")
             assert cs.member_refusal_causes([t_fc, t_fc2, t_own, t_beh], [h1, h_unk])
                 == [.Incomplete, .Incomplete, .Refused([0]), .Incomplete]
             assert cs.member_refusal_causes([t_fc], [h1]) == [.Refused([0])]
@@ -2007,12 +2012,6 @@ test "QuerySession.member_refusal_causes attributes multi-cause cones and fails 
             assert cs.member_refusal_causes([t_many], many.view_of()) == [.Refused([0, 64, 69])]
 
             // Runtime-blocked 2nd cause fails closed for the entire wave (including t1).
-            let b_h1 = blood_core.packed(blood_core.DefName { pkg: "app", ns: "app", label: "h1" })
-            let d_h1 = blood_core.input_digest(b_h1.view_of())
-            cs.reader.wave.memo.inputs.insert(
-                blood.store_v2.member(h1, .Binding),
-                HotInput { seen: .Present(d_h1), bytes: .Some(move b_h1) },
-            )
             let b_h2 = blood_core.packed(blood_core.DefName { pkg: "std", ns: "std", label: "h2" })
             let d_h2 = blood_core.input_digest(b_h2.view_of())
             cs.reader.wave.memo.inputs.insert(

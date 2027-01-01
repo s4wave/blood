@@ -297,7 +297,8 @@ test "mutation statement spool resets on success and error and retains only the 
         let attempted = try execute_one(mut s, "INSERT INTO t SELECT id,v FROM t", false, mut out)
         assert attempted is .Err(.Constraint)
         let .Some(reused) = s.pager.work.spool_file else { fail Error.Corrupt }
-        assert reused.id == file.id && reused.read == file.read && reused.write == file.write
+        assert reused.id == file.id
+        assert reused.slot == file.slot
         assert s.pager.work.spool_top == 0 && s.work.targets.span is .None && s.work.targets.pos == 0
         assert s.work.affected == 0 && s.work.conflicts.len() == 0
         assert s.work.key_buf.bytes.len() == 0 && s.work.val_buf.bytes.len() == 0
@@ -2957,6 +2958,7 @@ test "expression defaults evaluate per row with affinity, STRICT, UPSERT, REPLAC
         let db = Database.open_writer("/db-expr-dflt-all", "")?
         defer Database.close(move db)
         db.set_clock_wall_ns(1700000000 * 1_000_000_000)
+        db.set_random_seed([0x21u8; 32])?
 
         let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, sum_v INTEGER DEFAULT (1 + 2), lo TEXT DEFAULT (lower('HI')), dt TEXT DEFAULT (datetime('now')), st TEXT DEFAULT (strftime('%s', 'now')), ct TEXT DEFAULT (CURRENT_TIMESTAMP), tok TEXT DEFAULT (lower(hex(randomblob(8)))), txt_num TEXT DEFAULT (1 + 2), int_str INTEGER DEFAULT ('4' || '2'), real_num REAL DEFAULT (1 + 2), neg_v INTEGER DEFAULT (-(1 + 2)), neg_s INTEGER DEFAULT (-'5'))")?
         let _ = db.exec("INSERT INTO t(id) VALUES (1), (2)")?
@@ -3239,6 +3241,7 @@ test "DELETE and UPDATE seek on constant computed keys and keep volatile or non-
         {
             let db = Database.open_writer_trusted("/computed_key.db", "")?
             defer Database.close(move db)
+            db.set_random_seed([0x22u8; 32])?
             let _ = db.exec("BEGIN;")?
             let r_scan0 = db.session.pager.requests
             let _ = db.exec("UPDATE d SET v = 'noop' WHERE k = 'k' || v;")?

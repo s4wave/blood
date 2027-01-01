@@ -33,18 +33,30 @@ typedef jobject jclass;
 typedef jobject jstring;
 typedef jobject jintArray;
 typedef jobject jfloatArray;
+typedef jobject jbyteArray;
+typedef jobject jbooleanArray;
+typedef int8_t jbyte;
 typedef int32_t jint;
+typedef int64_t jlong;
 typedef int32_t jsize;
 typedef uint16_t jchar;
 typedef float jfloat;
 typedef uint8_t jboolean;
 typedef struct _jmethodID *jmethodID;
 typedef struct _jfieldID *jfieldID;
+typedef struct {
+    const char *name;
+    const char *signature;
+    void *fnPtr;
+} JNINativeMethod;
 typedef const struct JNINativeInterface_ *JNIEnv;
 
 #define JNI_FALSE 0u
+#define JNI_TRUE 1u
 #define JNI_OK 0
+#define JNI_ERR (-1)
 #define JNI_EDETACHED (-2)
+#define JNI_ABORT 2
 #define JNI_VERSION_1_6 0x00010006
 
 struct JNIInvokeInterface_ {
@@ -81,6 +93,20 @@ struct JNINativeInterface_ {
     void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
     jfloatArray (*NewFloatArray)(JNIEnv *, jsize);
     void (*GetFloatArrayRegion)(JNIEnv *, jfloatArray, jsize, jsize, jfloat *);
+    jobject (*NewLocalRef)(JNIEnv *, jobject);
+    jclass (*GetObjectClass)(JNIEnv *, jobject);
+    jstring (*NewStringUTF)(JNIEnv *, const char *);
+    jboolean (*CallBooleanMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jsize (*GetArrayLength)(JNIEnv *, jobject);
+    jbyte *(*GetByteArrayElements)(JNIEnv *, jbyteArray, jboolean *);
+    void (*ReleaseByteArrayElements)(JNIEnv *, jbyteArray, jbyte *, jint);
+    jbyteArray (*NewByteArray)(JNIEnv *, jsize);
+    void (*SetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, const jbyte *);
+    void (*GetBooleanArrayRegion)(JNIEnv *, jbooleanArray, jsize, jsize, jboolean *);
+    void (*SetBooleanArrayRegion)(JNIEnv *, jbooleanArray, jsize, jsize, const jboolean *);
+    jint (*MonitorEnter)(JNIEnv *, jobject);
+    jint (*MonitorExit)(JNIEnv *, jobject);
+    jint (*RegisterNatives)(JNIEnv *, jclass, const JNINativeMethod *, jint);
 };
 
 #include "text_android.h"
@@ -1815,6 +1841,401 @@ static int run_text_color_probe_tests(void) {
     return 0;
 }
 
+#include "a11y_announce.h"
+
+static int run_a11y_announce_tests(void) {
+    BloodAndroidAnnouncements q = { 0 };
+    const uint8_t hi[] = "Hi";
+    CHECK(!blood_android_announce_push(NULL, hi, 2u, true));
+    CHECK(!blood_android_announce_push(&q, NULL, 0u, true));
+    CHECK(!blood_android_announce_push(&q, NULL, 4u, true));
+    CHECK(!blood_android_announce_push(&q, hi, 0u, true));
+    CHECK(!blood_android_announce_push(&q, hi, UINT64_MAX, true));
+    CHECK(!blood_android_announce_push(&q, hi, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES + 1u, true));
+    CHECK(q.len == 0u && q.count == 0u && q.buf == NULL);
+
+    // Reject ill-formed RFC 3629 UTF-8 (stray, overlong, surrogate, > U+10FFFF, truncated).
+    const struct { const uint8_t *bytes; size_t len; } bad[] = {
+        { (const uint8_t *)"\x80", 1u },
+        { (const uint8_t *)"\xC0\xAF", 2u },
+        { (const uint8_t *)"\xC1\xBF", 2u },
+        { (const uint8_t *)"\xE0\x9F\xBF", 3u },
+        { (const uint8_t *)"\xED\xA0\x80", 3u },
+        { (const uint8_t *)"\xED\xBF\xBF", 3u },
+        { (const uint8_t *)"\xF0\x8F\xBF\xBF", 4u },
+        { (const uint8_t *)"\xF4\x90\x80\x80", 4u },
+        { (const uint8_t *)"\xF5\x80\x80\x80", 4u },
+        { (const uint8_t *)"\xC2", 1u },
+        { (const uint8_t *)"\xE2\x82", 2u },
+        { (const uint8_t *)"\xF0\x9F\x98", 3u },
+        { (const uint8_t *)"ok\xFF", 3u },
+    };
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(!blood_android_announce_push(&q, bad[i].bytes, bad[i].len, true));
+    }
+    CHECK(q.len == 0u && q.count == 0u);
+
+    // Preserve raw UTF-8 (2/3/4-byte scalars, U+10FFFF, embedded NUL) in FIFO wire order.
+    const uint8_t multi[] = "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xF4\x8F\xBF\xBF";
+    const uint8_t with_nul[] = { 'a', 0x00u, 'b' };
+    CHECK(blood_android_announce_push(&q, multi, sizeof(multi) - 1u, true));
+    CHECK(blood_android_announce_push(&q, with_nul, sizeof(with_nul), false));
+    CHECK(q.count == 2u);
+    CHECK(q.payload_bytes == (sizeof(multi) - 1u) + sizeof(with_nul));
+    CHECK(q.len == 2u * BLOOD_ANDROID_ANNOUNCE_HEADER_BYTES + q.payload_bytes);
+    CHECK(q.buf[0] == 1u && q.buf[1] == 13u && q.buf[2] == 0u && q.buf[3] == 0u && q.buf[4] == 0u);
+    CHECK(memcmp(q.buf + 5u, multi, 13u) == 0);
+    CHECK(q.buf[18] == 0u && q.buf[19] == 3u && q.buf[20] == 0u);
+    CHECK(q.buf[21] == 0u && q.buf[22] == 0u);
+    CHECK(memcmp(q.buf + 23u, with_nul, 3u) == 0);
+
+    // Clear resets queue and enforces the per-event count cap without corrupting prior items.
+    blood_android_announce_clear(&q);
+    CHECK(q.len == 0u && q.payload_bytes == 0u && q.count == 0u);
+    for (uint32_t i = 0u; i < BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE; ++i) {
+        CHECK(blood_android_announce_push(&q, hi, 2u, (i & 1u) != 0u));
+    }
+    size_t saved_len = q.len;
+    CHECK(!blood_android_announce_push(&q, hi, 1u, true));
+    CHECK(q.count == BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE && q.len == saved_len);
+
+    // Enforce exact total payload byte cap (64 KiB) and verify LE length encoding.
+    blood_android_announce_clear(&q);
+    uint8_t *big = malloc(BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    CHECK(big != NULL);
+    memset(big, 'x', BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    CHECK(blood_android_announce_push(&q, big, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES, true));
+    CHECK(q.buf[1] == 0x00u && q.buf[2] == 0x00u && q.buf[3] == 0x01u && q.buf[4] == 0x00u);
+    CHECK(!blood_android_announce_push(&q, hi, 1u, true));
+    CHECK(q.count == 1u && q.payload_bytes == BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    free(big);
+
+    blood_android_announce_close(&q);
+    CHECK(q.buf == NULL && q.len == 0u && q.cap == 0u && q.payload_bytes == 0u && q.count == 0u);
+    return 0;
+}
+
+// Host regression probe for the exported blood_ui_a11y_announce symbol and
+// BloodView JNI registration/delivery in native_activity.c + view_jni.inc.
+#define BLOOD_ANDROID_VIEW
+#include "native_activity.c"
+
+// Minimal NDK, Vulkan, and Blood app stubs required to link native_activity.c.
+AChoreographer *AChoreographer_getInstance(void) { return NULL; }
+void AChoreographer_postFrameCallback(AChoreographer *, AChoreographer_frameCallback, void *) {}
+AConfiguration *AConfiguration_new(void) { return NULL; }
+void AConfiguration_delete(AConfiguration *) {}
+void AConfiguration_fromAssetManager(AConfiguration *, struct AAssetManager *) {}
+int32_t AConfiguration_getDensity(AConfiguration *) { return ACONFIGURATION_DENSITY_DEFAULT; }
+int32_t AInputEvent_getType(const AInputEvent *) { return 0; }
+int32_t AInputQueue_getEvent(AInputQueue *, AInputEvent **) { return -1; }
+int32_t AInputQueue_preDispatchEvent(AInputQueue *, AInputEvent *) { return 0; }
+void AInputQueue_finishEvent(AInputQueue *, AInputEvent *, int) {}
+void AInputQueue_attachLooper(AInputQueue *, ALooper *, int, ALooper_callbackFunc, void *) {}
+void AInputQueue_detachLooper(AInputQueue *) {}
+int32_t AKeyEvent_getAction(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getFlags(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getKeyCode(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getMetaState(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getScanCode(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getRepeatCount(const AInputEvent *) { return 0; }
+int64_t AKeyEvent_getEventTime(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getAction(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getFlags(const AInputEvent *) { return 0; }
+size_t AMotionEvent_getPointerCount(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getPointerId(const AInputEvent *, size_t) { return 0; }
+float AMotionEvent_getX(const AInputEvent *, size_t) { return 0.0f; }
+float AMotionEvent_getY(const AInputEvent *, size_t) { return 0.0f; }
+float AMotionEvent_getAxisValue(const AInputEvent *, int32_t, size_t) { return 0.0f; }
+int64_t AMotionEvent_getEventTime(const AInputEvent *) { return 0; }
+int __android_log_print(int, const char *, const char *, ...) { return 0; }
+void __android_log_assert(const char *, const char *, const char *, ...) { abort(); }
+ALooper *ALooper_forThread(void) { return NULL; }
+void ANativeActivity_showSoftInput(ANativeActivity *, uint32_t) {}
+void ANativeActivity_hideSoftInput(ANativeActivity *, uint32_t) {}
+int32_t ANativeWindow_getWidth(ANativeWindow *) { return 0; }
+int32_t ANativeWindow_getHeight(ANativeWindow *) { return 0; }
+void ANativeWindow_acquire(ANativeWindow *) {}
+void ANativeWindow_release(ANativeWindow *) {}
+ANativeWindow *ANativeWindow_fromSurface(JNIEnv *, jobject) { return NULL; }
+
+static const BloodAndroidRendererOps g_a11y_probe_renderer_ops = { 0 };
+const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void) {
+    return &g_a11y_probe_renderer_ops;
+}
+BloodAndroidRenderer *blood_android_vulkan_create_view(
+    ANativeWindow *, uint32_t, uint32_t, float, bool, bool) {
+    return NULL;
+}
+uint64_t blood_android_vulkan_take_wait_ns(BloodAndroidRenderer *) { return 0uLL; }
+void blood_android_vulkan_set_jvm(JavaVM *) {}
+
+static uint32_t (*g_a11y_event_cb)(uint64_t handle, uint32_t kind) = NULL;
+static const uint64_t g_a11y_app_handle = 0x100000001uLL;
+static int g_a11y_close_calls = 0;
+static int g_a11y_cb_failures = 0;
+
+uint64_t blood_android_open(const uint8_t *, size_t) { return g_a11y_app_handle; }
+bool blood_android_close(uint64_t handle) {
+    if (handle == g_a11y_app_handle) g_a11y_close_calls++;
+    return true;
+}
+uint32_t blood_android_event(uint64_t handle, uint32_t kind, uint32_t, int32_t, int32_t,
+                             uint64_t, bool, const uint8_t *, size_t) {
+    return g_a11y_event_cb ? g_a11y_event_cb(handle, kind) : 0u;
+}
+uint64_t blood_android_snapshot(uint64_t, uint8_t *, size_t) { return 0uLL; }
+uint64_t blood_android_reader(uint64_t, uint8_t *, uint64_t) { return 0uLL; }
+uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) { return 0uLL; }
+int32_t blood_last_trap_code(void) { return 0; }
+const char *blood_last_trap_msg(void) { return ""; }
+
+typedef jlong (*A11yOpenFn)(JNIEnv *, jclass, jobject, jbyteArray, jboolean, jboolean);
+typedef void (*A11yCloseFn)(JNIEnv *, jclass, jlong);
+typedef jint (*A11yEventFn)(JNIEnv *, jclass, jlong, jint, jint, jint, jint, jlong,
+                            jbyteArray, jbooleanArray, jboolean, jboolean);
+typedef jbyteArray (*A11yTakeFn)(JNIEnv *, jclass, jlong);
+
+static struct {
+    bool exc;
+    int exc_clears;
+    int fail_new_array; // 0 = ok, 1 = throw + NULL, 2 = throw + non-NULL ref
+    bool fail_set_region;
+    int live_local;
+    int live_global;
+    uint8_t *bytes;
+    size_t len;
+    A11yOpenFn open_fn;
+    A11yCloseFn close_fn;
+    A11yEventFn event_fn;
+    A11yTakeFn take_fn;
+} g_a11y_jni;
+
+static FakeObject g_a11y_cls_tag;
+static FakeObject g_a11y_ctx_tag;
+static FakeObject g_a11y_arr_tag;
+
+static jboolean a11y_ExceptionCheck(JNIEnv *) { return g_a11y_jni.exc ? JNI_TRUE : JNI_FALSE; }
+static void a11y_ExceptionClear(JNIEnv *) {
+    g_a11y_jni.exc = false;
+    g_a11y_jni.exc_clears++;
+}
+static jobject a11y_NewGlobalRef(JNIEnv *, jobject obj) {
+    if (obj) g_a11y_jni.live_global++;
+    return obj;
+}
+static void a11y_DeleteGlobalRef(JNIEnv *, jobject obj) {
+    if (obj) g_a11y_jni.live_global--;
+}
+static void a11y_DeleteLocalRef(JNIEnv *, jobject obj) {
+    if (obj == &g_a11y_arr_tag) g_a11y_jni.live_local--;
+}
+static jclass a11y_FindClass(JNIEnv *, const char *name) {
+    return strcmp(name, "org/bloodlang/ui/BloodView") == 0 ? &g_a11y_cls_tag : NULL;
+}
+static jbyteArray a11y_NewByteArray(JNIEnv *, jsize len) {
+    if (g_a11y_jni.fail_new_array == 1) {
+        g_a11y_jni.exc = true;
+        return NULL;
+    }
+    if (g_a11y_jni.fail_new_array == 2) {
+        g_a11y_jni.exc = true;
+        g_a11y_jni.live_local++;
+        return &g_a11y_arr_tag;
+    }
+    free(g_a11y_jni.bytes);
+    g_a11y_jni.bytes = calloc(1u, (size_t)len);
+    g_a11y_jni.len = (size_t)len;
+    if (!g_a11y_jni.bytes) return NULL;
+    g_a11y_jni.live_local++;
+    return &g_a11y_arr_tag;
+}
+static void a11y_SetByteArrayRegion(JNIEnv *, jbyteArray arr, jsize start, jsize len,
+                                    const jbyte *buf) {
+    if (g_a11y_jni.fail_set_region) {
+        g_a11y_jni.exc = true;
+        return;
+    }
+    if (arr != &g_a11y_arr_tag || start != 0 || (size_t)len != g_a11y_jni.len) {
+        g_a11y_cb_failures++;
+        return;
+    }
+    memcpy(g_a11y_jni.bytes, buf, (size_t)len);
+}
+static jint a11y_RegisterNatives(JNIEnv *, jclass cls, const JNINativeMethod *methods, jint n) {
+    if (cls != &g_a11y_cls_tag) return JNI_ERR;
+    for (jint i = 0; i < n; ++i) {
+        if (strcmp(methods[i].name, "open") == 0 &&
+            strcmp(methods[i].signature, "(Landroid/content/Context;[BZZ)J") == 0) {
+            g_a11y_jni.open_fn = (A11yOpenFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "close") == 0 &&
+                   strcmp(methods[i].signature, "(J)V") == 0) {
+            g_a11y_jni.close_fn = (A11yCloseFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "event") == 0 &&
+                   strcmp(methods[i].signature, "(JIIIIJ[B[ZZZ)I") == 0) {
+            g_a11y_jni.event_fn = (A11yEventFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "takeAnnouncements") == 0 &&
+                   strcmp(methods[i].signature, "(J)[B") == 0) {
+            g_a11y_jni.take_fn = (A11yTakeFn)methods[i].fnPtr;
+        }
+    }
+    return JNI_OK;
+}
+
+static const struct JNINativeInterface_ g_a11y_env_table = {
+    .ExceptionCheck = a11y_ExceptionCheck,
+    .ExceptionClear = a11y_ExceptionClear,
+    .DeleteLocalRef = a11y_DeleteLocalRef,
+    .DeleteGlobalRef = a11y_DeleteGlobalRef,
+    .NewGlobalRef = a11y_NewGlobalRef,
+    .FindClass = a11y_FindClass,
+    .NewByteArray = a11y_NewByteArray,
+    .SetByteArrayRegion = a11y_SetByteArrayRegion,
+    .RegisterNatives = a11y_RegisterNatives,
+};
+static JNIEnv g_a11y_env = &g_a11y_env_table;
+
+static jint a11y_GetEnv(JavaVM *, void **out_env, jint version) {
+    if (version != JNI_VERSION_1_6) return JNI_ERR;
+    *out_env = &g_a11y_env;
+    return JNI_OK;
+}
+static const struct JNIInvokeInterface_ g_a11y_vm_table = {
+    .GetEnv = a11y_GetEnv,
+};
+
+static uint64_t (*const g_a11y_announce_export)(
+    uint64_t, const uint8_t *, uint64_t, uint64_t) = blood_ui_a11y_announce;
+
+static uint32_t a11y_cb_expect_rejected(uint64_t handle, uint32_t) {
+    const uint8_t msg[] = "Saved";
+    if (g_a11y_announce_export(handle, msg, 5u, 1u) != 0uLL) g_a11y_cb_failures++;
+    return 0u;
+}
+
+static uint32_t a11y_cb_enqueue_batch(uint64_t handle, uint32_t) {
+    const uint8_t first[] = "Ok \xF0\x9F\x98\x80";
+    const uint8_t second[] = { 'a', 0x00u, 'b' };
+    const uint8_t bad_utf8[] = "\xED\xA0\x80";
+    if (g_a11y_announce_export(0uLL, first, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle + 1uLL, first, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, NULL, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, 0u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES + 1u, 1u) != 0uLL) {
+        g_a11y_cb_failures++;
+    }
+    if (g_a11y_announce_export(handle, bad_utf8, 3u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, sizeof(first) - 1u, 1u) != 1uLL) {
+        g_a11y_cb_failures++;
+    }
+    if (g_a11y_announce_export(handle, second, sizeof(second), 0u) != 1uLL) {
+        g_a11y_cb_failures++;
+    }
+    return 0u;
+}
+
+static uint32_t a11y_cb_enqueue_one(uint64_t handle, uint32_t) {
+    const uint8_t msg[] = "Hi";
+    if (g_a11y_announce_export(handle, msg, 2u, 1u) != 1uLL) g_a11y_cb_failures++;
+    return 0u;
+}
+
+static int run_a11y_announce_host_tests(void) {
+    memset(&g_a11y_jni, 0, sizeof(g_a11y_jni));
+    g_a11y_close_calls = 0;
+    g_a11y_cb_failures = 0;
+    g_a11y_event_cb = NULL;
+
+    JavaVM vm = &g_a11y_vm_table;
+    CHECK(blood_android_register_view((uint64_t)(uintptr_t)&vm) == JNI_VERSION_1_6);
+    CHECK(g_a11y_jni.open_fn != NULL && g_a11y_jni.close_fn != NULL);
+    CHECK(g_a11y_jni.event_fn != NULL && g_a11y_jni.take_fn != NULL);
+
+    JNIEnv *env = &g_a11y_env;
+    jlong token = g_a11y_jni.open_fn(env, &g_a11y_cls_tag, &g_a11y_ctx_tag, NULL,
+                                     JNI_FALSE, JNI_FALSE);
+    CHECK(token != 0 && g_a11y_jni.live_global == 1);
+
+    // Rejected outside an active event.
+    const uint8_t hi[] = "Hi";
+    CHECK(g_a11y_announce_export(g_a11y_app_handle, hi, 2u, 1u) == 0uLL);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Rejected while accessibility is disabled (or gated off by BloodView).
+    g_a11y_event_cb = a11y_cb_expect_rejected;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 1, NULL, NULL, JNI_FALSE, JNI_FALSE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Enabled event queues valid UTF-8 in FIFO order, rejects invalid calls, and drains once.
+    g_a11y_event_cb = a11y_cb_enqueue_batch;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 2, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_announce_export(g_a11y_app_handle, hi, 2u, 1u) == 0uLL);
+
+    jbyteArray packed = g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token);
+    const uint8_t expected[] = {
+        1u, 7u, 0u, 0u, 0u, 'O', 'k', ' ', 0xF0u, 0x9Fu, 0x98u, 0x80u,
+        0u, 3u, 0u, 0u, 0u, 'a', 0x00u, 'b',
+    };
+    CHECK(packed == &g_a11y_arr_tag && g_a11y_jni.live_local == 1);
+    CHECK(g_a11y_jni.len == sizeof(expected));
+    CHECK(memcmp(g_a11y_jni.bytes, expected, sizeof(expected)) == 0);
+    a11y_DeleteLocalRef(env, packed);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Undrained announcements are cleared at the start of the next event.
+    g_a11y_event_cb = a11y_cb_enqueue_one;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 3, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    g_a11y_event_cb = NULL;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 4, NULL, NULL, JNI_FALSE, JNI_FALSE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // JNI exceptions in NewByteArray / SetByteArrayRegion clear the exception,
+    // release any local ref, and drop the failed batch without replay.
+    g_a11y_event_cb = a11y_cb_enqueue_one;
+    for (int mode = 1; mode <= 3; ++mode) {
+        g_a11y_jni.fail_new_array = mode <= 2 ? mode : 0;
+        g_a11y_jni.fail_set_region = mode == 3;
+        g_a11y_jni.exc_clears = 0;
+        (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                                  0, 0, 0, 5, NULL, NULL, JNI_FALSE, JNI_TRUE);
+        CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+        CHECK(!g_a11y_jni.exc && g_a11y_jni.exc_clears == 1);
+        CHECK(g_a11y_jni.live_local == 0);
+        g_a11y_jni.fail_new_array = 0;
+        g_a11y_jni.fail_set_region = false;
+        CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+    }
+
+    // Stopped and trapped hosts reject announcements even when a11y is enabled.
+    BloodAndroidHost *host = blood_android_host_from_token((uint64_t)token);
+    CHECK(host != NULL);
+    g_a11y_event_cb = a11y_cb_expect_rejected;
+    host->stopped = true;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 6, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    host->stopped = false;
+    host->trapped = true;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 7, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    host->trapped = false;
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    g_a11y_jni.close_fn(env, &g_a11y_cls_tag, token);
+    CHECK(g_a11y_close_calls == 1 && g_a11y_jni.live_global == 0 && g_a11y_jni.live_local == 0);
+    free(g_a11y_jni.bytes);
+    g_a11y_jni.bytes = NULL;
+    g_a11y_event_cb = NULL;
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
@@ -1823,6 +2244,8 @@ int main(void) {
     if (run_text_locale_tests() != 0) return 1;
     if (run_text_atlas_descender_clip_tests() != 0) return 1;
     if (run_text_color_probe_tests() != 0) return 1;
+    if (run_a11y_announce_tests() != 0) return 1;
+    if (run_a11y_announce_host_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }
@@ -5175,10 +5598,211 @@ static int run_scene_tests(void) {
     return 0;
 }
 
+static _Alignas(VkQuadGpu) uint8_t g_vb_grow_buf[65536];
+static VkDeviceSize g_vb_grow_size = 0u;
+static int g_vb_grow_unmaps = 0;
+
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_CreateBuffer(VkDevice d,
+    const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+    (void)d; (void)a;
+    if (ci->size > sizeof(g_vb_grow_buf)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    g_vb_grow_size = ci->size;
+    *out = FAKE_HANDLE(VkBuffer, 99u);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_DestroyBuffer(
+    VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
+static VKAPI_ATTR void VKAPI_CALL vb_stub_GetBufferMemoryRequirements(
+    VkDevice d, VkBuffer b, VkMemoryRequirements *req) {
+    (void)d; (void)b;
+    *req = (VkMemoryRequirements){ .size = g_vb_grow_size, .alignment = 16u, .memoryTypeBits = 1u };
+}
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_AllocateMemory(VkDevice d,
+    const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    (void)d; (void)ai; (void)a; *out = FAKE_HANDLE(VkDeviceMemory, 100u); return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_FreeMemory(
+    VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_BindBufferMemory(
+    VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) {
+    (void)d; (void)b; (void)m; (void)o; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_MapMemory(VkDevice d, VkDeviceMemory m,
+    VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags fl, void **out) {
+    (void)d; (void)m; (void)o; (void)s; (void)fl; *out = g_vb_grow_buf; return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_UnmapMemory(VkDevice d, VkDeviceMemory m) {
+    (void)d; (void)m; g_vb_grow_unmaps++;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_UpdateDescriptorSets(VkDevice d, uint32_t wc,
+    const VkWriteDescriptorSet *w, uint32_t cc, const VkCopyDescriptorSet *c) {
+    (void)d; (void)wc; (void)w; (void)cc; (void)c;
+}
+
+static size_t count_non_sentinel(const uint8_t *buf, size_t n, uint8_t sentinel) {
+    size_t written = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if (buf[i] != sentinel) written++;
+    }
+    return written;
+}
+
+static uint64_t hash_packed_image_card(const AndroidImages *store, BloodVkFrame *f, uint32_t id) {
+    QuadInst scratch[1] = {0};
+    BloodAndroidRenderer r = { .images = store, .quad_scratch = scratch };
+    ImageInst img = { .image = id, .rect = { 4, 5, 16, 12 }, .uv = { 0, 0, 1, 1 } };
+    VkDraws draws = {0};
+    (void)vk_pack_scene(&r, f, &draws, NULL, 0u, NULL, 0u, &img, 1u, NULL, 0u, NULL, 0u);
+    BloodVkTextFramePrep text = {0};
+    return card_localize_and_hash(f, &draws, &text, 1.0f, (VkExtent2D){ 32u, 32u }, 0u, 0u, 0, 0);
+}
+
+static int test_incremental_images(void) {
+    const uint8_t sentinel = 0xEEu;
+    uint8_t px_a[8], px_b[8], px_c[8], px_d[16], px_e[8], px_big[64];
+    memset(px_a, 0x11, sizeof(px_a));
+    memset(px_b, 0x22, sizeof(px_b));
+    memset(px_c, 0x33, sizeof(px_c));
+    memset(px_d, 0x44, sizeof(px_d));
+    memset(px_e, 0x55, sizeof(px_e));
+    memset(px_big, 0x66, sizeof(px_big));
+
+    AndroidImages store = {0};
+    uint32_t a = android_image_put(&store, 0, px_a, 8, 2, 1);
+    uint32_t b = android_image_put(&store, 0, px_b, 8, 2, 1);
+    uint32_t c = android_image_put(&store, 0, px_c, 8, 2, 1);
+    CHECK(a == 1u && b == 2u && c == 3u);
+    CHECK(store.slots[0].generation == 1u && store.slots[2].generation == 3u);
+
+    _Alignas(VkQuadGpu) uint8_t buf0[32 + sizeof(VkQuadGpu)];
+    _Alignas(VkQuadGpu) uint8_t buf1[32 + sizeof(VkQuadGpu)];
+    BloodVkFrame f0 = { .vb_mapped = buf0, .pixel_capacity = 32u };
+    BloodVkFrame f1 = { .vb_mapped = buf1, .pixel_capacity = 32u };
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 24u);
+    CHECK(f0.offsets[0] == 0u && f0.offsets[1] == 2u && f0.offsets[2] == 4u);
+    uint64_t hb_orig = hash_packed_image_card(&store, &f0, b);
+
+    // Pure release copies 0 bytes and leaves kept slots untouched.
+    uint64_t old_b_gen = store.slots[1].generation;
+    CHECK(android_image_release(&store, b) == 1u);
+    CHECK(store.slots[1].generation == 0u);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 0u);
+    CHECK(f0.slot_gen[1] == 0u && f0.slot_bytes[1] == 0u);
+
+    // Frame 1 uploads after release, so slot c diverges (offset 2 vs 4); card hash must match.
+    memset(buf1, sentinel, 32u);
+    vk_upload_images(&f1, &store);
+    CHECK(f1.offsets[2] == 2u && f0.offsets[2] == 4u);
+    uint64_t hc0 = hash_packed_image_card(&store, &f0, c);
+    CHECK(hc0 == hash_packed_image_card(&store, &f1, c));
+    CHECK(((VkQuadGpu *)(buf0 + 32u))[0].meta[1] == f0.offsets[2]);
+    CHECK(((VkQuadGpu *)(buf0 + 32u))[0].pad[0] == 2u);
+
+    // Release+put ABA into slot b gets a higher generation, copies 8B, and invalidates b's hash.
+    CHECK(android_image_put(&store, 0, px_e, 8, 2, 1) == b);
+    CHECK(store.slots[1].generation > old_b_gen);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 8u);
+    CHECK(f0.offsets[1] == 2u && memcmp(buf0 + 8u, px_e, 8u) == 0);
+    CHECK(hash_packed_image_card(&store, &f0, c) == hc0);
+    uint64_t hb_aba = hash_packed_image_card(&store, &f0, b);
+    CHECK(hb_aba != hb_orig);
+
+    // In-place replace of slot b copies only slot b and invalidates slot b's card hash.
+    CHECK(android_image_put(&store, b, px_b, 8, 2, 1) == b);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 8u);
+    CHECK(memcmp(buf0 + 8u, px_b, 8u) == 0);
+    CHECK(hash_packed_image_card(&store, &f0, b) != hb_aba);
+
+    // Fragmentation: [a:0..8][gap:8..16][c:16..24][gap:24..32] + 16B d triggers compaction.
+    // Prefix a stays sentinel (skipped); shifted c gets px_c from host RGBA, not sentinel vb.
+    CHECK(android_image_release(&store, b) == 1u);
+    uint32_t d = android_image_put(&store, 0, px_d, 16, 4, 1);
+    CHECK(d == b);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 8u, sentinel) == 0u);
+    CHECK(f0.offsets[0] == 0u && f0.offsets[2] == 2u && f0.offsets[d - 1u] == 4u);
+    CHECK(memcmp(buf0 + 8u, px_c, 8u) == 0);
+    CHECK(memcmp(buf0 + 16u, px_d, 16u) == 0);
+    CHECK(hash_packed_image_card(&store, &f0, c) == hc0);
+
+    // Capacity guard: store larger than pixel_capacity leaves vb and generation untouched.
+    uint64_t gen_before = f0.generation;
+    uint32_t big = android_image_put(&store, 0, px_big, 64, 4, 4);
+    CHECK(big == 4u);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 0u && f0.generation == gen_before);
+    CHECK(android_image_release(&store, big) == 1u);
+
+    // vb growth/replacement, vk_destroy_vb, and blood_vk_set_images swap/NULL reset tracking.
+    BloodAndroidRenderer r;
+    init_renderer(&r);
+    r.mem_props.memoryTypeCount = 1u;
+    r.mem_props.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    r.vk.CreateBuffer = vb_stub_CreateBuffer;
+    r.vk.DestroyBuffer = vb_stub_DestroyBuffer;
+    r.vk.GetBufferMemoryRequirements = vb_stub_GetBufferMemoryRequirements;
+    r.vk.AllocateMemory = vb_stub_AllocateMemory;
+    r.vk.FreeMemory = vb_stub_FreeMemory;
+    r.vk.BindBufferMemory = vb_stub_BindBufferMemory;
+    r.vk.MapMemory = vb_stub_MapMemory;
+    r.vk.UnmapMemory = vb_stub_UnmapMemory;
+    r.vk.UpdateDescriptorSets = vb_stub_UpdateDescriptorSets;
+    blood_vk_set_images(&r, &store);
+    vk_upload_images(&r.frames[0], &store);
+    CHECK(r.frames[0].slot_gen[0] == store.slots[0].generation);
+    memset(g_vb_grow_buf, sentinel, sizeof(g_vb_grow_buf));
+    CHECK(vk_ensure_vb(&r, &r.frames[0], 16u));
+    CHECK(r.frames[0].generation == 0u && r.frames[0].slot_gen[0] == 0u);
+    vk_upload_images(&r.frames[0], &store);
+    CHECK(count_non_sentinel(g_vb_grow_buf, r.frames[0].pixel_capacity, sentinel) == 32u);
+
+    AndroidImages other = {0};
+    CHECK(android_image_put(&other, 0, px_e, 8, 2, 1) == 1u);
+    r.card.slots[0].content = 0x11u;
+    r.card.slots[1].content = 0u;
+    blood_vk_set_images(&r, &other);
+    CHECK(r.frames[0].generation == 0u && r.frames[0].slot_gen[0] == 0u);
+    CHECK(r.card.slots[0].content == 2u && r.card.slots[1].content == 0u);
+    memset(g_vb_grow_buf, sentinel, r.frames[0].pixel_capacity);
+    vk_upload_images(&r.frames[0], &other);
+    CHECK(memcmp(g_vb_grow_buf, px_e, 8u) == 0);
+    g_vb_grow_unmaps = 0;
+    vk_destroy_vb(&r, &r.frames[0]);
+    CHECK(g_vb_grow_unmaps == 1 && r.frames[0].pixel_capacity == 0u);
+    CHECK(r.frames[0].vb_capacity == 0u && r.frames[0].generation == 0u);
+    CHECK(r.frames[0].slot_gen[0] == 0u && r.frames[0].slot_bytes[0] == 0u);
+
+    vk_upload_images(&r.frames[1], &other);
+    CHECK(r.frames[1].slot_gen[0] == other.slots[0].generation);
+    blood_vk_set_images(&r, NULL);
+    CHECK(r.images == NULL && r.frames[1].slot_gen[0] == 0u);
+
+    // Generation saturation refuses put instead of wrapping to 0.
+    other.generation = UINT64_MAX;
+    CHECK(android_image_put(&other, 0, px_a, 8, 2, 1) == 0u);
+    CHECK(android_image_release(&other, 1u) == 1u && other.generation == UINT64_MAX);
+    CHECK(android_image_release(&store, a) == 1u);
+    CHECK(android_image_release(&store, c) == 1u);
+    CHECK(android_image_release(&store, d) == 1u);
+    return 0;
+}
+
 int main(void) {
     if (test_card()) return 1;
     if (test_multi_card()) return 1;
     if (test_card_pixel_snap()) return 1;
+    if (test_incremental_images()) return 1;
     if (run_renderer_tests()) return 1;
     return run_scene_tests();
 }

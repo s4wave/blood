@@ -169,14 +169,20 @@ priv struct OrigItem {
 
 priv struct Findings { priv notes: Vec<Migration.Note> = [], priv blocked: Vec<Migration.Note> = [] }
 
-priv fn Findings.note(mut f: Findings, at: u64, symbol: str, message: str) {
-    f.notes.push(Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() })
+priv fn Findings.note(
+    mut f: Findings, at: u64, symbol: str, message: str,
+    open_dot: Option<Migration.OpenDot> = .None,
+) {
+    f.notes.push(Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone(), open_dot: open_dot.clone() })
 }
 priv fn Findings.block(mut f: Findings, at: u64, symbol: str, message: str) {
     f.blocked.push(Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() })
 }
-priv fn Findings.skip(mut f: Findings, entry: RenameEntry, at: u64, message: str) {
-    if is_local_move(entry) { f.block(at, entry.from, message) } else { f.note(at, entry.from, message) }
+priv fn Findings.skip(
+    mut f: Findings, entry: RenameEntry, at: u64, message: str,
+    open_dot: Option<Migration.OpenDot> = .None,
+) {
+    if is_local_move(entry) { f.block(at, entry.from, message) } else { f.note(at, entry.from, message, open_dot) }
 }
 
 priv struct ScanState {
@@ -256,6 +262,13 @@ pub fn Migration.Plan.new(
                 blocked.push(Migration.Note {
                     at: .None, symbol: r.from.clone(),
                     message: "cannot rename to `$to_spell`: destination is an external declaration that stays in place in this workspace",
+                })
+                (.Blocked, r.target)
+            }
+            .Some(ex) if r.scope is .External && ex.scope is .Local => {
+                blocked.push(Migration.Note {
+                    at: .None, symbol: r.from.clone(),
+                    message: "cannot rename to `$to_spell`: destination is a local declaration that is itself renamed by another .Rename rule in this workspace",
                 })
                 (.Blocked, r.target)
             }
@@ -347,7 +360,7 @@ pub fn Migration.Plan.new(
     }
     let notes: Map<blood.Hash, Vec<NoteEntry>> = Map.new()
     for rule in migration.rules {
-        let .Note { symbol, message, origin } = rule else { continue }
+        let .Note { symbol, message, origin, .. } = rule else { continue }
         let .Some(sym) = find_symbol(symbol) else { continue }
         if origin is .Some(w) { if w != sym.origin { continue } }
         let segs = symbol.split(".")
@@ -407,10 +420,8 @@ pub fn Migration.Plan.scan_file(
     let capture_items: Vec<u64> = []
     let resolve_err: Option<Error> = .None
     for k in 0..item_count {
-        let pres = match move blood.resolve.resolve_session_item(mut active_session, mut slot, k.to_u32()) {
-            .Ok { pres } => pres
-            .Rejected => { resolve_err = .Some(Error { kind: .Resolve, message: "item $k failed name resolution" }); break }
-            .Unsupported => { resolve_err = .Some(Error { kind: .Resolve, message: "item $k uses an unsupported construct during name resolution" }); break }
+        let pres = resolve_item(mut active_session, mut slot, k) catch {
+            err => { resolve_err = .Some(err); break }
         }
         let self_target = orig_self[k]
         let it = slot[0].items[k]
@@ -616,9 +627,13 @@ priv fn verify_item(
             }
             .None
         }
-        .Unsupported => {
+        .Unsupported { err } => {
             if ais.len() == 0 {
-                vs.round.block(orig.span.lo.to_u64(), "", "declaration hit an unsupported construct during name resolution after rename")
+                let feature = blood.feature_name(err.feature)
+                vs.round.block(
+                    orig.span.lo.to_u64(), "",
+                    "declaration hit an unsupported construct during name resolution after rename: $feature",
+                )
             } else {
                 fail_item_edits(plan, item, ais, active, mut vs)
             }
@@ -838,6 +853,33 @@ priv fn open_recording_session(
     s
 }
 
+/// Resolve `item` from `slot`, keeping the first diagnostic or unsupported feature in `Error`.
+priv fn resolve_item(
+    mut session: blood.resolve.Session,
+    mut slot: Vec<blood.Surface>,
+    item: u64,
+) -> blood.resolve.Presented fails { Error } {
+    match move blood.resolve.resolve_session_item(mut session, mut slot, item.to_u32()) {
+        .Ok { pres } => pres
+        .Rejected { diags } => fail resolve_rejected_error(item, diags.view_of())
+        .Unsupported { err } => {
+            let feature = blood.feature_name(err.feature)
+            let msg = "item $item uses an unsupported construct during name resolution: $feature"
+            fail Error { kind: .Resolve, message: msg }
+        }
+    }
+}
+
+priv fn resolve_rejected_error(item: u64, diags: [blood.Diag]) -> Error {
+    let base = "item $item failed name resolution"
+    if diags.len() == 0 { return Error { kind: .Resolve, message: base } }
+    let d = diags[0]
+    let code = blood.code_name(d.code)
+    let detail = unbound_diag_message(d) ?? first_diag_text(d, "")
+    let message = if detail == "" { "$base: $code" } else { "$base: $code: $detail" }
+    Error { kind: .Resolve, message }
+}
+
 priv fn collect_decl_candidate(
     plan: Migration.Plan, text: str, it: blood.SurfaceItem, item: u64, lex: str,
     self_target: Option<blood.Hash>, mut st: ScanState,
@@ -954,7 +996,7 @@ priv fn collect_ref_candidates(
 priv fn source_dot_calls(
     surf: blood.Surface, expr_count: u64, pres: blood.resolve.Presented,
     mut cache: Option<std.BTreeSet<DotSpanKey>>,
-) -> Vec<(u64, str)> {
+) -> Vec<(u64, u64, str)> {
     if cache is .None {
         let set: std.BTreeSet<DotSpanKey> = std.BTreeSet.new()
         let limit = if expr_count < surf.exprs.len() { expr_count } else { surf.exprs.len() }
@@ -976,7 +1018,7 @@ priv fn source_dot_calls(
         cache = .Some(move set)
     }
     let .Some(spans) = cache else { return [] }
-    let out: Vec<(u64, str)> = []
+    let out: Vec<(u64, u64, str)> = []
     for op in pres.draft.open {
         let .DotCall { expr, member } = op else { continue }
         let idx = expr.to_u64()
@@ -984,7 +1026,7 @@ priv fn source_dot_calls(
         let lo = pres.expr_offsets[idx]
         let hi = pres.expr_ends[idx]
         if lo < hi && spans.contains(DotSpanKey { lo, hi, member: member.clone() }) {
-            out.push((lo.to_u64(), member.clone()))
+            out.push((lo.to_u64(), hi.to_u64(), member.clone()))
         }
     }
     out
@@ -1033,12 +1075,14 @@ priv fn collect_open_dot_notes(
         }
     }
     if matched.len() == 0 { return }
-    for (at, member) in source_dot_calls(surf, st.orig_expr_count, pres, mut st.dot_spans) {
+    for (from, to, member) in source_dot_calls(surf, st.orig_expr_count, pres, mut st.dot_spans) {
         let seen_targets: Set<blood.Hash> = Set.new()
         let seen_owners: Set<u64> = Set.new()
         for dc in matched {
             if dc.member != member { continue }
+            let is_trait = blood.resolve.dot_is_trait_fallback(dc)
             if seen_targets.insert(dc.target) {
+                let pending_rename: Option<(u64, str)> = .None
                 if plan.renames.get_cloned(dc.target) is .Some(ri) {
                     let e = plan.rename_list[ri]
                     let paired = e.mode is .Move | .Merge && dc.owner is .Nominal { hash }
@@ -1048,15 +1092,38 @@ priv fn collect_open_dot_notes(
                         && plan.rename_list[ori].scope == e.scope
                         && canon_dest_key(e.to) == canon_dest_key("${plan.rename_list[ori].to}.${dc.member}")
                     if !(e.mode is .Blocked) && !paired && (is_local_move(e) || allow_dot_note(e.from, is_test_item)) {
-                        st.sink.skip(e, at, "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)")
+                        let rmsg = "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)"
+                        if is_local_move(e) {
+                            st.sink.skip(e, from, rmsg)
+                        } else {
+                            pending_rename = .Some((ri, move rmsg))
+                        }
                     }
                 }
+                // Merge a non-blocking `.Rename` note into each allowed `.Note` on the same target
+                // so one dot-call site does not emit two lines and duplicate `.Note`s still dedup.
+                let merged_rename = false
                 if plan.notes.get_view(dc.target) is .Some(nlist) {
                     for ne in nlist.view_of() {
                         if allow_dot_note(ne.symbol, is_test_item) {
-                            st.sink.note(at, ne.symbol, "receiver dot call `.$member(...)` may target `${ne.symbol}`: ${ne.message}")
+                            let target = if is_trait { "${ne.symbol}.$member" } else { ne.symbol.clone() }
+                            let dot = Migration.OpenDot { from, to, member: member.clone(), target }
+                            let msg = match pending_rename {
+                                .Some((_, rmsg)) => {
+                                    merged_rename = true
+                                    "$rmsg: ${ne.message}"
+                                }
+                                .None => "receiver dot call `.$member(...)` may target `${ne.symbol}`: ${ne.message}"
+                            }
+                            st.sink.note(from, ne.symbol, msg, .Some(dot))
                         }
                     }
+                }
+                if !merged_rename && pending_rename is .Some((ri, rmsg)) {
+                    let e = plan.rename_list[ri]
+                    let target = if is_trait { "${e.from}.$member" } else { e.from.clone() }
+                    let dot = Migration.OpenDot { from, to, member: member.clone(), target }
+                    st.sink.skip(e, from, rmsg, .Some(dot))
                 }
             }
             if stranded_dot_owner_rule(plan, dc) is .Some(ori) {
@@ -1065,7 +1132,8 @@ priv fn collect_open_dot_notes(
                 if !shadowed_by_method_note && seen_owners.insert(ori)
                     && (is_local_move(oe) || allow_dot_note(oe.from, is_test_item))
                 {
-                    st.sink.skip(oe, at, "receiver dot call `.$member(...)` may rely on companion `${oe.from_spell}.$member` (rename it to `${oe.to_spell}.$member` as well)")
+                    let dot = Migration.OpenDot { from, to, member: member.clone(), target: "${oe.from}.$member" }
+                    st.sink.skip(oe, from, "receiver dot call `.$member(...)` may rely on companion `${oe.from_spell}.$member` (rename it to `${oe.to_spell}.$member` as well)", .Some(dot))
                 }
             }
         }
@@ -1367,7 +1435,7 @@ priv fn check_new_dot_candidates(
         if !seen { added.push(di) }
     }
     if added.len() == 0 { return }
-    for (lo, member) in source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans) {
+    for (lo, _, member) in source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans) {
         let at = unshift_offset(active, lo)
         for di in added {
             let dc = pres.draft.dots[di]
@@ -1390,6 +1458,14 @@ priv fn find_dot_move(plan: Migration.Plan, remap: Map<blood.Hash, blood.Hash>, 
     .None
 }
 
+/// Return the display sentence stored in `args[1]` of an `UnboundName` diagnostic, if present.
+priv fn unbound_diag_message(d: blood.Diag) -> Option<str> {
+    if d.code is .UnboundName && d.args.len() >= 2 && d.args[1] is .Word { text } && text != "" {
+        return .Some(text.clone())
+    }
+    .None
+}
+
 priv fn fault_diag_summary(diags: [blood.Diag], active: [ActiveSpan], fallback_at: u64) -> (u64, str) {
     if diags.len() == 0 { return (fallback_at, "declaration failed name resolution after rename") }
     let d = diags[0]
@@ -1397,9 +1473,9 @@ priv fn fault_diag_summary(diags: [blood.Diag], active: [ActiveSpan], fallback_a
         .Text { lo, hi } if lo < hi || lo > 0 => unshift_offset(active, lo.to_u64())
         _ => fallback_at
     }
-    if d.code is .UnboundName {
-        if d.args.len() >= 2 && d.args[1] is .Word { text } && text != "" { return (at, text.clone()) }
-        if d.args.len() >= 1 && d.args[0] is .Word { text } && text != "" { return (at, "unbound name `$text` after rename") }
+    if unbound_diag_message(d) is .Some(msg) { return (at, msg) }
+    if d.code is .UnboundName && d.args.len() >= 1 && d.args[0] is .Word { text } && text != "" {
+        return (at, "unbound name `$text` after rename")
     }
     (at, first_diag_text(d, "declaration failed name resolution after rename"))
 }

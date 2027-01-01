@@ -4,11 +4,6 @@ namespace blood.drive;
 
 // ---- One receipt. No cone or listed row can count as a pass. -------------------------------
 
-/// The selection route this receipt was produced by. A route is a decision here; the wire
-/// spells it once, in `k2_route_name`.
-@derive(Eq, Copy)
-enum K2Route { QueryV2 }
-
 @derive(Copy, std.Json)
 enum K2Input { Default, Seeds, Replay, Search }
 
@@ -46,6 +41,11 @@ struct K2Choice {
     priv implicit_replay: bool = false
     /// The verdict cache keyed this cone: a pass here may be remembered and replayed.
     recallable: bool = false
+    priv def_name: str = ""
+    priv portable_key: str = ""
+    priv eligible: bool = false
+    priv allow_ffi: bool = false
+    priv key_reason: str = ""
 }
 
 /// One freshly executed test's wall time for `blood test --slowest N`.
@@ -57,7 +57,6 @@ struct K2SlowTest {
 }
 
 struct K2Receipt {
-    route: K2Route = .QueryV2
     scope: K2Scope = .Workspace
     head: str = ""
     generation: u64 = 0
@@ -73,6 +72,7 @@ struct K2Receipt {
     sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
     trace: bool = false
     listing: bool = false
+    priv portable_keys: bool = false
     choices: Vec<K2Choice> = []
     exclusions: Vec<K2Notice> = []
     refusals: Vec<K2Notice> = []
@@ -325,6 +325,7 @@ struct K2TestHost {
     frozen: bool = false
     offline: bool = false
     verdicts: K2Verdicts = .Off
+    priv portable_keys: Option<PortableKeyContext> = .None
     /// `(id, name)` pairs of cacheable tests whose batched failures plus `SkipAll`
     /// non-passing outcomes (any `!k2_default_pass` without a `replay_key` on `ReadWrite`/`WriteOnly`,
     /// and `.Failed`/`.Crash`/`.Timeout` on `RevokeOnly`) need revocation, flushed on `RevokeOnly`
@@ -397,8 +398,11 @@ fn k2_symbols_cache(h: K2TestHost) -> Option<(str, blood.Hash)> needs { std.os.L
     blood.drive_core.pkg_symbols_cache(h.db, h.identity.image, verify)
 }
 
+/// Native archive fetch policy for `blood test`: `h.offline` tracks `--frozen` and `--offline`
+/// (and `native_archive_ensure` checks `BLOOD_OFFLINE`). `h.frozen` is `--read-only-store`, which
+/// guards the compiler store rather than the shared package cache (`v1/pkgs/native`).
 priv fn k2_archive_fetch(h: K2TestHost) -> blood.drive_core.NativeArchiveFetch {
-    if h.frozen || h.offline { .Offline } else { .OnDemand }
+    if h.offline { .Offline } else { .OnDemand }
 }
 
 fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, entry: str, cache: Option<(str, blood.Hash)>, fetch: blood.drive_core.NativeArchiveFetch = .OnDemand) -> blood.emit.NativeLinkSpec needs { std.os.Libc } fails { HostRefusal } {
@@ -411,13 +415,9 @@ fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, ent
     blood.emit.native_link_from_spec(move l)
 }
 
-/// Match `pkg_home_of` (`compiler/drive_core/manifest.blood:778-791`) over the checkout's own
-/// packages (excluding any prepended `QueryStd.packages` sysroot rows): longest matching
-/// `pkg_src(f.dir, f.manifest.src)` (`p.root`), or `"<none>"` when `path` lies outside every
-/// package's `src` root.
-fn k2_pkg_home_key(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> str {
-    if path.starts_with("/") || path.contains("\\") || blood.drive_core.path_is_drive_prefix(path) { return "<none>" }
-    for seg in path.split("/") { if seg == ".." { return "<none>" } }
+priv fn pkg_home_index(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> Option<u64> {
+    if path.starts_with("/") || path.contains("\\") || blood.drive_core.path_is_drive_prefix(path) { return .None }
+    for seg in path.split("/") { if seg == ".." { return .None } }
     let best: Option<u64> = .None
     let best_len: u64 = 0
     let start = if skip <= pkgs.len() { skip } else { 0u64 }
@@ -429,7 +429,24 @@ fn k2_pkg_home_key(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> str {
             best_len = src.len()
         }
     }
-    match best {
+    best
+}
+
+priv fn host_pkg_skip(h: K2TestHost, prog: blood.drive_core.PkgProgram) -> u64 {
+    if h.lib is .Some(l) && prog.pkgs.len() >= l.packages.len() && (for j in 0..l.packages.len() {
+        if prog.pkgs[j].id != l.packages[j].id { break false }
+    } else { true }) {
+        l.packages.len()
+    } else { 0u64 }
+}
+
+/// Match `pkg_home_of` (`compiler/drive_core/manifest.blood:778-791`) over the checkout's own
+/// packages (excluding any prepended `QueryStd.packages` sysroot rows): longest matching
+/// `pkg_src(f.dir, f.manifest.src)` (`p.root`), or `"<none>"` when `path` lies outside every
+/// package's `src` root.
+fn k2_pkg_home_key(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> str {
+    let start = if skip <= pkgs.len() { skip } else { 0u64 }
+    match pkg_home_index(pkgs, skip, path) {
         .Some(i) => "home:${i - start}:${pkgs[i].root}"
         .None => "<none>"
     }
@@ -443,12 +460,7 @@ fn k2_native_pkg_key(mut disk: blood.drive_core.Disk, mut h: K2TestHost, path: s
         }
     }
     let .Some(prog) = h.program else { return .None }
-    let skip = if h.lib is .Some(l) && prog.pkgs.len() >= l.packages.len() && (for j in 0..l.packages.len() {
-        if prog.pkgs[j].id != l.packages[j].id { break false }
-    } else { true }) {
-        l.packages.len()
-    } else { 0u64 }
-    .Some(k2_pkg_home_key(prog.pkgs, skip, path))
+    .Some(k2_pkg_home_key(prog.pkgs, host_pkg_skip(h, prog), path))
 }
 
 fn k2_native_inputs_cached(mut disk: blood.drive_core.Disk, mut h: K2TestHost, target: str, path: str, mut memo: Map<(str, str), blood.emit.NativeLinkSpec>) -> blood.emit.NativeLinkSpec needs { std.os.Libc } fails { HostRefusal } {
@@ -534,10 +546,12 @@ fn k2_live(owner: blood.store_v2.Session, pin: blood_core.PublishFence) -> bool 
     owner.view().fence() == pin && (owner.current_on_disk() ?? false)
 }
 
-/// A direct test request may use a direct dev-image backend: never a listing, trace, guided
-/// search, replay, explicit VM, or LLVM-only Release/Guarded run.
+/// A direct test request may use a direct dev-image backend: never a plain listing (except
+/// `--list --portable-keys`, which must match the `dev_image` bit of `blood test` on direct-backend
+/// hosts such as macOS arm64), trace, guided search, replay, explicit VM, or LLVM-only
+/// Release/Guarded run.
 fn k2_direct_request(req: TestRequest) -> bool {
-    !req.list && !req.trace && (req.engine is .Auto | .Native) && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !(req.cases is .Search) && !(req.cases is .Replay)
+    (!req.list || req.portable_keys) && !req.trace && (req.engine is .Auto | .Native) && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !(req.cases is .Search) && !(req.cases is .Replay)
 }
 
 /// Pure decision for whether a test invocation needs `CloseTarget.dev_image = true`.
@@ -700,7 +714,7 @@ priv struct CohortRefusal {
     priv fault: blood.drive_core.Fault
 }
 
-priv fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: blood.query.ClosedBundle, t: blood.runner.SelectedTest, h: K2TestHost, cache_objs_dir: str, cold: bool, native: blood.emit.NativeLinkSpec, sources: Map<blood.link.UnitId, compiler.UnitSource>, scratch_dir: str, bin: str, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan, capture: NativeProofCapture = .Off) -> ObservedNativeProof needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.Fault, CohortRefusal } {
+priv fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: blood.query.ClosedBundle, t: blood.runner.SelectedTest, h: K2TestHost, cache_objs_dir: str, cold: bool, native: blood.emit.NativeLinkSpec, move sources: Map<blood.link.UnitId, compiler.UnitSource>, scratch_dir: str, bin: str, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan, capture: NativeProofCapture = .Off) -> ObservedNativeProof needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.Fault, CohortRefusal } {
     if t.target != blood.drive_core.host_target_triple() || !blood.runner.matches_selected_test(closed, t) || blood.runner.selected_test_vm_only(t) || t.engine is .Auto | .Vm {
         fail blood.drive_core.build_fault_word(.Lower, t.name, "invalid selected native dispatch", .Emit)
     }
@@ -733,12 +747,15 @@ priv fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed:
     defer release_objs_read_lease(move objs_lease)
     let eff_host_cache = leased_host_cache(host_cache, host_cache_access, objs_lease)
     let (result, cc) = try {
-        blood.emit.emit_with_sources_for_build_archived(
-            move closed, purpose, .Executable, cc_path, cache_objs_dir, receipts,
-            h.identity.emitter, eff_host_cache, host_cache_access, sources, .Off, false,
-            Map.new(), [], sanitizer, blood.drive_core.BuildKnobs {}, Option<str>.None,
-            move staged_archive,
-        )?
+        let src_feed = blood.emit.EmitSources.Eager { sources: move sources }
+        provide { blood.emit.UnitSourceLoader.Empty } {
+            blood.emit.emit_with_sources_for_build_archived(
+                move closed, purpose, .Executable, cc_path, cache_objs_dir, receipts,
+                h.identity.emitter, eff_host_cache, host_cache_access, src_feed, .Off, false,
+                Map.new(), [], sanitizer, blood.drive_core.BuildKnobs {}, Option<str>.None,
+                move staged_archive,
+            )?
+        }
     } catch {
         why => {
             let is_conflict = why is .ReuseConflict { .. }
@@ -953,7 +970,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
     defer { blood.drive_core.link_unlink_publish_lock(lock_bin) }
     if k2_test_objs_cache_dir(disk, h, cold) is .Some(objs_dir) {
         let capture: NativeProofCapture = if cold { .Off } else { k2_verdicts_proof_capture(disk, h, native, test_id) }
-        let link_obs = try { k2_emit_cached_test_binary(mut disk, move closed, t, h, objs_dir, cold, native, sources, dir, bin, mut prof, mut phase, capture)? } catch {
+        let link_obs = try { k2_emit_cached_test_binary(mut disk, move closed, t, h, objs_dir, cold, native, move sources, dir, bin, mut prof, mut phase, capture)? } catch {
             CohortRefusal { fault } => {
                 k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
                 fail HostRefusal { text: blood.diag.render_fault(fault, .Compact) }

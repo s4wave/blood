@@ -292,12 +292,35 @@ pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<blood.SigParam>, r
             }
             if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_usdot\") requires `(simd<i32, N/4>, simd<u8, N>, simd<i8, N>) -> simd<i32, N/4>` for N in 16|32|64") }
         }
-        if id is blood.intrinsics.IntrinsicId.SimdCompress {
+        if id is .SimdCompress | .SimdPermute {
+            let is_perm = id is .SimdPermute
             let ok = match sn_simd_shape(types, ret) {
-                Option.Some((false, bits, w)) => blood.intrinsics.simd_compress_shape_ok(bits.to_u64(), w.to_u64())
+                .Some((false, bits, w)) => blood.intrinsics.simd_compress_shape_ok(bits.to_u64(), w.to_u64())
+                    && (!is_perm || (params.len() == 2
+                        && sn_simd_exact(types, params[0].ty, false, bits, w)
+                        && sn_simd_exact(types, params[1].ty, false, bits, w)))
                 _ => false
             }
-            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_compress\") requires `(simd<T, N>, simd<bool, N>) -> simd<T, N>` for u8 (16|32|64), u32 (4|8|16), or u64 (2|4|8)") }
+            if !ok {
+                let rhs = if is_perm { "simd<T, N>" } else { "simd<bool, N>" }
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires `(simd<T, N>, ${rhs}) -> simd<T, N>` for u8 (16|32|64), u32 (4|8|16), or u64 (2|4|8)")
+            }
+        }
+        if id is .SimdMulQ15 | .SimdWrappingMulQ15 | .SimdMulQ15Add | .SimdMulQ15Sub {
+            let ternary = id is .SimdMulQ15Add | .SimdMulQ15Sub
+            let want_n: u64 = if ternary { 3u64 } else { 2u64 }
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 16, w)) if w == 8u32 || w == 16u32 =>
+                    params.len() == want_n
+                        && sn_simd_exact(types, params[0].ty, true, 16, w)
+                        && sn_simd_exact(types, params[1].ty, true, 16, w)
+                        && (!ternary || sn_simd_exact(types, params[2].ty, true, 16, w))
+                _ => false
+            }
+            if !ok {
+                let shape = if ternary { "(simd<i16, N>, simd<i16, N>, simd<i16, N>) -> simd<i16, N>" } else { "(simd<i16, N>, simd<i16, N>) -> simd<i16, N>" }
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires `${shape}` for N in 8|16")
+            }
         }
         if id is blood.intrinsics.IntrinsicId.SimdMadd {
             let ok = match sn_simd_shape(types, ret) {
@@ -306,6 +329,20 @@ pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<blood.SigParam>, r
                 _ => false
             }
             if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_madd\") requires `(simd<i16, 8|16>, simd<i16, 8|16>) -> simd<i32, 4|8>`") }
+        }
+        if id is .SimdSatUsmadd {
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 16, w)) if w == 8u32 || w == 16u32 =>
+                    params.len() == 2
+                        && sn_simd_exact(types, params[0].ty, false, 8, w * 2)
+                        && sn_simd_exact(types, params[1].ty, true, 8, w * 2)
+                _ => false
+            }
+            if !ok {
+                let shape = "(simd<u8, N>, simd<i8, N>) -> simd<i16, N/2>"
+                let msg = "@intrinsic(\"simd_sat_usmadd\") requires `${shape}` for N in 16|32"
+                fail sn_intrinsic_refusal(body, msg)
+            }
         }
         if id is blood.intrinsics.IntrinsicId.SimdWidenU8 || id is blood.intrinsics.IntrinsicId.SimdWidenI8 {
             let signed = id is blood.intrinsics.IntrinsicId.SimdWidenI8
@@ -548,7 +585,7 @@ priv fn sv_value_matches_ty(types: blood.Types, values: Vec<blood.SigValue>, id:
     match values[id.to_u64()] {
         blood.SigValue.Lit { lit: blood.SigLit.Typed { ty, .. } } => sv_ty_matches(types, ty, check)
         blood.SigValue.BufNew { elem } => sv_ty_matches(types, elem, check)
-        blood.SigValue.MakeStruct { ty, fields } | blood.SigValue.MakeEnum { ty, fields, .. } =>
+        blood.SigValue.MakeStruct { ty, fields, .. } | blood.SigValue.MakeEnum { ty, fields, .. } =>
             sv_ty_matches(types, ty, check) || (for fid in fields { if sv_value_matches_ty(types, values, fid, check, depth + 1u64) { break true } } else { false })
         blood.SigValue.List { items } | blood.SigValue.Call { args: items, .. } =>
             for iid in items { if sv_value_matches_ty(types, values, iid, check, depth + 1u64) { break true } } else { false }

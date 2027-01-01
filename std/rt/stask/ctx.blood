@@ -11,7 +11,7 @@ namespace std.rt;
 pub const TASK_CTX_SP: u64 = 0u64
 pub const TASK_CTX_WORKER_SP: u64 = 8u64
 pub const TASK_CTX_SAVED: u64 = 16u64
-pub const TASK_CTX_BYTES: u64 = 336u64
+pub const TASK_CTX_BYTES: u64 = 352u64
 /// Where the scheduler block keeps the hook that `blood_rt_task_call` runs.
 pub const TASK_SCHED_HOOK: u64 = 8u64
 
@@ -27,84 +27,89 @@ pub const TLS_TASK_WORKER: u64 = 496u64
 pub const TLS_TASK_PIN: u64 = 504u64
 
 /// The [[RtTls]] words that describe what a task is doing rather than its thread: cancellation,
-/// scopes, traps, masks and held locks. They leave with a parked task and return with it. Allocator
-/// caches and [[TLS_TASK_WORKER]] stay with the thread, and [[TLS_TASK_PIN]] is `0` at every switch.
+/// scopes, traps, masks, held locks and the id that owns `std.hot` handles. They leave with a parked
+/// task and return with it. Allocator caches and [[TLS_TASK_WORKER]] stay with the thread, and
+/// [[TLS_TASK_PIN]] is `0` at every switch.
 ///
 /// `264` and `272` are `std.hot.TLS_HELD_HOT_LEASE` and `std.hot.TLS_HOT_LEASE_UNWIND_ABI`, by value
 /// because a trimmed `std` may leave `std.hot` out.
-pub const TASK_TLS_WORDS: [u64; 25] = [
+pub const TASK_TLS_WORDS: [u64; 26] = [
     TLS_POOL_RUN_HEAD, TLS_POOL_ROOT_TAG, std.sync.TLS_HELD_MUTEX, std.sync.TLS_EXPORT_DEPTH,
     TLS_CANCEL_CELL, TLS_CANCEL_HUB, TLS_POOL_SLOT_PAGE, TLS_POOL_SLOT_HINT, TLS_CANCEL_WAIT,
     TLS_JOB_TRAP_CODE, TLS_PENDING_BOX, TLS_PENDING_DROP, TLS_UNWIND_TRAP_CODE,
     TLS_UNWIND_BOX_HEAD, TLS_UNWIND_CLEANUP_HEAD, TLS_NATIVE_JOIN_LIVE, TLS_NATIVE_JOIN_CELL,
     264u64, 272u64, TLS_MASK_DEPTH, TLS_CONT_STATE,
-    TLS_JOB_ID, TLS_CONT_END, TLS_LOCKDEP, TLS_TASK,
+    TLS_JOB_ID, TLS_CONT_END, TLS_HOT_TID, TLS_LOCKDEP, TLS_TASK,
 ]
 /// The [[RtTls]] words owned by the OS worker thread rather than any running task: sanitizer and
 /// profiler state, buffer and 16-byte box caches, host CPU cache, job-id stride, cached net wake
-/// cell, and the thread's worker pointer. Everything in [[TASK_TLS_WORDS]] or here is allowlisted
-/// by `BLOOD_STASK_TLS_CHECK=1`; every other word in [[RtTls]] (including [[TLS_TASK_PIN]] and
-/// free slots `376..480`) must be `0` at every unpinned task switch.
-priv const TASK_THREAD_TLS_WORDS: [u64; 16] = [
+/// cell, decoded `std.hot` handles, the bounds of the thread's own stack, and the thread's worker
+/// pointer. Everything in [[TASK_TLS_WORDS]] or here is allowlisted by `BLOOD_STASK_TLS_CHECK=1`;
+/// every other word in [[RtTls]] (including [[TLS_TASK_PIN]] and the free slot `480`) must be `0` at
+/// every unpinned task switch.
+priv const TASK_THREAD_TLS_WORDS: [u64; 28] = [
     TLS_FLAGS, TLS_BUF_HEAD_0, TLS_BUF_HEAD_1, TLS_BUF_EXT, TLS_HOST_CPU,
     TLS_PROF_FLUSHED_ALLOCS, TLS_PROF_FLUSHED_BYTES, TLS_PROF_FLUSHED_COPIES,
     TLS_PROF_SITES, TLS_PROF_STATE,
     TLS_JOB_ID_CUR, TLS_JOB_ID_END, TLS_BOX_HEAD_16, TLS_BOX_DEPTH_16,
     TLS_NET_WAKE, TLS_TASK_WORKER,
+    TLS_HOT_CACHE_BASE, TLS_HOT_CACHE_KEY, TLS_HOT_CACHE_RAW0, TLS_HOT_CACHE_PLAIN0,
+    TLS_HOT_CACHE_RAW1, TLS_HOT_CACHE_PLAIN1, TLS_HOT_CACHE_RAW2, TLS_HOT_CACHE_PLAIN2,
+    TLS_HOT_CACHE_RAW3, TLS_HOT_CACHE_PLAIN3, TLS_STACK_LO, TLS_STACK_HI,
 ]
-/// Bitmask of the 41 allowlisted [[RtTls]] word indices (`0..63`): the 25 task-swapped words in
-/// [[TASK_TLS_WORDS]] plus the 16 thread-owned words in [[TASK_THREAD_TLS_WORDS]]. Verified by
+/// Bitmask of the 54 allowlisted [[RtTls]] word indices (`0..63`): the 26 task-swapped words in
+/// [[TASK_TLS_WORDS]] plus the 28 thread-owned words in [[TASK_THREAD_TLS_WORDS]]. Verified by
 /// `stask_tests.blood` against both arrays so they cannot drift.
-priv const STASK_TLS_ALLOW_MASK: u64 = 0x6000_47FE_5AFF_FFFFu64
+priv const STASK_TLS_ALLOW_MASK: u64 = 0x6FFF_C7FE_5AFF_FFFFu64
 
 /// Where [[TLS_TASK]]'s saved word sits, seeded with the task's own address before its first run.
-priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 24u64 * 8u64
+priv const TASK_CTX_SELF: u64 = TASK_CTX_SAVED + 25u64 * 8u64
 /// Where [[TLS_LOCKDEP]]'s saved word sits, seeded with [[LOCKDEP_TLS_OFF]]: a held-lock list is 4 KiB
 /// from a table sized for threads, so lock-order checks leave stackful tasks out.
-priv const TASK_CTX_LOCKDEP: u64 = TASK_CTX_SAVED + 23u64 * 8u64
+priv const TASK_CTX_LOCKDEP: u64 = TASK_CTX_SAVED + 24u64 * 8u64
 
 /// ThreadSanitizer's fiber for the task and for the worker that runs it, used only in its builds.
-pub const TASK_CTX_FIBER: u64 = 296u64
-pub const TASK_CTX_WORKER_FIBER: u64 = 304u64
+pub const TASK_CTX_FIBER: u64 = 304u64
+pub const TASK_CTX_WORKER_FIBER: u64 = 312u64
 
 /// The scheduler's words, after the switch context.
-priv const T_NEXT: u64 = 336u64
+priv const T_NEXT: u64 = 352u64
 /// What the task asked its worker to do when it left its stack: a `TASK_ACT_*`.
-pub const T_ACTION: u64 = 344u64
+pub const T_ACTION: u64 = 360u64
 /// The park in progress: its address, the value it expects there, and its deadline (`0` for none).
-priv const T_ADDR: u64 = 352u64
-priv const T_EXPECT: u64 = 360u64
-priv const T_DEADLINE: u64 = 368u64
+priv const T_ADDR: u64 = 368u64
+priv const T_EXPECT: u64 = 376u64
+priv const T_DEADLINE: u64 = 384u64
 /// The task's place in the timer heap plus one, `0` when it is in none, or [[TIMER_FIRING]].
-priv const T_TIMER: u64 = 376u64
+priv const T_TIMER: u64 = 392u64
 /// Neighbours among the tasks parked on the same address, and whether the task is parked at all
 /// (guarded by the bucket, as are the words from [[T_LOT_LAST]] on).
-priv const T_LOT_PREV: u64 = 384u64
-priv const T_LOT_NEXT: u64 = 392u64
-priv const T_LINKED: u64 = 400u64
+priv const T_LOT_PREV: u64 = 400u64
+priv const T_LOT_NEXT: u64 = 408u64
+priv const T_LINKED: u64 = 416u64
 /// The job: its scope's live word, its code, its packet and the packet's size.
-priv const T_LIVE: u64 = 408u64
-priv const T_CODE: u64 = 416u64
-priv const T_ENV: u64 = 424u64
-priv const T_PAY: u64 = 432u64
+priv const T_LIVE: u64 = 424u64
+priv const T_CODE: u64 = 432u64
+priv const T_ENV: u64 = 440u64
+priv const T_PAY: u64 = 448u64
 /// Only the first task parked on an address keeps these: the last one there, and the first ones of the
 /// neighbouring addresses in the bucket.
-priv const T_LOT_LAST: u64 = 440u64
-priv const T_LOT_UP: u64 = 448u64
-priv const T_LOT_DOWN: u64 = 456u64
+priv const T_LOT_LAST: u64 = 456u64
+priv const T_LOT_UP: u64 = 464u64
+priv const T_LOT_DOWN: u64 = 472u64
 /// A packet of at most [[JOB_INLINE]] bytes, copied here.
-priv const T_PACKET: u64 = 464u64
+priv const T_PACKET: u64 = 480u64
 /// Coarse monotonic ms timestamp stamped when the task parks in [[lot_park]].
-priv const T_PARKED_AT: u64 = 504u64
+priv const T_PARKED_AT: u64 = 520u64
 /// Monotonic ns timestamp stamped when the task is woken or enqueued while `S_MEASURE != 0`.
-priv const T_ENQUEUED_NS: u64 = 512u64
+priv const T_ENQUEUED_NS: u64 = 528u64
 /// Stack size class index (`0..STACK_CLASSES`): `0` = 64 KiB, `1` = 256 KiB, `2` = 1 MiB, `3` = 8 MiB.
-priv const T_CLASS: u64 = 520u64
+priv const T_CLASS: u64 = 536u64
 /// Live parked-stack trim state (`u32`, atomic): a `LIVE_*` constant.
-priv const T_LIVE_STATE: u64 = 528u64
+priv const T_LIVE_STATE: u64 = 544u64
 /// Worker block address that last ran this task before an unpinned switch (used only when
 /// `BLOOD_STASK_MIGRATE=1`).
-priv const T_LAST_WORKER: u64 = 536u64
+priv const T_LAST_WORKER: u64 = 552u64
 priv const TASK_REC_BYTES: u64 = 576u64
 
 /// States of [[T_LIVE_STATE]] for live parked-stack page trimming below `SP`.
@@ -185,6 +190,13 @@ pub fn task_stack_class_for_kib(kib: u64) -> u64 {
     else if kib <= 256u64 { STACK_CLASS_256K }
     else if kib <= 1024u64 { STACK_CLASS_1M }
     else { STACK_CLASS_8M }
+}
+
+/// The usable stack `[lo, hi)` of the task whose record is `t`. The record lies above it.
+@inline
+@overflow(wrap)
+priv fn task_stack_bounds(t: u64) -> (u64, u64) {
+    (t + TASK_REC_BYTES - stack_class_usable(rt_load_u64(t, T_CLASS)), t)
 }
 
 /// Size class index of the running or parked task record `t`.

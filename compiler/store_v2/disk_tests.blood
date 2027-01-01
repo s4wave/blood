@@ -399,7 +399,9 @@ test "real SystemFs publish never truncates a hard-linked owner lock" {
         let victim = "$root/victim"
         std.sys.Fs.write(victim, std.bytes.of_str("sentinel"))?
         std.sys.Fs.remove("$dir/owner")?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(victim.clone()), std.path.OsPath.from_str("$dir/owner"))?
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(victim), std.path.OsPath.from_str("$dir/owner"),
+        )?
         let s = recover_tip(dir)?
         s.set_owner_label("load")
         let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
@@ -425,7 +427,9 @@ test "real SystemFs publish replaces a hard-linked owner sidecar without touchin
         let victim = "$root/victim2"
         std.sys.Fs.write(victim, std.bytes.of_str("sentinel2"))?
         std.sys.Fs.remove("$dir/owner.info")?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(victim.clone()), std.path.OsPath.from_str("$dir/owner.info"))?
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(victim), std.path.OsPath.from_str("$dir/owner.info"),
+        )?
         let s = recover_tip(dir)?
         s.set_owner_label("check")
         let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
@@ -628,4 +632,29 @@ test "write_segment detaches hard-linked store segments and rejects post-open li
             assert_hardlinked_store_publish_isolated(dir)?
         }
     }
+}
+
+test "replay rejects a mismatched fence.exact before updating cursor fields" {
+    let g = genesis()
+    let bad_fence = blood_core.PublishFence {
+        scope: branch_scope(7, "main"),
+        head: g.id(),
+        generation: blood_core.CheckoutGen { value: 0 },
+        exact: blood_core.blob_id(b"bad-exact"),
+    }
+    let bad = Frame {
+        format: WAL_FORMAT, serial: 1, previous: blood_core.ContentDigest.zero(),
+        expected: .None, fence: bad_fence, writer: 7, issued: 0,
+        start: 0, end: 0, directory: [], log_gen: 0, added: [],
+    }
+    let store = Store.new(0, "")
+    let init_fence = store.fence()
+    assert (try replay(mut store, bad, .None, [], 0)) is .Err(.Corrupt)
+    assert store.writer == 0 && store.fence() == init_fence
+
+    let fresh = Store.new(0, "")
+    let ok_fence = blood_core.PublishFence { exact: store_exact(g.image, 0), ..bad_fence }
+    let ok = Frame { fence: ok_fence, ..bad }
+    let a0 = replay(mut fresh, ok, .None, [], 0)?
+    assert fresh.writer == 7 && fresh.fence() == a0.fence && a0.fence == ok_fence
 }

@@ -8,8 +8,8 @@
 namespace std.rt;
 
 /// ROOT_SLAB_SHARED is the portable `RtRoot` word holding the shared abandoned-slab ring head
-/// pointer in bits `1..64` and the ring spinlock in bit `0` (`RtRoot` gap `240..248`, cache line 3).
-pub const ROOT_SLAB_SHARED: u64 = 240u64
+/// pointer in bits `1..64` and the ring spinlock in bit `0` (`RtRoot` `248..256`, cache line 3).
+pub const ROOT_SLAB_SHARED: u64 = 248u64
 
 /// SLAB_SHARED_LOCK is the spinlock bit (bit 0) in `RtRoot[ROOT_SLAB_SHARED]`.
 priv const SLAB_SHARED_LOCK: u64 = 1u64

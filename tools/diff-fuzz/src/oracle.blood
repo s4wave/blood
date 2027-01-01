@@ -237,9 +237,41 @@ priv fn is_backtrace_frame_prefix(text: str, index: u64) -> bool {
     cursor == 0 || text.byte(cursor - 1) == '\n'
 }
 
+/// Matches the trailing `0x<hex>` of a symbolized runtime backtrace frame
+/// (`^\s*#[0-9]+\s+<sym> (0x<hex>)$`) at EOF, `\n`, or `\r\n`, keeping `<sym>` intact.
+priv fn is_symbolized_frame_address(text: str, index: u64, end: u64) -> bool {
+    let length = text.len()
+    if index < 2 || text.byte(index - 2) != ' ' || text.byte(index - 1) != '(' { return false }
+    if end >= length || text.byte(end) != ')' { return false }
+    let after = end + 1
+    let at_eol = after == length
+        || text.byte(after) == '\n'
+        || (text.byte(after) == '\r' && after + 1 < length && text.byte(after + 1) == '\n')
+    if !at_eol { return false }
+    let sym_end = index - 2
+    let line_start = sym_end
+    while line_start > 0 && text.byte(line_start - 1) != '\n' {
+        line_start -= 1
+    }
+    let cursor = line_start
+    while cursor < sym_end && (text.byte(cursor) == ' ' || text.byte(cursor) == '\t') {
+        cursor += 1
+    }
+    if cursor >= sym_end || text.byte(cursor) != '#' { return false }
+    cursor += 1
+    while cursor < sym_end && text.byte(cursor) >= '0' && text.byte(cursor) <= '9' {
+        cursor += 1
+    }
+    while cursor < sym_end && (text.byte(cursor) == ' ' || text.byte(cursor) == '\t') {
+        cursor += 1
+    }
+    cursor < sym_end && is_backtrace_frame_prefix(text, cursor)
+}
+
 /// Replaces `0x<hex>` only in explicit address contexts (`pc=`, `addr=`, `ip=`, `sp=`, `fp=`,
-/// `bp=`, bracketed `[0x...]`, `at 0x...`, or backtrace frame lines `  #N 0x...` with >= 6 hex
-/// digits) so ordinary hexadecimal constants in diagnostics, stdout, and generated headers stay intact.
+/// `bp=`, bracketed `[0x...]`, `at 0x...`, or backtrace frame lines `  #N 0x...` and
+/// `  #N <sym> (0x...)` with >= 6 hex digits) so ordinary hexadecimal constants in diagnostics,
+/// stdout, and generated headers stay intact.
 priv fn scrub_address_contexts(text: str) -> str {
     let out = ""
     let index: u64 = 0
@@ -257,7 +289,10 @@ priv fn scrub_address_contexts(text: str) -> str {
             let digits = end - (index + 2)
             let bracketed = digits >= 6 && index > 0 && text.byte(index - 1) == '[' && end < length && text.byte(end) == ']'
             let after_at = digits >= 6 && ends_with_token(text, index, "at ")
-            let frame = digits >= 6 && is_backtrace_frame_prefix(text, index)
+            let frame = digits >= 6 && (
+                is_backtrace_frame_prefix(text, index)
+                    || is_symbolized_frame_address(text, index, end)
+            )
             if has_address_prefix(text, index) || bracketed || after_at || frame {
                 out.push("<ADDR>")
             } else {
@@ -2242,6 +2277,27 @@ priv fn render_incremental_summary(summary: IncrementalSummary) -> str {
     out
 }
 
+/// Cap on the automatic `--jobs` default (explicit `--jobs N` is uncapped), keeping concurrent
+/// child-compiler memory, scratch disk, and file descriptors bounded on wide hosts while filling
+/// a 16-vCPU host at the default `--blood-jobs 2`.
+priv const MAX_DEFAULT_INCREMENTAL_JOBS: u64 = 8
+
+/// Validates `--jobs` and `--blood-jobs` (in flag order) and resolves an unset `--jobs` to
+/// `clamp(available_width / blood_jobs, 1, MAX_DEFAULT_INCREMENTAL_JOBS)`. Explicit `--jobs`
+/// values are returned unchanged.
+priv fn resolve_incremental_jobs(raw: Option<u64>, blood_jobs: u64, available_width: u64) -> u64 fails { Problem } {
+    if raw is .Some(n) && n == 0 {
+        fail Problem { message: "--jobs must be at least 1" }
+    }
+    if blood_jobs == 0 {
+        fail Problem { message: "--blood-jobs must be at least 1" }
+    }
+    match raw {
+        .Some(n) => n
+        .None => std.num.max(1, std.num.min(available_width / blood_jobs, MAX_DEFAULT_INCREMENTAL_JOBS))
+    }
+}
+
 priv fn validate_chain_bounds(chains: u64, chain_steps: u64) fails { Problem } {
     if chains > MAX_INCREMENTAL_CHAINS {
         fail Problem { message: "--chains must be in 0..=$MAX_INCREMENTAL_CHAINS (got $chains)" }
@@ -2339,10 +2395,9 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
         }
         let replay_dir = require_non_empty_dir("--replay", options.replay)?
         let std_store_raw = require_non_empty_dir("--std-store", options.std_store)?
-        let jobs = options.jobs
-        if jobs == 0 { fail Problem { message: "--jobs must be at least 1" } }
         let blood_jobs = options.blood_jobs
-        if blood_jobs == 0 { fail Problem { message: "--blood-jobs must be at least 1" } }
+        // Validate --jobs and --blood-jobs before --list or case selection without probing the pool.
+        let _ = resolve_incremental_jobs(options.jobs, blood_jobs, 1)?
         let timeout_sec = resolve_timeout_sec(options.timeout, 60)?
         let is_replay = replay_dir is .Some
         let oracle: OracleMode = .Fresh
@@ -2417,6 +2472,8 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
         let repro_target: Option<str> = if !is_replay || out_dir.len() > 0 { .Some(out_dir) } else { .None }
         let started = std.sys.Clock.now()
 
+        let available_width = if options.jobs is .None && selected.len() > 1 { std.tasks.Tasks.width() } else { 1 }
+        let jobs = resolve_incremental_jobs(options.jobs, blood_jobs, available_width)?
         let results: Vec<CaseResult> = Vec.with_capacity(selected.len())
         if jobs <= 1 || selected.len() <= 1 {
             for index in 0..selected.len() {

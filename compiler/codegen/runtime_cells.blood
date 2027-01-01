@@ -3,7 +3,8 @@ namespace compiler;
 
 /// The zeroed runtime singletons: `@lang("rt_root")`'s process-wide block, `@lang("rt_tls")`'s
 /// per-thread block, and the per-thread word behind `current_tid()`: the id of the stackful task
-/// running on the thread, or `0`, when the word's own address is the id.
+/// running on the thread, or `0`, when the word's own address is the id. That id and
+/// address are unique only among live tasks and threads; either may be recycled after an exit.
 @derive(Copy)
 pub enum RtSingleton { Root, Tls, Tid }
 

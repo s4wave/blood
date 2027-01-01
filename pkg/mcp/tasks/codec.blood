@@ -129,7 +129,9 @@ priv fn encode_create_task(task: Task) -> mcp.JsonObject fails { Error } {
     parse_json_object(out.into_str_lossy())?
 }
 
-priv fn encode_detailed_task(task: DetailedTask) -> mcp.JsonObject fails { Error } {
+/// Encodes a `DetailedTask` as a JSON object (without `resultType`) for `tasks/get` replies or
+/// `notifications/tasks` payloads.
+pub fn encode_detailed_task(task: DetailedTask) -> mcp.JsonObject fails { Error } {
     validate_task_fields(
         task.task_id,
         task.created_at,

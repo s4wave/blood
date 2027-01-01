@@ -323,6 +323,10 @@ priv struct FindDotAcc {
     priv seen_targets: Set<blood_core.DefId> = Set.new()
     priv extra_names: Vec<blood.find.NameEntry> = []
     priv dot_sites: Vec<blood.find.ExprDots> = []
+    /// `.CheckedMembers` sites lowered to `Callee.Local`, `Callee.Member`, or `Intrinsic(.BufSet)`.
+    priv local_sites: Set<u32> = Set.new()
+    priv member_sites: Set<u32> = Set.new()
+    priv buf_set_sites: Set<u32> = Set.new()
 }
 
 priv fn find_slot_ids(targets: [blood.ingest.Target]) -> Vec<blood_core.DefId> {
@@ -364,9 +368,15 @@ priv fn find_scan_cfg_dots(
 ) {
     if depth >= MAX_FIX_CFG_DEPTH { return }
     for oi in 0..g.ops.rows.len() {
-        let blood.cfg.Op.Call { callee, args, .. } = g.ops.rows[oi] else { continue }
         if oi >= g.spans.rows.len() { continue }
         let .Some(span) = g.spans.rows[oi] else { continue }
+        if g.ops.rows[oi] is .Intrinsic { row: .BufSet, .. } {
+            if mode is .CheckedMembers && want.get_view(span) is .Some(m) && m == "set" {
+                let _ = acc.buf_set_sites.insert(span)
+            }
+            continue
+        }
+        let blood.cfg.Op.Call { callee, args, .. } = g.ops.rows[oi] else { continue }
         let .Some(member) = want.get_cloned(span) else { continue }
         let resolved: Option<(blood_core.DefId, blood.Hash, str)> = match mode {
             .Draft => .None
@@ -396,7 +406,8 @@ priv fn find_scan_cfg_dots(
                     if idx >= ops.len() || ops[idx] != member { continue }
                     .Some((tid, tstem, lint_k2_name(entries, entry_at, tid, mut names)))
                 }
-                .Member | .Local => .None
+                .Local => { let _ = acc.local_sites.insert(span); .None }
+                .Member => { let _ = acc.member_sites.insert(span); .None }
             }
         }
         let .Some((tid, tstem, cname)) = resolved else { continue }
@@ -441,6 +452,46 @@ priv struct FindDefBuilt {
     priv unchecked_dots: bool = false
 }
 
+/// Hydrate a stored `SlotForm` into a `Draft`, mapping `Unsupported` to `.None` and `Corrupt` to
+/// `QueryFault.Invalid` (shared by `find_build_def` and open-dot note filtering).
+priv fn find_hydrate_draft(
+    move form: blood.ingest.SlotForm,
+    targets: Vec<blood.ingest.Target>,
+) -> Option<blood.Draft> fails { blood.query.QueryFault } {
+    try { .Some(blood.ingest.hydrate_slot_draft(move form, targets)?) } catch {
+        blood.Unsupported { .. } => .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+}
+
+/// Scan every checked CFG root (`cfg`, `ops`, `step_cfg`) of `core` for open dot calls in `want`.
+/// Returns `true` when `core.types` is `.Checked`, `false` otherwise.
+priv fn find_scan_core_dots(
+    core: blood.query.CheckCore,
+    id: blood_core.DefId,
+    stem: blood.Hash,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    mode: FindDotMode,
+    want: Map<u32, str>,
+    mut names: Map<blood_core.DefId, str>,
+    mut acc: FindDotAcc,
+) -> bool {
+    let .Checked { cfg, ops, slot_lineages, slot_hashes, step_cfg, .. } = core.types else {
+        return false
+    }
+    let sl = slot_lineages.view_of()
+    let sh = slot_hashes.view_of()
+    find_scan_cfg_dots(cfg, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+    for op in ops {
+        find_scan_cfg_dots(op, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+    }
+    if step_cfg is .Some(sc) {
+        find_scan_cfg_dots(sc, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+    }
+    true
+}
+
 /// Build one `blood.find.FindDef` from `cs` and `sites`, optionally enriching `dot_sites` from
 /// `CheckCore` (shared by `blood lint --fix` and `blood rewrite` `.Replace`).
 priv fn find_build_def(
@@ -463,10 +514,7 @@ priv fn find_build_def(
     let blood.query.MemberInput { form, visibility, trust, sidecar, targets, .. } = move input
     let blood.query.FormSidecar { locals, type_params, .. } = move sidecar
     let slot_ids = find_slot_ids(targets.view_of())
-    let draft = try { blood.ingest.hydrate_slot_draft(form, targets)? } catch {
-        blood.Unsupported { .. } => return .None
-        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
-    }
+    let .Some(draft) = find_hydrate_draft(move form, targets)? else { return .None }
     let want = Map.new<u32, str>()
     match mode {
         .Draft => ()
@@ -485,20 +533,9 @@ priv fn find_build_def(
     let acc = FindDotAcc {}
     let unchecked_dots = false
     if want.len() > 0u64 {
-        let checked = false
-        if lint_k2_core(mut cs, id)? is .Some(core) {
-            if core.types is .Checked { cfg, ops, slot_lineages, slot_hashes, step_cfg, .. } {
-                checked = true
-                let sl = slot_lineages.view_of()
-                let sh = slot_hashes.view_of()
-                find_scan_cfg_dots(cfg, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
-                for op in ops {
-                    find_scan_cfg_dots(op, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
-                }
-                if step_cfg is .Some(sc) {
-                    find_scan_cfg_dots(sc, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
-                }
-            }
+        let checked = match lint_k2_core(mut cs, id)? {
+            .Some(core) => find_scan_core_dots(core, id, stem, entries, entry_at, mode, want, mut names, mut acc)
+            .None => false
         }
         unchecked_dots = !checked && (match mode {
             .CheckedMembers { members, .. } => for m in want.values_view() {

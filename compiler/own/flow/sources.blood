@@ -640,16 +640,34 @@ priv fn flow_ty_holds_ref_to(dh: blood.Hash, types: blood.Types, env: blood.Sigs
 /// slot at `(src_ty, src_steps)`. Checks the instantiated caller types rather than uninstantiated
 /// formals so slot-address provenance survives generic helpers (`addr<T>`), trait/service ops
 /// (`Callee.Op`), opaque callable params (`Callee.Local`), and `Mut`-widened summary rows, while
-/// keeping referent-only returns (`from_t<T>`, `Fwd.fwd`, `mut [T] -> [T]`) non-slot.
-priv fn flow_targets_hold_ref_to(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, targets: Vec<blood.TyId>, target_steps: Vec<blood.PathStep>, src_ty: blood.TyId, src_steps: Vec<blood.PathStep>) -> bool {
+/// keeping referent-only returns (`from_t<T>`, `Fwd.fwd`, `mut [T] -> [T]`) non-slot. When
+/// `skip_str` holds, a projected `str` returns `false` because `view str` is a `(ptr, len)` pair.
+priv fn flow_targets_hold_ref_to(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, targets: Vec<blood.TyId>,
+    target_steps: Vec<blood.PathStep>, src_ty: blood.TyId, src_steps: Vec<blood.PathStep>,
+    skip_str: bool,
+) -> bool {
     let any_may_hold = false
     for ty in targets {
         let ti = blood.Ordinal.index(ty)
         if ti >= d.type_own.len() || d.type_own[ti].holds_ref || d.type_own[ti].has_param { any_may_hold = true; break }
     }
     if !any_may_hold { return false }
+    if skip_str && src_steps.len() == 0 {
+        let sti = blood.Ordinal.index(src_ty)
+        if sti < d.type_own.len() && d.type_own[sti].is_str { return false }
+    }
     let memo = type_memo_new()
     let Option.Some(want) = own_project_key(g.header.hash, g.types, env, mut memo, src_ty, src_steps) else { return true }
+    if skip_str {
+        let .Some(uw) = own_unwrap_refined(g.header.hash, g.types, env, mut memo, want) else {
+            return true
+        }
+        let wn = try {
+            tm_node(g.header.hash, g.types, env, 0, memo, uw.home, uw.ty)?
+        } catch { blood.Unsupported { .. } => return true }
+        if wn is blood.TyNode.Str { return false }
+    }
     let seen: Vec<u32> = []
     for ty in targets {
         let ti = blood.Ordinal.index(ty)
@@ -806,12 +824,17 @@ priv fn flow_handle_reach(
 }
 /// Whether a value of type `ty` can hold a borrow into what one of its own handles points at:
 /// e.g. `([Vec<u64>], [u64])`, `enum E { R([str]), V(view str) }`, `([str], [u8])`, or `[Node]`
-/// where `Node` owns `Vec<Node>`.
+/// where `Node` owns `Vec<Node>`. When `held_stage` is `.Inside` (because the source projection
+/// already crossed a handle), also walks `ty` at `.Inside` so its own `Buf`/`Array` elements,
+/// `str`, and inline fields are recorded as borrowable targets while keeping outer handles.
 priv fn flow_ty_looks_inside(
-    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ty: ArgKey,
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ty: ArgKey, held_stage: ReachDepth,
 ) -> bool {
     let reach = HandleReach {}
     flow_handle_reach(g, env, mut memo, ty, .Outer, 0, mut reach)
+    if !(held_stage is .Outer) {
+        flow_handle_reach(g, env, mut memo, ty, held_stage, 0, mut reach)
+    }
     if reach.cut || (reach.text && reach.inner_text) { return true }
     let dh = g.header.hash
     for s in reach.slices {
@@ -855,6 +878,9 @@ priv fn flow_hands_out(
         return .Some(.Any)
     }
     let src_root = ArgKey { home: 0, ty: src_ty }
+    let src_behind = src_steps.len() > 0
+        && sg_path_has_handle(dh, g.types, env, mut memo, .Some(src_ty), src_steps)
+    let held_stage: ReachDepth = if src_behind { .Inside } else { .Outer }
     let direct_steps = (src_steps.len() > 0 || target_steps.len() > 0)
         && src_steps.all({ s => s is .Field | .VariantField })
         && target_steps.all({ s => s is .Field | .VariantField })
@@ -871,12 +897,12 @@ priv fn flow_hands_out(
         // `to` cannot borrow into `held` when the root cannot borrow into itself. This avoids
         // spurious `handed_out` loans on whole-value swap wrappers pairing root and field rows.
         if flow_ty_match(dh, g.types, env, mut memo, held, to, .Must, 0) {
-            if !flow_ty_looks_inside(g, env, mut memo, held) { continue }
+            if !flow_ty_looks_inside(g, env, mut memo, held, held_stage) { continue }
         } else if direct_steps
             && flow_ty_match(
                 dh, g.types, env, mut memo, src_root, ArgKey { home: 0, ty }, .Must, 0,
             )
-            && !flow_ty_looks_inside(g, env, mut memo, src_root) {
+            && !flow_ty_looks_inside(g, env, mut memo, src_root, .Outer) {
             continue
         }
         let .Some(uto) = own_unwrap_refined(dh, g.types, env, mut memo, to) else {

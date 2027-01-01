@@ -19,7 +19,7 @@ test "a cold radix tree packs the same pages in the same staged order serially a
         let auto = Forest.new()
         let a = serial.patch_with(zero, cold_changes(count), SERIAL_PAR_MIN)?
         let b = pooled.patch_with(zero, cold_changes(count), 1)?
-        let c = auto.patch(zero, cold_changes(count))?
+        let c = auto.patch_with(zero, cold_changes(count), COLD_PAR_MIN)?
         assert !a.is_zero() && a == b && a == c
         assert serial.staged() == pooled.staged() && serial.staged() == auto.staged()
         for i in 0..count {
@@ -92,7 +92,7 @@ test "a warm radix patch packs the same pages in the same staged order serially 
         assert base_a == base_b && base_a == base_c
         let a = serial.patch_with(base_a, cold_warm_changes(count), SERIAL_PAR_MIN)?
         let b = pooled.patch_with(base_b, cold_warm_changes(count), 1)?
-        let c = auto.patch(base_c, cold_warm_changes(count))?
+        let c = auto.patch_with(base_c, cold_warm_changes(count), COLD_PAR_MIN)?
         assert !a.is_zero() && a == b && a == c
         assert serial.staged() == pooled.staged() && serial.staged() == auto.staged()
         for i in 0..count {
@@ -402,8 +402,16 @@ test "materialize reports Demand before invalid old bucket tail on unsealed repl
     let bad_raw = blood_core.packed(blood_core.DefContent { form: bad_bucket_form(), slots: [] })
     let bad_blob = f.stage(move bad_raw)
     let bad_content = blood_core.ContentHash { blob: bad_blob }
-    let defs = f.patch(blood_core.ContentDigest.zero(), [change(blood_core.packed(id), .Some(blood_core.packed(bad_content)))])?
-    let binds = f.patch(blood_core.ContentDigest.zero(), [change(blood_core.packed(id), .Some(blood_core.packed(name.clone())))])?
+    let defs = f.patch_with(
+        blood_core.ContentDigest.zero(),
+        [change(blood_core.packed(id), .Some(blood_core.packed(bad_content)))],
+        COLD_PAR_MIN,
+    )?
+    let binds = f.patch_with(
+        blood_core.ContentDigest.zero(),
+        [change(blood_core.packed(id), .Some(blood_core.packed(name.clone())))],
+        COLD_PAR_MIN,
+    )?
     let base = blood_core.Snapshot {
         image: blood_core.WorkspaceImage { definitions: defs, bindings: binds, assets: blood_core.ContentDigest.zero() },
         indexes: blood_core.ContentDigest.zero(),
@@ -448,7 +456,11 @@ test "parallel materialize retries a slot that missed a page staged by an earlie
 
     // Precompute the exact radix tree root slot 0 (.Names) will stage for `name -> id`.
     let oracle = Forest.new()
-    let names_root = oracle.patch(blood_core.ContentDigest.zero(), [change(blood_core.packed(name_id(name)), .Some(blood_core.packed(id)))])?
+    let names_root = oracle.patch_with(
+        blood_core.ContentDigest.zero(),
+        [change(blood_core.packed(name_id(name)), .Some(blood_core.packed(id)))],
+        COLD_PAR_MIN,
+    )?
     assert !names_root.is_zero()
 
     let ix = empty_indexes()
@@ -672,7 +684,9 @@ test "patch_with, prepare_patch, sort_patch_edits, and route_sort reject mismatc
 
     // Valid change and change_at with matching route succeed and remain lookup-visible.
     let f_ok = Forest.new()
-    let warm = f_ok.patch(zero, [change_at(k.clone(), .Some(b"v1"), real_route)])?
+    let warm = f_ok.patch_with(
+        zero, [change_at(k.clone(), .Some(b"v1"), real_route)], COLD_PAR_MIN,
+    )?
     assert f_ok.lookup(warm, k)? == .Some(b"v1")
     let mark_warm = f_ok.mark()
 
@@ -728,10 +742,10 @@ test "patch_with, prepare_patch, sort_patch_edits, and route_sort reject mismatc
         }
     }
 
-    // Mutating a Change's key after construction is also rejected by Forest.patch.
+    // Mutating a Change's key after construction is also rejected by Forest.patch_with.
     let drifted = change(hi_key, .Some(b"v"))
     drifted.key = lo_key
-    assert try { let _ = f_ok.patch(warm, [move drifted])?; false } catch {
+    assert try { let _ = f_ok.patch_with(warm, [move drifted], COLD_PAR_MIN)?; false } catch {
         blood_core.Conflict.InvalidBatch => true
         _ => ?
     }
@@ -774,12 +788,12 @@ test "apply_patch_jobs matches PatchDest regardless of position, preserves stagi
     let r_assets = patch_dest_digest("assets")
 
     let canonical: Vec<PatchJob> = [
-        make_slot(.Names, r_names, []),
-        make_slot(.Candidates, r_cands, []),
-        make_slot(.References, r_refs, []),
-        make_slot(.AssetPaths, r_paths, []),
-        make_slot(.Retired, r_ret, []),
-        make_slot(.Members, r_mem, []),
+        make_slot(.Index(.Names), r_names, []),
+        make_slot(.Index(.Candidates), r_cands, []),
+        make_slot(.Index(.References), r_refs, []),
+        make_slot(.Index(.AssetPaths), r_paths, []),
+        make_slot(.Index(.Retired), r_ret, []),
+        make_slot(.Index(.Members), r_mem, []),
         make_slot(.Definitions, r_defs, []),
         make_slot(.Bindings, r_binds, []),
         make_slot(.Assets, r_assets, []),
@@ -787,13 +801,13 @@ test "apply_patch_jobs matches PatchDest regardless of position, preserves stagi
     let permuted: Vec<PatchJob> = [
         make_slot(.Assets, r_assets, []),
         make_slot(.Bindings, r_binds, []),
-        make_slot(.Members, r_mem, []),
-        make_slot(.Retired, r_ret, []),
+        make_slot(.Index(.Members), r_mem, []),
+        make_slot(.Index(.Retired), r_ret, []),
         make_slot(.Definitions, r_defs, []),
-        make_slot(.AssetPaths, r_paths, []),
-        make_slot(.References, r_refs, []),
-        make_slot(.Candidates, r_cands, []),
-        make_slot(.Names, r_names, []),
+        make_slot(.Index(.AssetPaths), r_paths, []),
+        make_slot(.Index(.References), r_refs, []),
+        make_slot(.Index(.Candidates), r_cands, []),
+        make_slot(.Index(.Names), r_names, []),
     ]
 
     let f_can = Forest.new()
@@ -816,12 +830,12 @@ test "apply_patch_jobs matches PatchDest regardless of position, preserves stagi
     let zero = blood_core.ContentDigest.zero()
     let f_ord = Forest.new()
     let staged_jobs: Vec<PatchJob> = [
-        make_slot(.Names, zero, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
-        fallback_slot(.Members, "m", "1"),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
+        fallback_slot(.Index(.Members), "m", "1"),
         fallback_slot(.Definitions, "d", "2"),
         fallback_slot(.Bindings, "b", "3"),
         fallback_slot(.Assets, "a", "4"),
@@ -842,46 +856,46 @@ test "apply_patch_jobs matches PatchDest regardless of position, preserves stagi
     let f_bad = Forest.new()
     assert reject_patch_jobs(mut f_bad, base, [])?
     let missing_assets: Vec<PatchJob> = [
-        fallback_slot(.Members, "bad", "1"),
-        make_slot(.Names, zero, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
+        fallback_slot(.Index(.Members), "bad", "1"),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
         make_slot(.Definitions, zero, []),
         make_slot(.Bindings, zero, []),
     ]
     assert reject_patch_jobs(mut f_bad, base, move missing_assets)?
     let missing_members: Vec<PatchJob> = [
         fallback_slot(.Definitions, "bad", "2"),
-        make_slot(.Names, zero, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
         make_slot(.Bindings, zero, []),
         make_slot(.Assets, zero, []),
     ]
     assert reject_patch_jobs(mut f_bad, base, move missing_members)?
     let dup_replace: Vec<PatchJob> = [
-        fallback_slot(.Members, "bad", "3"),
-        make_slot(.Names, zero, []),
-        make_slot(.Names, r_names, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
+        fallback_slot(.Index(.Members), "bad", "3"),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Names), r_names, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
         make_slot(.Definitions, zero, []),
         make_slot(.Bindings, zero, []),
     ]
     assert reject_patch_jobs(mut f_bad, base, move dup_replace)?
     let dup_extra: Vec<PatchJob> = [
-        fallback_slot(.Members, "bad", "4"),
-        make_slot(.Names, zero, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
+        fallback_slot(.Index(.Members), "bad", "4"),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
         make_slot(.Definitions, zero, []),
         make_slot(.Definitions, r_defs, []),
         make_slot(.Bindings, zero, []),
@@ -954,12 +968,14 @@ test "materialize_at matches serial and pooled roots and staging order when all 
 }
 
 test "PATCH_INDEX_MASK and PATCH_ALL_MASK partition distinct dest_bit values and InPlace validates before staging" {
+    assert INDEX_KINDS.len == std.Variants.count<IndexKind>()
     assert PATCH_INDEX_MASK == 0x3fu64 && PATCH_ALL_MASK == 0x1ffu64
-    let index_dests: [PatchDest; 6] = [.Names, .Candidates, .References, .AssetPaths, .Retired, .Members]
     let image_dests: [PatchDest; 3] = [.Definitions, .Bindings, .Assets]
     let idx_mask = 0u64
-    for d in index_dests {
-        let bit = dest_bit(d)
+    for i: u64 in 0..INDEX_KINDS.len {
+        let kind = INDEX_KINDS[i]
+        assert std.arena.Ordinal.index(kind) == i
+        let bit = dest_bit(.Index(kind))
         assert bit != 0u64 && (bit & (bit - 1u64)) == 0u64 && (idx_mask & bit) == 0u64
         idx_mask = idx_mask | bit
     }
@@ -977,12 +993,12 @@ test "PATCH_INDEX_MASK and PATCH_ALL_MASK partition distinct dest_bit values and
     let zero = blood_core.ContentDigest.zero()
     let before = f.mark()
     let missing: Vec<PatchJob> = [
-        make_slot(.Members, zero, [change(b"m", .Some(b"1"))]),
-        make_slot(.Names, zero, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
+        make_slot(.Index(.Members), zero, [change(b"m", .Some(b"1"))]),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
         make_slot(.Definitions, zero, []),
         make_slot(.Bindings, zero, []),
     ]
@@ -996,12 +1012,12 @@ test "PATCH_INDEX_MASK and PATCH_ALL_MASK partition distinct dest_bit values and
     assert rejected_missing && f.mark() == before
 
     let empty_jobs: Vec<PatchJob> = [
-        make_slot(.Names, zero, []),
-        make_slot(.Candidates, zero, []),
-        make_slot(.References, zero, []),
-        make_slot(.AssetPaths, zero, []),
-        make_slot(.Retired, zero, []),
-        make_slot(.Members, zero, []),
+        make_slot(.Index(.Names), zero, []),
+        make_slot(.Index(.Candidates), zero, []),
+        make_slot(.Index(.References), zero, []),
+        make_slot(.Index(.AssetPaths), zero, []),
+        make_slot(.Index(.Retired), zero, []),
+        make_slot(.Index(.Members), zero, []),
         make_slot(.Definitions, zero, []),
         make_slot(.Bindings, zero, []),
         make_slot(.Assets, zero, []),

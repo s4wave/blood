@@ -158,7 +158,7 @@ priv fn exec_pkg_add(start_dir: str, req: PkgAddRequest, frozen: bool, offline: 
             []
         }
         let local_deficits = try {
-            blood.drive_core.manifest_validate_local_graph(ws_override, Option.Some(dep.clone()), req.test_only, pre_ext)?
+            blood.drive_core.manifest_validate_local_graph(ws_override, Option.Some(dep.clone()), req.test_only, pre_ext, prior_lock)?
         } catch {
             err => fail pkg_workspace_fault(err)
         }
@@ -417,7 +417,7 @@ priv fn exec_pkg_remove(start_dir: str, req: PkgRemoveRequest, frozen: bool, off
         } = edit
         let root_entry = pkg_cli_root_entry(ws_override.root_pkg)
         let local_deficits = try {
-            blood.drive_core.manifest_validate_local_graph(ws_override, Option.None, false, [])?
+            blood.drive_core.manifest_validate_local_graph(ws_override, Option.None, false, [], prior_lock)?
         } catch {
             err => fail pkg_workspace_fault(err)
         }
@@ -556,7 +556,7 @@ priv fn pkg_cli_offline_manifest(cache: str, hash: str) -> Option<(str, blood.dr
     if cache == "" || !blood.drive_core.pkg_pin_hash_ok(hash) { return .None }
     let .Some(dir) = (try pkg_cached(cache, hash)).ok() else { return .None }
     let mpath = std.path.join_in(std.path.host_flavor(), dir, "package.blood")
-    let .Some(m) = (try pkg_read(mpath)).ok() else { return .None }
+    let .Some(m) = (try pkg_read_external(mpath)).ok() else { return .None }
     .Some((dir, m))
 }
 
@@ -757,6 +757,14 @@ priv fn pkg_cli_dep_names(
     blood.drive_core.lock_names_sorted([pkg_cli_dep_target(members, from, d) for d in deps])
 }
 
+priv fn pkg_cli_ffi_dep_names(
+    members: Vec<blood.drive_core.PkgFound>,
+    from: str,
+    deps: Vec<blood.drive_core.DepSpec>,
+) -> Vec<str> {
+    blood.drive_core.lock_names_sorted([pkg_cli_dep_target(members, from, d) for d in deps if d.allow_ffi])
+}
+
 /// Deduplicated outgoing dependency edges of `manifest` at `dir`, resolving `.Path` edges solely
 /// against listed workspace `members`.
 priv fn pkg_cli_manifest_edges(
@@ -782,7 +790,7 @@ priv fn exec_pkg_why(start_dir: str, name: str, fmt: blood.diag.RenderFormat) ->
     try {
         let (ws_root, lock_path) = pkg_cli_locate_ws(start_dir)
         let disk = blood.drive_core.system_disk()
-        let (_, members, unlisted_root) = try { blood.drive_core.manifest_workspace_members(mut disk, ws_root)? } catch {
+        let (_, members, unlisted_root, _) = try { blood.drive_core.manifest_workspace_members(mut disk, ws_root)? } catch {
             err => fail pkg_workspace_fault(err)
         }
         let (had_lock, _, lock) = pkg_cli_read_opt_lock(lock_path)?
@@ -950,6 +958,7 @@ priv struct PkgInfoJson {
     priv source: PkgSourceJson
     priv test_only: bool
     priv deps: Vec<str>
+    @std.Json(omit_empty: true) priv ffi_deps: Vec<str> = []
     @std.Json(omit_empty: true) priv test_deps: Vec<str> = []
     priv caps: Vec<str>
     priv allow_ffi: bool
@@ -965,7 +974,7 @@ priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -
     try {
         let (ws_root, lock_path) = pkg_cli_locate_ws(start_dir)
         let disk = blood.drive_core.system_disk()
-        let (_, members, unlisted_root) = try { blood.drive_core.manifest_workspace_members(mut disk, ws_root)? } catch {
+        let (_, members, unlisted_root, _) = try { blood.drive_core.manifest_workspace_members(mut disk, ws_root)? } catch {
             err => fail pkg_workspace_fault(err)
         }
         let (_, _, lock) = pkg_cli_read_opt_lock(lock_path)?
@@ -973,17 +982,18 @@ priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -
         let info = match pkg_locked_by_name(lock, name) {
             Option.Some(d) => {
                 let offline_m = pkg_cli_offline_manifest(cache, d.hash)
-                let (cached, cache_path, src, entry, ffi_summary, deps, test_deps): (bool, str, str, str, str, Vec<str>, Vec<str>) = match offline_m {
+                let (cached, cache_path, src, entry, ffi_summary, deps, ffi_deps, test_deps): (bool, str, str, str, str, Vec<str>, Vec<str>, Vec<str>) = match offline_m {
                     .Some((dir, m)) => {
                         let fs = match m.ffi {
                             Option.Some(ffi) => blood.drive_core.pkg_ffi_summary(ffi)
                             Option.None => ""
                         }
                         let dep_names = if d.deps.len() > 0 { d.deps.clone() } else { pkg_cli_dep_names([], "", m.deps) }
+                        let ffi_dep_names = pkg_cli_ffi_dep_names([], "", m.deps)
                         let test_dep_names = pkg_cli_dep_names([], "", m.test_deps)
-                        (true, dir, m.src.clone(), m.entry.clone(), fs, dep_names, test_dep_names)
+                        (true, dir, m.src.clone(), m.entry.clone(), fs, dep_names, ffi_dep_names, test_dep_names)
                     }
-                    .None => (false, "", "", "", "", d.deps.clone(), [])
+                    .None => (false, "", "", "", "", d.deps.clone(), [], [])
                 }
                 PkgInfoJson {
                     ok: true,
@@ -993,6 +1003,7 @@ priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -
                     source: pkg_cli_source_json(d),
                     test_only: d.test_only,
                     deps,
+                    ffi_deps,
                     test_deps,
                     caps: pkg_cli_caps_words(d.caps),
                     allow_ffi: d.allow_ffi,
@@ -1024,6 +1035,7 @@ priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -
                     source: PkgSourceJson { kind: "workspace", path: m.dir.clone() },
                     test_only: false,
                     deps: pkg_cli_dep_names(members, m.dir, m.manifest.deps),
+                    ffi_deps: pkg_cli_ffi_dep_names(members, m.dir, m.manifest.deps),
                     test_deps: pkg_cli_dep_names(members, m.dir, m.manifest.test_deps),
                     caps: mcaps,
                     allow_ffi: m.manifest.ffi is Option.Some { .. },
@@ -1065,7 +1077,7 @@ priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -
     }
 }
 
-/// Dispatch `add`, `remove`, `update`, `why`, `info`, and `search` starting from `start_dir`.
+/// Dispatch `add`, `remove`, `update`, `why`, `info`, `search`, `show`, and `graph` starting from `start_dir`.
 priv fn exec_pkg_cli_from(start_dir: str, req: PkgRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
     match req {
         PkgRequest.Add { req: r } => exec_pkg_add(start_dir, r, frozen, offline, fmt)
@@ -1073,7 +1085,9 @@ priv fn exec_pkg_cli_from(start_dir: str, req: PkgRequest, frozen: bool, offline
         PkgRequest.Update { req: r } => exec_pkg_update(start_dir, r, frozen, offline, fmt)
         PkgRequest.Why { name } => exec_pkg_why(start_dir, name, fmt)
         PkgRequest.Info { name } => exec_pkg_info(start_dir, name, fmt)
-        PkgRequest.Search { query } => exec_pkg_search(query, fmt)
+        PkgRequest.Search { query, sig } => exec_pkg_search_cli(query, fmt, if sig { .Sig } else { .Summary })
+        PkgRequest.Show { name } => exec_pkg_show(name, fmt)
+        PkgRequest.Graph => exec_pkg_graph(start_dir, fmt)
         PkgRequest.Lock | PkgRequest.Fetch => exec_pkg_from_with_opts(start_dir, req, frozen, offline, fmt)
     }
 }

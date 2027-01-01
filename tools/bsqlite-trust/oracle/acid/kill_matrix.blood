@@ -50,7 +50,7 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
     c_delete.push(cs("pwrite64", "", 1i64))
     let c_towal: Vec<CutSpec> = Vec.new()
     push_cuts(mut c_towal, journal)
-    // wal_close adds a final unlink(-shm) + fsync(-dir) after stdout is published.
+    // Under EXTRA, wal_close adds a final unlink(-shm) + fsync(-dir) after stdout is published.
     c_towal[c_towal.len() - 1u64] = cs("fsync", "-dir", -2i64)
     let c_todel: Vec<CutSpec> = [
         cs("unlink", "-wal", 0i64),
@@ -77,12 +77,15 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
     // fdatasync/F_BARRIERFSYNC gap at main.blood:861).
     c_restart[c_restart.len() - 1] = cs("fsync", "-wal", -2i64)
 
+    // Cases that cut on the post-unlink fsync(-dir) select synchronous=EXTRA.
+    // append sets EXTRA after the UPDATE so the commit keeps Default's header fsync(-wal)
+    // while wal_close still emits the trailing fsync(-dir).
     let cases: Vec<KillCase> = [
-        KillCase { name: "create", template: .None, sql: "CREATE TABLE t(id INTEGER PRIMARY KEY);", query: "SELECT count(*) FROM sqlite_schema WHERE type='table';", before: bytes_of("0\n"), after: bytes_of("1\n"), cuts: c_create },
-        KillCase { name: "delete", template: .Some(seed.clone()), sql: edit.clone(), query: probe.clone(), before: bytes_of(start_s), after: bytes_of("delete\n$new_s"), cuts: c_delete },
-        KillCase { name: "to-wal", template: .Some(seed.clone()), sql: "PRAGMA journal_mode=WAL;", query: probe.clone(), before: bytes_of(start_s), after: bytes_of("wal\n$old_s"), cuts: c_towal },
-        KillCase { name: "to-delete", template: .Some(logged.clone()), sql: "PRAGMA journal_mode=DELETE;", query: probe.clone(), before: bytes_of(end_s), after: bytes_of("delete\n$new_s"), cuts: c_todel },
-        KillCase { name: "append", template: .Some(wal.clone()), sql: edit.clone(), query: probe.clone(), before: bytes_of("wal\n$old_s"), after: bytes_of(end_s), cuts: c_append },
+        KillCase { name: "create", template: .None, sql: "PRAGMA synchronous=EXTRA; CREATE TABLE t(id INTEGER PRIMARY KEY);", query: "SELECT count(*) FROM sqlite_schema WHERE type='table';", before: bytes_of("0\n"), after: bytes_of("1\n"), cuts: c_create },
+        KillCase { name: "delete", template: .Some(seed.clone()), sql: "PRAGMA synchronous=EXTRA; $edit", query: probe.clone(), before: bytes_of(start_s), after: bytes_of("delete\n$new_s"), cuts: c_delete },
+        KillCase { name: "to-wal", template: .Some(seed.clone()), sql: "PRAGMA synchronous=EXTRA; PRAGMA journal_mode=WAL;", query: probe.clone(), before: bytes_of(start_s), after: bytes_of("wal\n$old_s"), cuts: c_towal },
+        KillCase { name: "to-delete", template: .Some(logged.clone()), sql: "PRAGMA synchronous=EXTRA; PRAGMA journal_mode=DELETE;", query: probe.clone(), before: bytes_of(end_s), after: bytes_of("delete\n$new_s"), cuts: c_todel },
+        KillCase { name: "append", template: .Some(wal.clone()), sql: "$edit PRAGMA synchronous=EXTRA;", query: probe.clone(), before: bytes_of("wal\n$old_s"), after: bytes_of(end_s), cuts: c_append },
         KillCase { name: "checkpoint", template: .Some(logged.clone()), sql: "PRAGMA wal_checkpoint(TRUNCATE);", query: probe.clone(), before: bytes_of(end_s), after: bytes_of(end_s), cuts: c_ckpt },
         KillCase { name: "restart", template: .Some(logged.clone()), sql: "PRAGMA wal_checkpoint(RESTART); UPDATE t SET n=n-1;", query: probe.clone(), before: bytes_of(end_s), after: bytes_of("wal\n180\t196110\t720180\n"), cuts: c_restart },
     ]
@@ -1020,6 +1023,14 @@ priv fn persisted_index(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Pr
     say("aliased journal, WAL, shm and main: four rejected writes, exact files")
 }
 
+priv fn version_matches_pin(version: str, pin: SqlitePin) -> bool {
+    if std.text.contains(version, "\n") || std.text.contains(version, "\r") || std.text.contains(version, "\u{c}") {
+        return false
+    }
+    let tokens: Vec<str> = std.text.split_whitespace(version)
+    tokens.len() >= 4u64 && tokens[0u64] == pin.version && tokens[3u64] == pin.source_id
+}
+
 priv fn run_all(blood: str, sqlite: str, pin: SqlitePin) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fail } {
     let ver_r: RunOut = run_raw([sqlite.clone(), "-version"], b"", "", .None, 15u64)?
     ensure(is_ok(ver_r.exit), "sqlite3 -version failed")?
@@ -1028,9 +1039,9 @@ priv fn run_all(blood: str, sqlite: str, pin: SqlitePin) needs { std.sys.Fs, std
     if darwin {
         ensure(sqlite == "/usr/bin/sqlite3" && std.text.contains(version, "aapl"), "unexpected darwin sqlite3: $sqlite ($version)")?
     } else {
-        ensure(pin.version.len() > 0u64 && pin.source_id.len() > 0u64,
-            "missing pinned sqlite3 version or source id")?
-        ensure(std.text.starts_with(version, "${pin.version} ") && std.text.contains(version, pin.source_id),
+        ensure(pin.version.len() > 0u64 && pin.source_id.len() == 64u64 && std.enc.is_lower_hex(pin.source_id),
+            "missing or invalid pinned sqlite3 version or source id")?
+        ensure(version_matches_pin(version, pin),
             "unexpected linux sqlite3 version: $version (need ${pin.version} ${pin.source_id})")?
     }
     say(version)

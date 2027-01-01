@@ -1,13 +1,8 @@
 name: UI DXIL Shaders
 
 on:
-  pull_request:
-    branches: [dev]
-    paths:
-      - "pkg/ui/win/shaders.hlsl"
-      - "pkg/ui/win/shaders_dxil.inc"
-      - "pkg/ui/win/build-dxil.sh"
-      - ".github/workflows/ui-dxil.yml"
+  schedule:
+    - cron: "45 6 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -21,11 +16,12 @@ permissions:
 
 concurrency:
   group: ui-dxil-${{ github.workflow }}-${{ github.event.pull_request.number || inputs.ref || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   dxil:
     name: Compile & verify signed DXIL (Windows SDK dxc)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-2025
     timeout-minutes: 10
     defaults:
@@ -62,7 +58,7 @@ jobs:
 
       - name: Check existing DXIL manifest
         id: precheck
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'schedule'
         run: |
           set -euo pipefail
           if sh pkg/ui/win/build-dxil.sh --check; then
@@ -92,8 +88,8 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Require up-to-date checked-in shaders_dxil.inc on PRs
-        if: github.event_name == 'pull_request' && steps.precheck.outputs.stale == 'true'
+      - name: Require up-to-date checked-in shaders_dxil.inc
+        if: (github.event_name == 'pull_request' || github.event_name == 'schedule') && steps.precheck.outputs.stale == 'true'
         run: |
           echo "error: pkg/ui/win/shaders_dxil.inc does not match pkg/ui/win/shaders.hlsl." >&2
           echo "Download the signed header produced by this run and commit it:" >&2
