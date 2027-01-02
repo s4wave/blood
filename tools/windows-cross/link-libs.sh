@@ -7,7 +7,8 @@ set -euo pipefail
 # Usage: link-libs.sh OUT_DIR [EXTRA_LIB...]
 # Environment:
 #   MINGW_LIB   Directory containing MinGW-w64 lib*.a archives
-#               (default: /usr/x86_64-w64-mingw32/lib)
+#               (default: /usr/x86_64-w64-mingw32/lib, or
+#               ${XDG_DATA_HOME:-$HOME/.local/share}/mingw-w64/usr/x86_64-w64-mingw32/lib)
 #   EXTRA_LIBS  Optional space-separated extra MinGW-w64 library names to copy
 #               (e.g. "user32 shell32")
 #   CLANG       Path to clang (default: clang)
@@ -17,13 +18,26 @@ out="${1:?usage: link-libs.sh OUT_DIR [EXTRA_LIB...]}"
 shift
 
 source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-mingw="${MINGW_LIB:-/usr/x86_64-w64-mingw32/lib}"
+system_mingw_lib="/usr/x86_64-w64-mingw32/lib"
+user_mingw_root="${XDG_DATA_HOME:-$HOME/.local/share}/mingw-w64"
+user_mingw_lib="$user_mingw_root/usr/x86_64-w64-mingw32/lib"
 clang_bin="${CLANG:-clang}"
 lld_link_bin="${LLD_LINK:-lld-link}"
 compile=("$clang_bin" --driver-mode=cl --target=x86_64-pc-windows-msvc /nologo /O1 /Zl /c)
 
-if [ ! -f "$mingw/libucrt.a" ]; then
-    echo "error: MinGW-w64 import libraries not found in $mingw (expected libucrt.a)" >&2
+if [ -n "${MINGW_LIB:-}" ]; then
+    mingw="$MINGW_LIB"
+    if [ ! -f "$mingw/libucrt.a" ]; then
+        echo "error: MinGW-w64 import libraries not found in $mingw (expected libucrt.a)" >&2
+        exit 1
+    fi
+elif [ -f "$system_mingw_lib/libucrt.a" ]; then
+    mingw="$system_mingw_lib"
+elif [ -f "$user_mingw_lib/libucrt.a" ]; then
+    mingw="$user_mingw_lib"
+else
+    echo "error: MinGW-w64 import libraries not found (expected libucrt.a in $system_mingw_lib or $user_mingw_lib)" >&2
+    echo "hint: set MINGW_LIB=/path/to/mingw/lib, install mingw-w64-x86-64-dev, or unpack it into $user_mingw_root" >&2
     exit 1
 fi
 

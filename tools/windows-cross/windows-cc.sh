@@ -12,11 +12,23 @@ set -euo pipefail
 # Environment:
 #   CLANG           Path to clang (default: clang)
 #   MINGW_INCLUDE   Directory containing MinGW-w64 C/Win32 headers
-#                   (default: /usr/x86_64-w64-mingw32/include)
+#                   (default: /usr/x86_64-w64-mingw32/include, or
+#                   ${XDG_DATA_HOME:-$HOME/.local/share}/mingw-w64/usr/x86_64-w64-mingw32/include)
 #   EXTRA_INCLUDES  Optional colon-separated extra -isystem include directories
 
 clang_bin="${CLANG:-clang}"
-mingw_include="${MINGW_INCLUDE:-/usr/x86_64-w64-mingw32/include}"
+system_mingw_include="/usr/x86_64-w64-mingw32/include"
+user_mingw_include="${XDG_DATA_HOME:-$HOME/.local/share}/mingw-w64/usr/x86_64-w64-mingw32/include"
+
+if [ -n "${MINGW_INCLUDE:-}" ]; then
+    mingw_include="$MINGW_INCLUDE"
+elif [ -d "$system_mingw_include" ]; then
+    mingw_include="$system_mingw_include"
+elif [ -d "$user_mingw_include" ]; then
+    mingw_include="$user_mingw_include"
+else
+    mingw_include="$system_mingw_include"
+fi
 
 has_c_flag=0
 has_c_source=0

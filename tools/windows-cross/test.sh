@@ -81,4 +81,86 @@ expect_fail "refuse --allow for libwinpthread-1.dll" \
 expect_fail "refuse ALLOW_DLLS for libwinpthread-1.dll" \
     env OBJDUMP="$mock_objdump" ALLOW_DLLS="libwinpthread-1.dll" "$check" "$tmp/mingw.exe"
 
+# 6. MinGW-w64 path resolution in link-libs.sh and windows-cc.sh.
+mock_clang="$tmp/mock-clang"
+cat > "$mock_clang" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        /Fo*) : > "${arg#/Fo}" ;;
+    esac
+done
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then
+        : > "$arg"
+    fi
+    prev="$arg"
+done
+printf '%s\n' "$@"
+EOF
+chmod +x "$mock_clang"
+
+mock_lld="$tmp/mock-lld-link"
+cat > "$mock_lld" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        /out:*) : > "${arg#/out:}" ;;
+    esac
+done
+EOF
+chmod +x "$mock_lld"
+
+make_mock_mingw() {
+    local root="$1"
+    mkdir -p "$root/lib" "$root/include"
+    local name
+    for name in kernel32 synchronization bcrypt ws2_32 ucrt; do
+        : > "$root/lib/lib$name.a"
+    done
+}
+
+# Explicit MINGW_LIB override works and missing override fails.
+make_mock_mingw "$tmp/custom-mingw"
+expect_pass "link-libs.sh explicit MINGW_LIB" \
+    env MINGW_LIB="$tmp/custom-mingw/lib" CLANG="$mock_clang" LLD_LINK="$mock_lld" \
+    "$dir/link-libs.sh" "$tmp/out-custom"
+expect_fail "link-libs.sh rejects missing MINGW_LIB" \
+    env MINGW_LIB="$tmp/no-such-dir" CLANG="$mock_clang" LLD_LINK="$mock_lld" \
+    "$dir/link-libs.sh" "$tmp/out-missing"
+
+# User-space fallback via XDG_DATA_HOME when system MinGW-w64 is absent.
+xdg_root="$tmp/xdg"
+make_mock_mingw "$xdg_root/mingw-w64/usr/x86_64-w64-mingw32"
+if [ ! -f "/usr/x86_64-w64-mingw32/lib/libucrt.a" ]; then
+    expect_pass "link-libs.sh auto-discovers XDG_DATA_HOME fallback" \
+        env -u MINGW_LIB XDG_DATA_HOME="$xdg_root" CLANG="$mock_clang" LLD_LINK="$mock_lld" \
+        "$dir/link-libs.sh" "$tmp/out-xdg"
+    expect_fail "link-libs.sh fails when neither system nor user-space MinGW-w64 exists" \
+        env -u MINGW_LIB XDG_DATA_HOME="$tmp/empty-xdg" CLANG="$mock_clang" LLD_LINK="$mock_lld" \
+        "$dir/link-libs.sh" "$tmp/out-none"
+fi
+
+# windows-cc.sh include resolution.
+cc_out="$(env MINGW_INCLUDE="$tmp/custom-mingw/include" CLANG="$mock_clang" \
+    "$dir/windows-cc.sh" --target=x86_64-pc-windows-msvc -c foo.c -o "$tmp/foo.o")"
+if ! printf '%s\n' "$cc_out" | grep -qxF "$tmp/custom-mingw/include"; then
+    echo "FAIL (windows-cc.sh explicit MINGW_INCLUDE): missing include path" >&2
+    exit 1
+fi
+echo "PASS: windows-cc.sh explicit MINGW_INCLUDE"
+
+if [ ! -d "/usr/x86_64-w64-mingw32/include" ]; then
+    cc_out="$(env -u MINGW_INCLUDE XDG_DATA_HOME="$xdg_root" CLANG="$mock_clang" \
+        "$dir/windows-cc.sh" --target=x86_64-pc-windows-msvc -c foo.c -o "$tmp/foo.o")"
+    if ! printf '%s\n' "$cc_out" | grep -qxF "$xdg_root/mingw-w64/usr/x86_64-w64-mingw32/include"; then
+        echo "FAIL (windows-cc.sh XDG_DATA_HOME fallback): missing fallback include path" >&2
+        exit 1
+    fi
+    echo "PASS: windows-cc.sh auto-discovers XDG_DATA_HOME fallback"
+fi
+
 echo "all windows-cross self-tests passed"
